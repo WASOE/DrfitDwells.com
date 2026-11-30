@@ -14,7 +14,8 @@ const {
 } = require('../services/cancellationPolicyService');
 const { buildPublicBookingQuote } = require('../services/bookingQuoteService');
 const {
-  sanitizeCancellationPolicySnapshotForCheckout
+  sanitizeCancellationPolicySnapshotForCheckout,
+  hashQuoteSnapshot
 } = require('../services/checkout/checkoutSessionSnapshot');
 const {
   assertAcceptedPolicyMatchesQuote
@@ -88,6 +89,30 @@ test('identity resolution never guesses when code or version is missing', () => 
     () => resolveQuoteCancellationPolicyIdentity({}),
     (err) => err instanceof CancellationPolicyError && err.code === 'CANCELLATION_POLICY_REF_MISSING'
   );
+  assert.throws(
+    () => resolveQuoteCancellationPolicyIdentity({}, {
+      defaultCancellationPolicyCode: 'normal-stay-standard',
+      defaultCancellationPolicyVersion: 0
+    }),
+    (err) => err.code === 'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS'
+  );
+});
+
+test('conflicting source identities are rejected instead of combining code and version', () => {
+  assert.throws(
+    () => resolveQuoteCancellationPolicyIdentity({
+      ratePlan: { cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 1 },
+      packageSnapshot: { cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 2 }
+    }),
+    (err) => err.code === 'CANCELLATION_POLICY_IDENTITY_CONFLICT'
+  );
+  assert.throws(
+    () => resolveQuoteCancellationPolicyIdentity(
+      { ratePlan: { cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 1 } },
+      { cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 2 }
+    ),
+    (err) => err.code === 'CANCELLATION_POLICY_IDENTITY_CONFLICT'
+  );
 });
 
 test('invalid and draft policies fail closed', async () => {
@@ -152,6 +177,52 @@ test('checkout snapshot preserves the immutable policy', async () => {
   assert.deepEqual(bookingSnapshot.cancellationPolicy.refundTiers, sanitized.refundTiers);
 });
 
+test('quote snapshot hash covers the cancellation policy snapshot', () => {
+  const base = {
+    schemaVersion: 1,
+    entityType: 'cabin',
+    cabinId: 'c1',
+    checkInDateOnly: '2027-01-10',
+    checkOutDateOnly: '2027-01-13',
+    adults: 2,
+    children: 0,
+    experienceKeys: [],
+    subtotalCents: 30000,
+    discountAmountCents: 0,
+    totalValueCents: 30000,
+    voucherAppliedCents: 0,
+    stripeAmountCents: 30000,
+    fullVoucherCoverage: false
+  };
+  const policyA = { code: 'normal-stay-standard', version: 1, policyType: 'normal_stay', refundTiers: [] };
+  const policyB = { code: 'normal-stay-standard', version: 2, policyType: 'normal_stay', refundTiers: [] };
+  const hashA = hashQuoteSnapshot({ ...base, cancellationPolicySnapshot: policyA });
+  const hashB = hashQuoteSnapshot({ ...base, cancellationPolicySnapshot: policyB });
+  const hashLegacy = hashQuoteSnapshot(base);
+  assert.notEqual(hashA, hashB);
+  assert.notEqual(hashA, hashLegacy);
+});
+
+test('quote fails safely when authoritative policy lookup is unavailable', async () => {
+  const result = await buildPublicBookingQuote(
+    {
+      cabinId: String(cabin._id),
+      checkIn: daysFromNow(10).toISOString(),
+      checkOut: daysFromNow(12).toISOString(),
+      adults: 2,
+      children: 0
+    },
+    {
+      loadCancellationPolicyByCodeVersion: async () => {
+        throw new Error('policy store unavailable');
+      }
+    }
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 500);
+  assert.equal(result.code, 'CANCELLATION_POLICY_LOOKUP_FAILED');
+});
+
 test('fixed-package policy reference attaches the same snapshot', async () => {
   const quote = await applyCancellationPolicyToQuote({
     totalPrice: 500,
@@ -197,4 +268,21 @@ test('operator can supply an exact legacy policy identity', async () => {
   );
   assert.equal(evidence.snapshot.version, 1);
   assert.equal(evidence.source, 'ops_explicit');
+});
+
+test('recorded contractual evidence wins over operator identity; conflicts are rejected', async () => {
+  const evidence = await resolveCancellationPolicyEvidence(
+    { legalAcceptance: { cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 2 } },
+    { settlement: { legacyCancellationPolicyCode: 'normal-stay-standard', legacyCancellationPolicyVersion: 2 } }
+  );
+  assert.equal(evidence.source, 'legal_acceptance');
+  assert.equal(evidence.snapshot.version, 2);
+
+  await assert.rejects(
+    resolveCancellationPolicyEvidence(
+      { legalAcceptance: { cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 2 } },
+      { settlement: { legacyCancellationPolicyCode: 'normal-stay-standard', legacyCancellationPolicyVersion: 1 } }
+    ),
+    (err) => err.code === 'LEGACY_POLICY_EVIDENCE_CONFLICT'
+  );
 });

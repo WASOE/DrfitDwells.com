@@ -6,6 +6,7 @@ const test = require('node:test');
 const NightlyRateOverride = require('../models/NightlyRateOverride');
 const pricingService = require('../services/pricingService');
 const quoteService = require('../services/bookingQuoteService');
+const { policySnapshotFixture } = require('./testHelpers/cancellationPolicyFixture.cjs');
 const overrideService = require('../services/nightlyRateOverrideService');
 const { buildQuoteSnapshot, hashQuoteSnapshot } = require('../services/checkout/checkoutSessionSnapshot');
 
@@ -127,7 +128,8 @@ test('quote integration changes total and snapshot hash while fixed methods stay
         nightlyPerUnitAmount: 100
       }]
     }],
-    loadNightlyRateOverrides: async () => [{ dateKey: '2026-07-02', baseNightlyAmountCents: 12500 }]
+    loadNightlyRateOverrides: async () => [{ dateKey: '2026-07-02', baseNightlyAmountCents: 12500 }],
+    loadCancellationPolicyByCodeVersion: async (code, version) => policySnapshotFixture(code, version)
   };
   const quoted = await quoteService.buildQuoteForResolvedEntity(input, deps);
   assert.equal(quoted.totalPrice, 325);

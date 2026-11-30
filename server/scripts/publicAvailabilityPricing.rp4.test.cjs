@@ -16,7 +16,9 @@ const {
   publicPricingErrorFromCode,
   SAFE_PRICING_ERROR_MESSAGES
 } = require('../services/publicAvailabilityPricingService');
-const { buildQuoteForResolvedEntity } = require('../services/bookingQuoteService');
+const { buildQuoteForResolvedEntity, __setQuoteCancellationPolicyLoaderForTesting } = require('../services/bookingQuoteService');
+const { policySnapshotFixture } = require('./testHelpers/cancellationPolicyFixture.cjs');
+__setQuoteCancellationPolicyLoaderForTesting(async (code, version) => policySnapshotFixture(code, version));
 const { normalizeGuestStayRange } = require('../services/publicAvailabilityService');
 const { calculateBaseLodgingPrice } = require('../services/pricingService');
 

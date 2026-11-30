@@ -802,37 +802,53 @@ async function applyCancellationPolicyToQuote(quote, deps = {}) {
  * must be supplied. Partial identities fail closed instead of guessing.
  */
 function resolveQuoteCancellationPolicyIdentity(quote, deps = {}) {
-  const explicitCode =
-    deps.cancellationPolicyCode ||
-    quote.ratePlan?.cancellationPolicyCode ||
-    quote.packageSnapshot?.cancellationPolicyCode ||
-    quote.cancellationPolicyCode;
-  const explicitVersion =
-    deps.cancellationPolicyVersion != null
-      ? deps.cancellationPolicyVersion
-      : quote.ratePlan?.cancellationPolicyVersion != null
-        ? quote.ratePlan.cancellationPolicyVersion
-        : quote.packageSnapshot?.cancellationPolicyVersion != null
-          ? quote.packageSnapshot.cancellationPolicyVersion
-          : quote.cancellationPolicyVersion;
+  const candidates = [];
+  const push = (code, version, source) => {
+    const hasCode = code != null && String(code).trim() !== '';
+    const hasVersion = version != null;
+    if (!hasCode && !hasVersion) return;
+    if (!hasCode || !hasVersion) {
+      throw new CancellationPolicyError(
+        'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
+        `Cancellation policy code and version must both be present (${source})`
+      );
+    }
+    const normalizedVersion = Number(version);
+    if (!Number.isInteger(normalizedVersion) || normalizedVersion < 1) {
+      throw new CancellationPolicyError(
+        'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
+        `Cancellation policy version must be a positive integer (${source})`
+      );
+    }
+    candidates.push({
+      code: String(code).trim().toLowerCase(),
+      version: normalizedVersion,
+      source
+    });
+  };
 
-  const hasExplicitCode = explicitCode != null && String(explicitCode).trim() !== '';
-  const hasExplicitVersion = explicitVersion != null;
-  if (hasExplicitCode || hasExplicitVersion) {
-    if (!hasExplicitCode || !hasExplicitVersion) {
+  push(deps.cancellationPolicyCode, deps.cancellationPolicyVersion, 'explicit');
+  push(
+    quote.ratePlan?.cancellationPolicyCode,
+    quote.ratePlan?.cancellationPolicyVersion,
+    'ratePlan'
+  );
+  push(
+    quote.packageSnapshot?.cancellationPolicyCode,
+    quote.packageSnapshot?.cancellationPolicyVersion,
+    'packageSnapshot'
+  );
+  push(quote.cancellationPolicyCode, quote.cancellationPolicyVersion, 'quote');
+
+  if (candidates.length) {
+    const distinct = new Set(candidates.map((c) => `${c.code}@${c.version}`));
+    if (distinct.size > 1) {
       throw new CancellationPolicyError(
-        'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
-        'Cancellation policy code and version must be supplied together'
+        'CANCELLATION_POLICY_IDENTITY_CONFLICT',
+        'Cancellation policy sources disagree on code/version'
       );
     }
-    const version = Number(explicitVersion);
-    if (!Number.isInteger(version) || version < 1) {
-      throw new CancellationPolicyError(
-        'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
-        'Cancellation policy version must be a positive integer'
-      );
-    }
-    return { code: String(explicitCode).trim().toLowerCase(), version };
+    return { code: candidates[0].code, version: candidates[0].version };
   }
 
   const defaultCode = deps.defaultCancellationPolicyCode;
@@ -843,9 +859,16 @@ function resolveQuoteCancellationPolicyIdentity(quote, deps = {}) {
       'Quote is missing cancellationPolicyCode/version'
     );
   }
+  const version = Number(defaultVersion);
+  if (!Number.isInteger(version) || version < 1) {
+    throw new CancellationPolicyError(
+      'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
+      'Cancellation policy version must be a positive integer (default)'
+    );
+  }
   return {
     code: String(defaultCode).trim().toLowerCase(),
-    version: Number(defaultVersion)
+    version
   };
 }
 

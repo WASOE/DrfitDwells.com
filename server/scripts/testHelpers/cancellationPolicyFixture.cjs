@@ -1,6 +1,9 @@
 'use strict';
 
 const CancellationPolicy = require('../../models/CancellationPolicy');
+const {
+  buildCancellationPolicySnapshot
+} = require('../../services/cancellationPolicyService');
 
 function policyDocument({
   code = 'normal-stay-standard',
@@ -71,8 +74,13 @@ async function seedDefaultCancellationPolicies() {
   ]);
 }
 
+function policySnapshotFixture(code = 'normal-stay-standard', version = 2) {
+  return buildCancellationPolicySnapshot(policyDocument({ code, version }));
+}
+
 module.exports = {
   policyDocument,
+  policySnapshotFixture,
   seedCancellationPolicy,
   seedDefaultCancellationPolicies
 };

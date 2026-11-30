@@ -11,7 +11,8 @@ const { STRIPE_API_VERSION } = require('../config/stripeApiVersion');
 const Booking = require('../models/Booking');
 const BookingInstallment = require('../models/BookingInstallment');
 const {
-  calculateCancellationOutcome
+  calculateCancellationOutcome,
+  buildCancellationPolicySnapshot
 } = require('./cancellationPolicyService');
 const {
   issueStayCreditForPaidInstallment
@@ -44,6 +45,45 @@ function resolveFrozenCancellationPolicy(booking) {
   );
 }
 
+/**
+ * Validate policy evidence before any invoice, credit, or inventory mutation.
+ * Missing, malformed, or unevaluable evidence is never treated as outside-window.
+ */
+function assertSettlementPolicyEvidence(booking, now = new Date()) {
+  const snapshot = resolveFrozenCancellationPolicy(booking);
+  if (!snapshot) {
+    throw new SplitCancellationSettlementError(
+      'SPLIT_CANCELLATION_POLICY_EVIDENCE_MISSING',
+      'Cancellation settlement requires a frozen cancellation policy snapshot'
+    );
+  }
+  let normalized;
+  try {
+    normalized = buildCancellationPolicySnapshot(snapshot);
+  } catch (error) {
+    throw new SplitCancellationSettlementError(
+      'SPLIT_CANCELLATION_POLICY_MALFORMED',
+      error?.message || 'Cancellation policy snapshot is malformed'
+    );
+  }
+  try {
+    calculateCancellationOutcome({
+      policySnapshot: normalized,
+      arrivalDate: booking.checkIn,
+      bookingTimestamp: booking.createdAt || now,
+      cancellationTimestamp: now,
+      cancellableAmount: 0,
+      eventType: 'customer_cancellation'
+    });
+  } catch (error) {
+    throw new SplitCancellationSettlementError(
+      'SPLIT_CANCELLATION_POLICY_UNEVALUABLE',
+      error?.message || 'Cancellation policy cannot be evaluated'
+    );
+  }
+  return normalized;
+}
+
 function eurosToCents(euros) {
   return Math.round(Number(euros) * 100);
 }
@@ -54,7 +94,10 @@ function eurosToCents(euros) {
 function isWithinCancellationWindow({ booking, now = new Date() }) {
   const policySnapshot = resolveFrozenCancellationPolicy(booking);
   if (!policySnapshot) {
-    return { withinWindow: false, quote: null, reason: 'no_frozen_policy' };
+    throw new SplitCancellationSettlementError(
+      'SPLIT_CANCELLATION_POLICY_EVIDENCE_MISSING',
+      'Cancellation policy evidence is missing'
+    );
   }
   const paidEuros =
     (Number(booking.stripePaidAmountCents) || 0) / 100 || Number(booking.totalPrice) || 0;
@@ -73,7 +116,10 @@ function isWithinCancellationWindow({ booking, now = new Date() }) {
       reason: quote.decisionReasonCode
     };
   } catch (err) {
-    return { withinWindow: false, quote: null, reason: err.code || 'policy_eval_failed' };
+    throw new SplitCancellationSettlementError(
+      'SPLIT_CANCELLATION_POLICY_UNEVALUABLE',
+      err?.message || 'Cancellation policy cannot be evaluated'
+    );
   }
 }
 
@@ -227,6 +273,8 @@ async function settleSplitBookingCancellation({
   if (!installments.length) {
     return { skipped: true, reason: 'no_installments' };
   }
+
+  assertSettlementPolicyEvidence(booking, now);
 
   const window = isWithinCancellationWindow({ booking, now });
   const stripeClient = getStripe(stripe);

@@ -419,6 +419,15 @@ function buildBookingData({
     }
   }
 
+  // Legacy (non-lease) finalize must still persist the immutable policy evidence.
+  const quotePolicy = session?.quoteSnapshot?.cancellationPolicySnapshot;
+  if (quotePolicy && !bookingData.resourceFinalizationSnapshot) {
+    bookingData.resourceFinalizationSnapshot = {
+      quoteSnapshotHash: session.quoteSnapshotHash || null,
+      cancellationPolicy: quotePolicy
+    };
+  }
+
   return { bookingData, initialStatus, stripePaymentVerified };
 }
 

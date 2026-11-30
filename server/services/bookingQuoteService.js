@@ -56,21 +56,22 @@ function roundMoney(value) {
   return Math.round(Number(value) * 100) / 100;
 }
 
+let injectedPolicyLoader = null;
+function __setQuoteCancellationPolicyLoaderForTesting(loader) {
+  injectedPolicyLoader = typeof loader === 'function' ? loader : null;
+}
+
 /**
  * Attach the immutable cancellation policy snapshot for a new quote.
  * Explicit rate-plan/package identity wins; otherwise the server default applies.
  * Never accepts client-supplied policy fields.
  */
 async function attachQuoteCancellationPolicy(quote, ratePlan, deps = {}) {
-  const mongoose = require('mongoose');
-  const hasLoader = typeof deps.loadCancellationPolicyByCodeVersion === 'function';
-  if (mongoose.connection.readyState !== 1 && !hasLoader) {
-    // Unit-test/offline quote paths have no policy store; production always has Mongo.
-    return quote;
-  }
   try {
     return await applyCancellationPolicyToQuote(quote, {
       ...deps,
+      loadCancellationPolicyByCodeVersion:
+        deps.loadCancellationPolicyByCodeVersion || injectedPolicyLoader,
       cancellationPolicyCode: ratePlan?.cancellationPolicy?.code || undefined,
       cancellationPolicyVersion: ratePlan?.cancellationPolicy?.version ?? undefined,
       defaultCancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
@@ -1119,5 +1120,6 @@ module.exports = {
   toCanonicalLodgingBreakdown,
   isFixedPackagePublicRequest,
   verifyPaymentIntentPromoMetadata,
-  paymentIntentMatchesVoucherCheckout
+  paymentIntentMatchesVoucherCheckout,
+  __setQuoteCancellationPolicyLoaderForTesting
 };

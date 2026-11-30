@@ -67,8 +67,20 @@ async function resolveCancellationPolicyEvidence(booking, { settlement = null, d
         }
       : null;
 
-  const identity = operatorIdentity || acceptedIdentity;
-  const source = operatorIdentity ? 'ops_explicit' : 'legal_acceptance';
+  if (
+    operatorIdentity &&
+    acceptedIdentity &&
+    (operatorIdentity.code !== acceptedIdentity.code ||
+      operatorIdentity.version !== acceptedIdentity.version)
+  ) {
+    throw new CancellationPolicyError(
+      'LEGACY_POLICY_EVIDENCE_CONFLICT',
+      'Operator legacy policy identity conflicts with recorded contractual evidence'
+    );
+  }
+
+  const identity = acceptedIdentity || operatorIdentity;
+  const source = acceptedIdentity ? 'legal_acceptance' : 'ops_explicit';
 
   if (!identity || !identity.code || !Number.isInteger(identity.version)) {
     throw new CancellationPolicyError(
