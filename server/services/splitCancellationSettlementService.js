@@ -11,8 +11,7 @@ const { STRIPE_API_VERSION } = require('../config/stripeApiVersion');
 const Booking = require('../models/Booking');
 const BookingInstallment = require('../models/BookingInstallment');
 const {
-  calculateCancellationOutcome,
-  buildCancellationPolicySnapshot
+  calculateCancellationOutcome
 } = require('./cancellationPolicyService');
 const {
   issueStayCreditForPaidInstallment
@@ -59,7 +58,21 @@ function assertSettlementPolicyEvidence(booking, now = new Date()) {
   }
   let normalized;
   try {
-    normalized = buildCancellationPolicySnapshot(snapshot);
+    const required = [
+      'code',
+      'version',
+      'policyType',
+      'refundTiers',
+      'correctionWindowHours',
+      'correctionWindowMinDaysBeforeArrival',
+      'noShowRefundPercent',
+      'earlyDepartureRefundPercent'
+    ];
+    const missing = required.filter((key) => snapshot[key] == null);
+    if (missing.length || !Array.isArray(snapshot.refundTiers) || !snapshot.refundTiers.length) {
+      throw new Error(`Missing policy fields: ${missing.join(', ') || 'refundTiers'}`);
+    }
+    normalized = snapshot;
   } catch (error) {
     throw new SplitCancellationSettlementError(
       'SPLIT_CANCELLATION_POLICY_MALFORMED',

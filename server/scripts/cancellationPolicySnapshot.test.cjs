@@ -248,6 +248,18 @@ test('legal acceptance must match the quote policy; legacy quotes without snapsh
   );
 });
 
+test('existing checkout keeps its stored policy when a newer active policy exists', async () => {
+  await seedCancellationPolicy({ version: 4, status: 'active' });
+  const stored = { cancellationPolicySnapshot: { code: 'normal-stay-standard', version: 2 } };
+  assert.doesNotThrow(() =>
+    assertAcceptedPolicyMatchesQuote(stored, { code: 'normal-stay-standard', version: 2 })
+  );
+  assert.throws(
+    () => assertAcceptedPolicyMatchesQuote(stored, { code: 'normal-stay-standard', version: 4 }),
+    /does not match quote policy/
+  );
+});
+
 test('historical booking uses explicit legal-acceptance evidence; missing evidence fails closed', async () => {
   const withEvidence = await resolveCancellationPolicyEvidence({
     legalAcceptance: { cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 2 }
