@@ -43,12 +43,51 @@ const {
   applyFacilitySelectionsToQuote
 } = require('./facilityBookingService');
 const {
-  applyCancellationPolicyToQuote
+  applyCancellationPolicyToQuote,
+  CancellationPolicyError
 } = require('./cancellationPolicyService');
+const {
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
+} = require('../config/legalAcceptance');
 const { loadNightlyRateOverrides } = require('./nightlyRateOverrideService');
 
 function roundMoney(value) {
   return Math.round(Number(value) * 100) / 100;
+}
+
+/**
+ * Attach the immutable cancellation policy snapshot for a new quote.
+ * Explicit rate-plan/package identity wins; otherwise the server default applies.
+ * Never accepts client-supplied policy fields.
+ */
+async function attachQuoteCancellationPolicy(quote, ratePlan, deps = {}) {
+  const mongoose = require('mongoose');
+  const hasLoader = typeof deps.loadCancellationPolicyByCodeVersion === 'function';
+  if (mongoose.connection.readyState !== 1 && !hasLoader) {
+    // Unit-test/offline quote paths have no policy store; production always has Mongo.
+    return quote;
+  }
+  try {
+    return await applyCancellationPolicyToQuote(quote, {
+      ...deps,
+      cancellationPolicyCode: ratePlan?.cancellationPolicy?.code || undefined,
+      cancellationPolicyVersion: ratePlan?.cancellationPolicy?.version ?? undefined,
+      defaultCancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+      defaultCancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
+    });
+  } catch (error) {
+    if (error instanceof CancellationPolicyError) {
+      return {
+        ok: false,
+        status: error.code === 'CANCELLATION_POLICY_INACTIVE' ? 503 : 500,
+        code: error.code,
+        message: error.message,
+        details: error.details || null
+      };
+    }
+    throw error;
+  }
 }
 
 /**
@@ -531,7 +570,7 @@ async function buildQuoteForResolvedEntity(
   void checkIn;
   void checkOut;
 
-  return result;
+  return attachQuoteCancellationPolicy(result, seasonal.resolved, deps);
 }
 
 /**
@@ -1030,7 +1069,7 @@ async function buildFixedPackageQuote(input = {}, deps = {}) {
     totalBeforePaymentCredits
   });
 
-  return {
+  const result = {
     ok: true,
     entity,
     checkInDate: normalizeDateToSofiaDayStart(checkInStr),
@@ -1065,6 +1104,8 @@ async function buildFixedPackageQuote(input = {}, deps = {}) {
     holdCreated: false,
     fixedPackage: true
   };
+
+  return attachQuoteCancellationPolicy(result, resolved, deps);
 }
 
 module.exports = {

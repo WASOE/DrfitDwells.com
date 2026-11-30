@@ -188,6 +188,8 @@ async function settleSplitBookingCancellation({
   actorId = 'system',
   now = new Date(),
   stripe = null,
+  legacyPolicySnapshot = null,
+  policyEvidenceSource = 'frozen_snapshot',
   BookingModel = Booking,
   BookingInstallmentModel = BookingInstallment
 } = {}) {
@@ -212,6 +214,12 @@ async function settleSplitBookingCancellation({
   }
 
   booking = liveBooking;
+  if (legacyPolicySnapshot && !resolveFrozenCancellationPolicy(booking)) {
+    booking = {
+      ...(typeof booking.toObject === 'function' ? booking.toObject() : booking),
+      cancellationPolicySnapshot: legacyPolicySnapshot
+    };
+  }
 
   const installments = await BookingInstallmentModel.find({ bookingId: booking._id }).sort({
     sequence: 1
@@ -397,6 +405,7 @@ async function settleSplitBookingCancellation({
       allocatedAt: now,
       // Final settledAt only when all components complete (no pending cash).
       settledAt: fullySettled ? now : null,
+      policyEvidenceSource,
       withinCancellationWindow: window.withinWindow,
       windowReason: window.reason || null,
       cashRefundCents,

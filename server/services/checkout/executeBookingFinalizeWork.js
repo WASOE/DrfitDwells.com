@@ -2526,6 +2526,7 @@ module.exports = {
   bookingMatchesCheckoutFingerprint,
   buildCheckoutFingerprintFromContext,
   buildBookingData,
+  buildResourceFinalizationSnapshot,
   resolveCabinTypeUnitForFinalize,
   assertCabinTypeBookingHasUnitBeforeSave,
   createDefaultDependencies,

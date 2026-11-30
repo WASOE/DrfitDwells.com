@@ -194,6 +194,25 @@ function buildRequestMetaFromReq(req) {
  * Validate client-supplied finalize fields and assemble the stored finalizeIntent.
  * Server owns: schemaVersion, capturedAt, requestMeta, legal text/version equality checks.
  */
+/**
+ * Ensures legal acceptance matches the policy that was disclosed by the quote.
+ * Missing quote snapshot is legacy and intentionally allowed here; the
+ * cancellation settlement path applies explicit legacy evidence rules.
+ */
+function assertAcceptedPolicyMatchesQuote(quoteSnapshot, accepted) {
+  const policy = quoteSnapshot?.cancellationPolicySnapshot;
+  if (!policy) return;
+  const expectedCode = String(policy.code || '').trim().toLowerCase();
+  const expectedVersion = Number(policy.version);
+  const acceptedCode = String(accepted?.code || '').trim().toLowerCase();
+  const acceptedVersion = Number(accepted?.version);
+  if (expectedCode !== acceptedCode || expectedVersion !== acceptedVersion) {
+    throw validationError('legalAcceptance policy does not match quote policy', {
+      field: 'legalAcceptance.cancellationPolicyVersion'
+    });
+  }
+}
+
 function buildValidatedFinalizeIntent({ body, requestMeta, capturedAt, quoteSnapshot }) {
   if (!body || typeof body !== 'object') {
     throw validationError('finalizeIntent body is required');
@@ -273,6 +292,12 @@ function buildValidatedFinalizeIntent({ body, requestMeta, capturedAt, quoteSnap
       field: 'legalAcceptance.cancellationPolicyVersion'
     });
   }
+
+  // Booking evidence must match the policy disclosed by the immutable checkout quote.
+  assertAcceptedPolicyMatchesQuote(quoteSnapshot, {
+    code: cancellationPolicyCode,
+    version: cancellationPolicyVersion
+  });
   // Exact allowlist only (legacy + approved EN/BG). Preserve the submitted approved string.
   if (!isApprovedCheckbox1TextSnapshot(legal.checkbox1TextSnapshot)) {
     throw validationError('legalAcceptance.checkbox1TextSnapshot mismatch', {
@@ -1121,6 +1146,7 @@ module.exports = {
   isFinalizeIntentPersistEnabled,
   isFinalizeIntentRequiredForPiEnabled,
   buildRequestMetaFromReq,
+  assertAcceptedPolicyMatchesQuote,
   buildValidatedFinalizeIntent,
   buildFinalizeIntentHashPayload,
   hashFinalizeIntent,

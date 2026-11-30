@@ -9,6 +9,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
+const { seedDefaultCancellationPolicies } = require('./testHelpers/cancellationPolicyFixture.cjs');
 
 const CheckoutSession = require('../models/CheckoutSession');
 const {
@@ -75,6 +76,7 @@ function baseInput(overrides = {}) {
 test.before(async () => {
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri(), { serverSelectionTimeoutMS: 10000 });
+  await seedDefaultCancellationPolicies();
   await CheckoutSession.syncIndexes();
 });
 
