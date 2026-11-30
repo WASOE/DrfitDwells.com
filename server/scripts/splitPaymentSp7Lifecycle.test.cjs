@@ -8,6 +8,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
+const { policySnapshotFixture } = require('./testHelpers/cancellationPolicyFixture.cjs');
 
 const Booking = require('../models/Booking');
 const BookingInstallment = require('../models/BookingInstallment');
@@ -66,19 +67,14 @@ function futureDue(days) {
 
 function policySnapshotFullRefund() {
   return {
-    code: 'normal-stay',
-    version: 1,
-    currency: 'EUR',
+    ...policySnapshotFixture('normal-stay-standard', 2),
     correctionWindowHours: 24,
     correctionWindowMinDaysBeforeArrival: 7,
     refundTiers: [
-      { minDaysBeforeArrival: 30, refundPercent: 100 },
-      { minDaysBeforeArrival: 14, refundPercent: 50 },
-      { minDaysBeforeArrival: 0, refundPercent: 0 }
-    ],
-    noShowRefundPercent: 0,
-    earlyDepartureRefundPercent: 0,
-    organizerCancellationRule: { allowFullRefundOrReplacement: true, requiresManualExecution: true }
+      { minDaysBeforeArrival: 30, maxDaysBeforeArrival: null, refundPercent: 100 },
+      { minDaysBeforeArrival: 14, maxDaysBeforeArrival: 29, refundPercent: 50 },
+      { minDaysBeforeArrival: 0, maxDaysBeforeArrival: 13, refundPercent: 0 }
+    ]
   };
 }
 

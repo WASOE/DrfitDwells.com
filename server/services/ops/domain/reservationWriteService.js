@@ -844,13 +844,19 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
     const {
       settleSplitBookingCancellation
     } = require('../../splitCancellationSettlementService');
+    const {
+      resolveCancellationPolicyEvidence
+    } = require('../../cancellationPolicyEvidenceService');
+    const evidence = await resolveCancellationPolicyEvidence(booking, { settlement });
     const stripe = ctx?.stripe || null;
     const split = await settleSplitBookingCancellation({
       booking,
       reason,
       actorId,
       now: recordedAt,
-      stripe
+      stripe,
+      legacyPolicySnapshot: evidence.snapshot,
+      policyEvidenceSource: evidence.source
     });
     if (split.skipped) {
       // fall through to manual settlement

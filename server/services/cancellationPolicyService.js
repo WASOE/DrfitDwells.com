@@ -771,28 +771,8 @@ async function applyCancellationPolicyToQuote(quote, deps = {}) {
   void quote.refundPercentOverride;
   void quote.cancellationPolicyOverride;
 
-  const code =
-    deps.cancellationPolicyCode ||
-    quote.ratePlan?.cancellationPolicyCode ||
-    quote.packageSnapshot?.cancellationPolicyCode ||
-    quote.cancellationPolicyCode;
-  const version =
-    deps.cancellationPolicyVersion != null
-      ? deps.cancellationPolicyVersion
-      : quote.ratePlan?.cancellationPolicyVersion != null
-        ? quote.ratePlan.cancellationPolicyVersion
-        : quote.packageSnapshot?.cancellationPolicyVersion != null
-          ? quote.packageSnapshot.cancellationPolicyVersion
-          : quote.cancellationPolicyVersion;
-
-  if (!code || version == null) {
-    throw new CancellationPolicyError(
-      'CANCELLATION_POLICY_REF_MISSING',
-      'Quote is missing cancellationPolicyCode/version'
-    );
-  }
-
-  const snapshot = await resolveCancellationPolicySnapshot(code, version, deps);
+  const identity = resolveQuoteCancellationPolicyIdentity(quote, deps);
+  const snapshot = await resolveCancellationPolicySnapshot(identity.code, identity.version, deps);
 
   if (snapshot.status !== 'active') {
     throw new CancellationPolicyError(
@@ -803,6 +783,8 @@ async function applyCancellationPolicyToQuote(quote, deps = {}) {
 
   return {
     ...quote,
+    cancellationPolicyCode: identity.code,
+    cancellationPolicyVersion: identity.version,
     ratePlan: quote.ratePlan ? { ...quote.ratePlan } : quote.ratePlan,
     packageSnapshot: quote.packageSnapshot
       ? { ...quote.packageSnapshot }
@@ -811,6 +793,82 @@ async function applyCancellationPolicyToQuote(quote, deps = {}) {
     totalPrice: quote.totalPrice,
     stripeRefundCreated: false,
     bookingMutated: false
+  };
+}
+
+/**
+ * Deterministic policy identity for a quote.
+ * Explicit rate-plan/package identity wins; otherwise an explicit server default
+ * must be supplied. Partial identities fail closed instead of guessing.
+ */
+function resolveQuoteCancellationPolicyIdentity(quote, deps = {}) {
+  const candidates = [];
+  const push = (code, version, source) => {
+    const hasCode = code != null && String(code).trim() !== '';
+    const hasVersion = version != null;
+    if (!hasCode && !hasVersion) return;
+    if (!hasCode || !hasVersion) {
+      throw new CancellationPolicyError(
+        'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
+        `Cancellation policy code and version must both be present (${source})`
+      );
+    }
+    const normalizedVersion = Number(version);
+    if (!Number.isInteger(normalizedVersion) || normalizedVersion < 1) {
+      throw new CancellationPolicyError(
+        'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
+        `Cancellation policy version must be a positive integer (${source})`
+      );
+    }
+    candidates.push({
+      code: String(code).trim().toLowerCase(),
+      version: normalizedVersion,
+      source
+    });
+  };
+
+  push(deps.cancellationPolicyCode, deps.cancellationPolicyVersion, 'explicit');
+  push(
+    quote.ratePlan?.cancellationPolicyCode,
+    quote.ratePlan?.cancellationPolicyVersion,
+    'ratePlan'
+  );
+  push(
+    quote.packageSnapshot?.cancellationPolicyCode,
+    quote.packageSnapshot?.cancellationPolicyVersion,
+    'packageSnapshot'
+  );
+  push(quote.cancellationPolicyCode, quote.cancellationPolicyVersion, 'quote');
+
+  if (candidates.length) {
+    const distinct = new Set(candidates.map((c) => `${c.code}@${c.version}`));
+    if (distinct.size > 1) {
+      throw new CancellationPolicyError(
+        'CANCELLATION_POLICY_IDENTITY_CONFLICT',
+        'Cancellation policy sources disagree on code/version'
+      );
+    }
+    return { code: candidates[0].code, version: candidates[0].version };
+  }
+
+  const defaultCode = deps.defaultCancellationPolicyCode;
+  const defaultVersion = deps.defaultCancellationPolicyVersion;
+  if (!defaultCode || defaultVersion == null) {
+    throw new CancellationPolicyError(
+      'CANCELLATION_POLICY_REF_MISSING',
+      'Quote is missing cancellationPolicyCode/version'
+    );
+  }
+  const version = Number(defaultVersion);
+  if (!Number.isInteger(version) || version < 1) {
+    throw new CancellationPolicyError(
+      'CANCELLATION_POLICY_IDENTITY_AMBIGUOUS',
+      'Cancellation policy version must be a positive integer (default)'
+    );
+  }
+  return {
+    code: String(defaultCode).trim().toLowerCase(),
+    version
   };
 }
 
@@ -830,5 +888,6 @@ module.exports = {
   evaluateDateTransferEligibility,
   evaluateNameTransferEligibility,
   resolveCancellationPolicySnapshot,
+  resolveQuoteCancellationPolicyIdentity,
   applyCancellationPolicyToQuote
 };

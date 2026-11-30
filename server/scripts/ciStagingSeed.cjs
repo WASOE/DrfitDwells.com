@@ -31,6 +31,7 @@ async function main() {
   const Cabin = require('../models/Cabin');
   const GiftVoucher = require('../models/GiftVoucher');
   const CreatorPartner = require('../models/CreatorPartner');
+  const CancellationPolicy = require('../models/CancellationPolicy');
 
   await Cabin.deleteMany({ slug: 'ci-staging-cabin' });
   await Cabin.create({
@@ -46,6 +47,61 @@ async function main() {
     archivedAt: null,
     inventoryMode: 'single'
   });
+
+  // Synthetic active cancellation policy required by quote-to-booking snapshots.
+  await CancellationPolicy.updateOne(
+    { code: 'normal-stay-standard', version: 2 },
+    {
+      $set: {
+        internalName: 'CI staging normal stay policy v2',
+        status: 'active',
+        policyType: 'normal_stay',
+        correctionWindowHours: 48,
+        correctionWindowMinDaysBeforeArrival: 14,
+        refundTiers: [
+          { minDaysBeforeArrival: 30, maxDaysBeforeArrival: null, refundPercent: 100 },
+          { minDaysBeforeArrival: 14, maxDaysBeforeArrival: 29, refundPercent: 50 },
+          { minDaysBeforeArrival: 0, maxDaysBeforeArrival: 13, refundPercent: 0 }
+        ],
+        cashRefundAdminFeeCents: 0,
+        bookingCreditRules: {
+          enabled: true,
+          minDaysBeforeArrival: 0,
+          creditPercent: 100,
+          requiresExplicitChoice: true,
+          subjectToAvailability: true
+        },
+        noShowRefundPercent: 0,
+        earlyDepartureRefundPercent: 0,
+        dateTransferRules: {
+          enabled: true,
+          maxTransfers: 1,
+          minDaysBeforeArrival: 14,
+          compatibleRatePlanCodes: [],
+          subjectToAvailability: true,
+          higherPriceDifferencePayable: true,
+          replacementBecomesNonRefundable: true
+        },
+        nameTransferRules: {
+          enabled: true,
+          maxTransfers: 1,
+          minDaysBeforeArrival: 14,
+          free: true,
+          identityOnly: true
+        },
+        organizerCancellationRule: {
+          allowFullRefundOrReplacement: true,
+          requiresManualExecution: true,
+          ordinaryWeatherNotAutomatic: true,
+          statutoryExceptionManualReview: true
+        },
+        nonQualifyingCancellationReasons: [],
+        travelInsuranceRecommendation: 'Travel insurance is recommended.',
+        legalReviewStatus: 'approved'
+      }
+    },
+    { upsert: true }
+  );
 
   await GiftVoucher.collection.createIndex(
     { purchaseRequestId: 1 },

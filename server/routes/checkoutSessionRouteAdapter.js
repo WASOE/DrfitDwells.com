@@ -190,7 +190,8 @@ function buildEnsureQuoteFromPublicResult(quoteResult) {
     voucherAppliedCents: quoteResult.voucherAppliedCents,
     remainingDueCents: quoteResult.remainingDueCents,
     fullVoucherCoverage: quoteResult.fullVoucherCoverage,
-    ratePlan: quoteResult.ratePlan || null
+    ratePlan: quoteResult.ratePlan || null,
+    cancellationPolicySnapshot: quoteResult.cancellationPolicySnapshot || null
   };
 }
 

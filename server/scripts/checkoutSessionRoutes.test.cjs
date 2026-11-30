@@ -23,6 +23,7 @@ const bookingQuoteService = require('../services/bookingQuoteService');
 const checkoutSessionRouteAdapter = require('../routes/checkoutSessionRouteAdapter');
 const { ensureCanonicalPaymentIntent } = require('../services/checkout/checkoutCanonicalPaymentIntentService');
 const { CheckoutSessionError, CHECKOUT_SESSION_ERROR_CODES } = require('../services/checkout/checkoutSessionErrors');
+const { seedDefaultCancellationPolicies } = require('./testHelpers/cancellationPolicyFixture.cjs');
 
 let mongoServer;
 let app;
@@ -125,6 +126,7 @@ test.before(async () => {
   savedCheckoutSessionV2 = process.env.CHECKOUT_SESSION_V2;
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri(), { serverSelectionTimeoutMS: 10000 });
+  await seedDefaultCancellationPolicies();
   await CheckoutSession.syncIndexes();
   await GiftVoucher.syncIndexes();
   await PromoCode.syncIndexes();

@@ -4,6 +4,7 @@ const express = require('express');
 const request = require('supertest');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
+const { seedDefaultCancellationPolicies } = require('./testHelpers/cancellationPolicyFixture.cjs');
 
 const GiftVoucher = require('../models/GiftVoucher');
 const GiftVoucherEvent = require('../models/GiftVoucherEvent');
@@ -15,6 +16,9 @@ const CheckoutSession = require('../models/CheckoutSession');
 const bookingQuoteService = require('../services/bookingQuoteService');
 const bookingRoutes = require('../routes/bookingRoutes');
 const {
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
   LEGAL_ACCEPTANCE_TERMS_VERSION,
   LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
   LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
@@ -83,6 +87,9 @@ function withFinalizeDetails(payload) {
       acceptedActivityRisk: true,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
+      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
       checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale: 'en'
@@ -110,6 +117,7 @@ test.before(async () => {
   savedCheckoutSessionV2 = process.env.CHECKOUT_SESSION_V2;
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri(), { serverSelectionTimeoutMS: 10000 });
+  await seedDefaultCancellationPolicies();
   await CheckoutSession.syncIndexes();
   await GiftVoucher.syncIndexes();
   await GiftVoucherRedemption.syncIndexes();
@@ -549,6 +557,9 @@ test('expired/missing reservation with paid PI opens payment_finalization_failur
       acceptedActivityRisk: true,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
+      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
       checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT
     }
@@ -613,6 +624,9 @@ test('partial paid booking rejects PI metadata/redemption mismatch and opens man
       acceptedActivityRisk: true,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
+      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
       checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT
     }
