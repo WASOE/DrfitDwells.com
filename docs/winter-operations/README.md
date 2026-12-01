@@ -153,6 +153,9 @@ later configuration or feature-flag changes between checkout and finalization.
 - Configs and policy v3 are created as **drafts** by scripts (dry-run by
   default; `--apply` required; activation requires `legalReviewStatus: approved`).
 - No production mutation, deployment or policy activation occurs in this batch.
+- Production activation prerequisites (transactions, final EN/BG documents,
+  explicit legal approval, verified document accessibility) are recorded in
+  [PRODUCTION_ACTIVATION_PREREQUISITES.md](./PRODUCTION_ACTIVATION_PREREQUISITES.md).
 
 ## Legal documents for content review
 
