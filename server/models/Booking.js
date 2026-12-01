@@ -807,6 +807,7 @@ const bookingSchema = new mongoose.Schema({
         participants: { type: mongoose.Schema.Types.Mixed, default: null },
         facilitySelections: { type: mongoose.Schema.Types.Mixed, default: null },
         cancellationPolicy: { type: mongoose.Schema.Types.Mixed, default: null },
+        winterEvidence: { type: mongoose.Schema.Types.Mixed, default: null },
         nightlyPricing: { type: mongoose.Schema.Types.Mixed, default: null }
       },
       { _id: false }

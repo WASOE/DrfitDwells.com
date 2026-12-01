@@ -48,8 +48,16 @@ const {
 } = require('./cancellationPolicyService');
 const {
   LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
 } = require('../config/legalAcceptance');
+const {
+  resolveWinterContext
+} = require('./winter/winterConfigService');
+const {
+  buildWinterEvidence,
+  evidenceFromPolicy
+} = require('./winter/winterEvidenceService');
 const { loadNightlyRateOverrides } = require('./nightlyRateOverrideService');
 
 function roundMoney(value) {
@@ -66,17 +74,30 @@ function __setQuoteCancellationPolicyLoaderForTesting(loader) {
  * Explicit rate-plan/package identity wins; otherwise the server default applies.
  * Never accepts client-supplied policy fields.
  */
-async function attachQuoteCancellationPolicy(quote, ratePlan, deps = {}) {
+async function attachQuoteCancellationPolicy(quote, ratePlan, deps = {}, policyIdentity = null) {
   try {
-    return await applyCancellationPolicyToQuote(quote, {
+    const attached = await applyCancellationPolicyToQuote(quote, {
       ...deps,
       loadCancellationPolicyByCodeVersion:
         deps.loadCancellationPolicyByCodeVersion || injectedPolicyLoader,
-      cancellationPolicyCode: ratePlan?.cancellationPolicy?.code || undefined,
-      cancellationPolicyVersion: ratePlan?.cancellationPolicy?.version ?? undefined,
+      cancellationPolicyCode: policyIdentity?.code || ratePlan?.cancellationPolicy?.code || undefined,
+      cancellationPolicyVersion:
+        policyIdentity?.version ?? ratePlan?.cancellationPolicy?.version ?? undefined,
       defaultCancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
       defaultCancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
     });
+    if (attached?.ok !== false && attached?.cancellationPolicySnapshot) {
+      const snapshot = attached.cancellationPolicySnapshot;
+      const documentUrl =
+        snapshot.winterConditions?.documentUrl ||
+        LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL;
+      attached.cancellationPolicy = {
+        code: snapshot.code,
+        version: snapshot.version,
+        url: documentUrl
+      };
+    }
+    return attached;
   } catch (error) {
     if (error instanceof CancellationPolicyError) {
       return {
@@ -571,7 +592,31 @@ async function buildQuoteForResolvedEntity(
   void checkIn;
   void checkOut;
 
-  return attachQuoteCancellationPolicy(result, seasonal.resolved, deps);
+  const winterResolver = deps.resolveWinterContext || resolveWinterContext;
+  const winter = await winterResolver({
+    checkIn: checkInDate,
+    checkOut: checkOutDate,
+    entity,
+    now: deps.now || new Date()
+  });
+  const policyIdentity = winter.applicable
+    ? { code: winter.config.policyCode, version: winter.config.policyVersion }
+    : null;
+
+  const attached = await attachQuoteCancellationPolicy(
+    result,
+    seasonal.resolved,
+    deps,
+    policyIdentity
+  );
+  if (attached?.ok !== false && winter.applicable) {
+    attached.winterEvidence = evidenceFromPolicy(
+      winter.config,
+      attached.cancellationPolicySnapshot,
+      { policyApplied: true }
+    );
+  }
+  return attached;
 }
 
 /**
@@ -1106,7 +1151,24 @@ async function buildFixedPackageQuote(input = {}, deps = {}) {
     fixedPackage: true
   };
 
-  return attachQuoteCancellationPolicy(result, resolved, deps);
+  const winterResolver = deps.resolveWinterContext || resolveWinterContext;
+  const winter = await winterResolver({
+    checkIn: checkInStr,
+    checkOut: checkOutStr,
+    entity,
+    now: deps.now || new Date()
+  });
+  const attached = await attachQuoteCancellationPolicy(result, resolved, deps);
+  if (attached?.ok !== false && winter.applicable) {
+    attached.winterEvidence = await buildWinterEvidence(winter.config, {
+      deps,
+      policyApplied: false
+    });
+    attached.winterEvidence.commercialPolicyCode = attached.cancellationPolicy?.code || null;
+    attached.winterEvidence.commercialPolicyVersion = attached.cancellationPolicy?.version || null;
+    attached.winterEvidence.commercialPolicyPreserved = true;
+  }
+  return attached;
 }
 
 module.exports = {

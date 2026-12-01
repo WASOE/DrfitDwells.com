@@ -2,8 +2,14 @@
 
 const CancellationPolicy = require('../../models/CancellationPolicy');
 const {
+  validateAndNormalizeCancellationPolicy,
   buildCancellationPolicySnapshot
 } = require('../../services/cancellationPolicyService');
+const WinterOperationsConfig = require('../../models/WinterOperationsConfig');
+const {
+  buildWinterPolicyV3Document,
+  DESTINATION_CONTENT
+} = require('../../services/winter/winterPolicyContent');
 
 function policyDocument({
   code = 'normal-stay-standard',
@@ -78,9 +84,51 @@ function policySnapshotFixture(code = 'normal-stay-standard', version = 2) {
   return buildCancellationPolicySnapshot(policyDocument({ code, version }));
 }
 
+async function seedWinterPolicyV3({ status = 'active' } = {}) {
+  const normalized = validateAndNormalizeCancellationPolicy(
+    buildWinterPolicyV3Document()
+  );
+  if (!normalized.ok) throw new Error(normalized.errors.join('; '));
+  return CancellationPolicy.create({ ...normalized.value, status });
+}
+
+async function seedWinterConfig({
+  destinationKey = 'valley',
+  status = 'active',
+  version = 1,
+  startsOn = '2026-12-01',
+  endsOn = '2027-04-01',
+  overrides = {}
+} = {}) {
+  const content = DESTINATION_CONTENT[destinationKey];
+  return WinterOperationsConfig.create({
+    key: 'winter-operations',
+    destinationKey,
+    version,
+    status,
+    startsOn,
+    endsOn,
+    propertyKind: destinationKey,
+    accommodationKeys: destinationKey === 'cabin'
+      ? ['the-cabin']
+      : ['a-frame', 'lux-cabin', 'stone-house'],
+    conditionsVersion: `${destinationKey}-winter-test`,
+    disclosureVersion: `${destinationKey}-winter-test`,
+    disclosure: { ...content.disclosure },
+    conditions: content.conditions,
+    policyCode: 'normal-stay-standard',
+    policyVersion: 3,
+    creditRequestsEnabled: false,
+    legalReviewStatus: 'approved',
+    ...overrides
+  });
+}
+
 module.exports = {
   policyDocument,
   policySnapshotFixture,
   seedCancellationPolicy,
-  seedDefaultCancellationPolicies
+  seedDefaultCancellationPolicies,
+  seedWinterPolicyV3,
+  seedWinterConfig
 };

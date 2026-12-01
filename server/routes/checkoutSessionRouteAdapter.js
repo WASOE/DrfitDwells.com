@@ -191,7 +191,9 @@ function buildEnsureQuoteFromPublicResult(quoteResult) {
     remainingDueCents: quoteResult.remainingDueCents,
     fullVoucherCoverage: quoteResult.fullVoucherCoverage,
     ratePlan: quoteResult.ratePlan || null,
-    cancellationPolicySnapshot: quoteResult.cancellationPolicySnapshot || null
+    cancellationPolicy: quoteResult.cancellationPolicy || null,
+    cancellationPolicySnapshot: quoteResult.cancellationPolicySnapshot || null,
+    winterEvidence: quoteResult.winterEvidence || null
   };
 }
 

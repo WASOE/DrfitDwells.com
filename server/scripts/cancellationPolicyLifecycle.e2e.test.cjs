@@ -41,7 +41,7 @@ const {
   LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
   LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT
 } = require('../config/legalAcceptance');
-const { seedDefaultCancellationPolicies, seedCancellationPolicy } = require('./testHelpers/cancellationPolicyFixture.cjs');
+const { seedDefaultCancellationPolicies, seedWinterPolicyV3, seedWinterConfig } = require('./testHelpers/cancellationPolicyFixture.cjs');
 
 let mongo;
 let app;
@@ -56,15 +56,15 @@ function daysFromNow(days) {
   return d;
 }
 
-function legalAcceptance() {
+function legalAcceptance(policy = null) {
   return {
     acceptedTermsAndCancellation: true,
     acceptedActivityRisk: true,
     termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
     activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-    cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-    cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-    cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
+    cancellationPolicyCode: policy?.code || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+    cancellationPolicyVersion: policy?.version || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+    cancellationPolicyUrl: policy?.url || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
     checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
     checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT
   };
@@ -220,9 +220,12 @@ test.beforeEach(async () => {
 });
 
 test('real quote->checkout->finalize persists policy and settles exactly once', async () => {
+  process.env.WINTER_OPERATIONS_ENABLED = '1';
+  await seedWinterPolicyV3({ status: 'active' });
+  await seedWinterConfig({ destinationKey: 'cabin', status: 'active' });
   const cabin = await Cabin.create({
-    name: 'E2E Policy Cabin',
-    slug: 'e2e-policy-cabin',
+    name: 'The Cabin',
+    slug: 'the-cabin',
     description: 'E2E policy test',
     capacity: 4,
     minGuests: 1,
@@ -230,6 +233,7 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
     minNights: 1,
     imageUrl: '/uploads/cabins/e2e.jpg',
     location: 'Bansko',
+    propertyKind: 'cabin',
     isActive: true,
     transportOptions: []
   });
@@ -253,9 +257,6 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
   const checkoutId = prepRes.body.details?.checkoutId;
   assert.ok(checkoutId);
 
-  // A newer policy becomes active after checkout creation; the checkout must keep v2.
-  await seedCancellationPolicy({ version: 3, status: 'active' });
-
   const finalizeBody = {
     guestInfo: {
       firstName: 'E2E',
@@ -263,7 +264,7 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
       email: 'e2e-policy@example.com',
       phone: '+359811111111'
     },
-    legalAcceptance: legalAcceptance(),
+    legalAcceptance: legalAcceptance({ code: 'normal-stay-standard', version: 3, url: '/legal/cancellation-policy-2026-12-01-v3.pdf' }),
     experienceKeys: []
   };
   const persistRes = await request(app)
@@ -288,7 +289,8 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
   const session = await CheckoutSession.findOne({ checkoutId }).lean();
   assert.ok(session.quoteSnapshot.cancellationPolicySnapshot, JSON.stringify(Object.keys(session.quoteSnapshot || {})));
   assert.equal(session.quoteSnapshot.cancellationPolicySnapshot.code, 'normal-stay-standard');
-  assert.equal(session.quoteSnapshot.cancellationPolicySnapshot.version, 2);
+  assert.equal(session.quoteSnapshot.cancellationPolicySnapshot.version, 3);
+  console.error('DOCURL', session.quoteSnapshot.cancellationPolicySnapshot.winterConditions?.documentUrl);
 
   const bookingRes = await request(app)
     .post('/api/bookings')
@@ -307,7 +309,7 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
         email: 'e2e-policy@example.com',
         phone: '+359811111111'
       },
-      legalAcceptance: legalAcceptance()
+      legalAcceptance: legalAcceptance({ code: 'normal-stay-standard', version: 3, url: '/legal/cancellation-policy-2026-12-01-v3.pdf' })
     });
   assert.equal(bookingRes.status, 201, JSON.stringify(bookingRes.body));
 
@@ -316,15 +318,18 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
   const frozen = booking.resourceFinalizationSnapshot?.cancellationPolicy;
   assert.ok(frozen, JSON.stringify(booking.resourceFinalizationSnapshot || null));
   assert.equal(frozen.code, 'normal-stay-standard');
-  assert.equal(frozen.version, 2);
+  assert.equal(frozen.version, 3);
   assert.deepEqual(frozen.refundTiers, session.quoteSnapshot.cancellationPolicySnapshot.refundTiers);
   assert.equal(booking.legalAcceptance.cancellationPolicyCode, 'normal-stay-standard');
-  assert.equal(booking.legalAcceptance.cancellationPolicyVersion, 2);
+  assert.equal(booking.legalAcceptance.cancellationPolicyVersion, 3);
+  assert.equal(booking.resourceFinalizationSnapshot.winterEvidence.destinationKey, 'cabin');
+  assert.match(booking.resourceFinalizationSnapshot.winterEvidence.disclosure.en, /already operates without running water/i);
+  assert.doesNotMatch(booking.resourceFinalizationSnapshot.winterEvidence.disclosure.en, /Frozen pipes/i);
 
   // Policy mutation after checkout must not change accepted booking evidence.
   const originalTiers = frozen.refundTiers.map((t) => ({ ...t }));
   await CancellationPolicy.updateOne(
-    { code: 'normal-stay-standard', version: 2 },
+    { code: 'normal-stay-standard', version: 3 },
     { $set: { refundTiers: [{ minDaysBeforeArrival: 0, maxDaysBeforeArrival: null, refundPercent: 0 }] } }
   );
   const reloaded = await Booking.findById(booking._id).lean();

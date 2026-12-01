@@ -279,13 +279,22 @@ function buildValidatedFinalizeIntent({ body, requestMeta, capturedAt, quoteSnap
     legal.cancellationPolicyUrl == null
       ? LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL
       : String(legal.cancellationPolicyUrl);
-  const expectedCancellationPolicyUrl =
-    cancellationPolicyVersion === LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
+  const quotePolicy = quoteSnapshot?.cancellationPolicySnapshot || null;
+  const allowedPolicyVersions = quotePolicy
+    ? [Number(quotePolicy.version)]
+    : [1, LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION];
+  const expectedCancellationPolicyUrl = quotePolicy
+    ? quotePolicy.winterConditions?.documentUrl ||
+      (Number(quotePolicy.version) === LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
+        ? LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
+        : LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL)
+    : cancellationPolicyVersion === LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
       ? LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
       : LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL;
+  const expectedPolicyCode = quotePolicy?.code || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE;
   if (
-    cancellationPolicyCode !== LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE ||
-    ![1, LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION].includes(cancellationPolicyVersion) ||
+    cancellationPolicyCode !== expectedPolicyCode ||
+    !allowedPolicyVersions.includes(cancellationPolicyVersion) ||
     cancellationPolicyUrl !== expectedCancellationPolicyUrl
   ) {
     throw validationError('legalAcceptance cancellation policy mismatch', {

@@ -10,6 +10,11 @@ import { JSDOM } from 'jsdom';
 import enBooking from '../i18n/locales/en/booking.json';
 import bgBooking from '../i18n/locales/bg/booking.json';
 import {
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
+} from '../constants/legalAcceptance';
+import {
   CONFIRM_TERMS_PATH,
   CONFIRM_CANCELLATION_POLICY_PATH,
   CONFIRM_BOOKING_CONSENT_BEFORE_KEY,
@@ -20,7 +25,8 @@ import {
   buildTermsConsentPlainText,
   buildTermsConsentPlainTextFromT,
   buildFinalizeIntentClientPayload,
-  buildCreateBookingPayload
+  buildCreateBookingPayload,
+  resolveCheckoutCancellationPolicy
 } from './ConfirmBooking.jsx';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -198,9 +204,55 @@ describe('ConfirmBooking cancellation consent (RP6A C2/C3)', () => {
     expect(SOURCE).not.toMatch(/LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT/);
   });
 
-  it('Terms and Cancellation Policy destinations match existing public routes', () => {
+  it('server-authoritative winter policy identity flows into both client payload builders', () => {
+    const winterPolicy = {
+      code: 'normal-stay-standard',
+      version: 3,
+      url: '/legal/cancellation-policy-2026-12-01-v3.pdf'
+    };
+    const finalize = buildFinalizeIntentClientPayload({
+      formData,
+      selectedExpKeys: new Set(),
+      language: 'en',
+      cancellationPolicy: winterPolicy
+    });
+    const create = buildCreateBookingPayload({
+      bookingEntityType: 'cabin',
+      bookingEntityId: 'cabin-1',
+      checkIn: new Date(2026, 11, 15),
+      checkOut: new Date(2026, 11, 18),
+      adults: 2,
+      children: 0,
+      selectedExpKeys: new Set(),
+      formData,
+      checkoutId: 'chk_winter',
+      voucherRedemptionId: null,
+      lockedPromoCode: null,
+      appliedVoucherCode: null,
+      language: 'en',
+      cancellationPolicy: winterPolicy
+    });
+    for (const payload of [finalize, create]) {
+      expect(payload.legalAcceptance.cancellationPolicyCode).toBe('normal-stay-standard');
+      expect(payload.legalAcceptance.cancellationPolicyVersion).toBe(3);
+      expect(payload.legalAcceptance.cancellationPolicyUrl).toBe(
+        '/legal/cancellation-policy-2026-12-01-v3.pdf'
+      );
+    }
+  });
+
+  it('resolveCheckoutCancellationPolicy falls back to legacy v2 constants without server identity', () => {
+    const fallback = resolveCheckoutCancellationPolicy(null);
+    expect(fallback.code).toBe(LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE);
+    expect(fallback.version).toBe(LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION);
+    expect(fallback.url).toBe(LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL);
+  });
+
+  it('Terms route is static; Cancellation Policy link is server-authoritative with public fallback', () => {
+    expect(SOURCE).toMatch(/to=\{CONFIRM_TERMS_PATH\}/);
+    expect(SOURCE).toContain('href={checkoutCancellationPolicyUrl}');
     expect(SOURCE).toMatch(
-      /to=\{CONFIRM_TERMS_PATH\}[\s\S]*?to=\{CONFIRM_CANCELLATION_POLICY_PATH\}/
+      /serverQuote\?\.cancellationPolicy\?\.url \|\| CONFIRM_CANCELLATION_POLICY_PATH/
     );
     expect(CONFIRM_TERMS_PATH).toBe('/terms');
     expect(CONFIRM_CANCELLATION_POLICY_PATH).toBe('/cancellation-policy');

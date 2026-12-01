@@ -217,6 +217,30 @@ const cancellationPolicySchema = new mongoose.Schema(
       type: [{ type: String, trim: true, maxlength: 200 }],
       default: []
     },
+    /** Versioned winter disclosure/conditions evidence (policy v3+). */
+    winterConditions: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    /** Distinct weather-postponement semantics; never reuses organizer failure. */
+    weatherPostponementRule: {
+      type: new mongoose.Schema(
+        {
+          enabled: { type: Boolean, default: false },
+          defaultResolution: {
+            type: String,
+            enum: ['alternative_dates_or_stay_credit', null],
+            default: null
+          },
+          adminFeeCents: { type: Number, min: 0, default: 0 },
+          requiresManualExecution: { type: Boolean, default: true },
+          ordinaryWeatherAutomatic: { type: Boolean, default: false },
+          mandatoryRightsUnaffected: { type: Boolean, default: true }
+        },
+        { _id: false }
+      ),
+      default: null
+    },
     travelInsuranceRecommendation: {
       type: String,
       trim: true,
