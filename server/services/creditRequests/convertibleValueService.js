@@ -107,10 +107,10 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
   if (recordedGiftVoucherApplied.reason) reasons.push(recordedGiftVoucherApplied.reason);
   const recordedStayCreditApplied = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS');
   if (recordedStayCreditApplied.reason) reasons.push(recordedStayCreditApplied.reason);
-  if (Math.abs(recordedGiftVoucherApplied.cents - redeemedVoucherCents) > 1) {
+  if (Math.abs(recordedGiftVoucherApplied.cents - redeemedVoucherCents) !== 0) {
     reasons.push('VOUCHER_REDEMPTION_EVIDENCE_MISMATCH');
   }
-  if (Math.abs(recordedStayCreditApplied.cents - redeemedStayCreditCents) > 1) {
+  if (Math.abs(recordedStayCreditApplied.cents - redeemedStayCreditCents) !== 0) {
     reasons.push('STAY_CREDIT_REDEMPTION_EVIDENCE_MISMATCH');
   }
 
@@ -178,13 +178,25 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
       }
     }
   } else {
-    const totalCentsRes = toCents(Math.round((Number(booking.totalPrice) || 0) * 100), 'TOTAL_PRICE_CENTS');
-    if (totalCentsRes.reason) reasons.push(totalCentsRes.reason);
+    // Guard: invalid totalPrice must not silently become zero.
+    let totalCents = 0;
+    if (booking.totalPrice == null) {
+      reasons.push('MISSING_TOTAL_PRICE_CENTS');
+    } else {
+      const price = Number(booking.totalPrice);
+      if (!Number.isFinite(price)) {
+        reasons.push('NAN_TOTAL_PRICE_CENTS');
+      } else if (price < 0) {
+        reasons.push('NEGATIVE_TOTAL_PRICE_CENTS');
+      } else {
+        totalCents = Math.round(price * 100);
+      }
+    }
     const voucherRes = toCents(booking.giftVoucherAppliedCents, 'GV_APPLIED_CENTS');
     if (voucherRes.reason) reasons.push(voucherRes.reason);
     const stayCreditRes = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS');
     if (stayCreditRes.reason) reasons.push(stayCreditRes.reason);
-    outstandingObligationCents = Math.max(0, totalCentsRes.cents - settledCashCents - voucherRes.cents - stayCreditRes.cents);
+    outstandingObligationCents = Math.max(0, totalCents - settledCashCents - voucherRes.cents - stayCreditRes.cents);
   }
 
   return {

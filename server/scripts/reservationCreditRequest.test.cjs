@@ -978,3 +978,84 @@ test('integrity guards: fractional cents are rejected with typed reason', async 
     `expected a FRACTIONAL_ reason in ${JSON.stringify(breakdown.reasons)}`
   );
 });
+
+test('integrity guards: one-cent redemption discrepancies are rejected (strict equality)', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+
+  // Voucher: booking records 10000, redemption record is 9999 (1-cent mismatch) → reject.
+  const bVoucher = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 20000,
+    giftVoucherAppliedCents: 10000
+  });
+  const gv = await require('../models/GiftVoucher').create({
+    code: 'GV-ONECENT',
+    amountOriginalCents: 10000,
+    balanceRemainingCents: 0,
+    status: 'redeemed',
+    recipientEmail: 'ada@example.test'
+  });
+  await require('../models/GiftVoucherRedemption').create({
+    giftVoucherId: gv._id,
+    bookingId: bVoucher._id,
+    amountAppliedCents: 9999,
+    status: 'confirmed'
+  });
+  const rVoucher = await computeConvertibleValueBreakdown({ booking: bVoucher });
+  assert.equal(rVoucher.ok, false);
+  assert.ok(rVoucher.reasons.includes('VOUCHER_REDEMPTION_EVIDENCE_MISMATCH'));
+
+  // Stay credit: booking records 5000, redemption record is 5001 (1-cent mismatch) → reject.
+  const bCredit = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 20000,
+    stayCreditAppliedCents: 5000
+  });
+  await StayCredit.create({
+    code: 'SC-ONECENT',
+    originBookingId: new mongoose.Types.ObjectId(),
+    originInstallmentId: new mongoose.Types.ObjectId(),
+    originInstallmentSequence: 1,
+    guestEmail: 'ada@example.test',
+    issuedCents: 5001,
+    remainingCents: 0,
+    status: 'redeemed',
+    issuanceIdempotencyKey: 'stay-credit:redeem:one-cent',
+    cashConvertible: false,
+    redemptions: [{
+      redemptionKey: 'stay-credit:reserve:one-cent',
+      amountCents: 5001,
+      bookingId: bCredit._id,
+      redeemedAt: new Date()
+    }]
+  });
+  const rCredit = await computeConvertibleValueBreakdown({ booking: bCredit });
+  assert.equal(rCredit.ok, false);
+  assert.ok(rCredit.reasons.includes('STAY_CREDIT_REDEMPTION_EVIDENCE_MISMATCH'));
+});
+
+test('integrity guards: invalid totalPrice cannot silently become zero', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+
+  // Missing totalPrice on a non-split booking requires review.
+  const bMissing = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
+  await Booking.collection.updateOne({ _id: bMissing._id }, { $unset: { totalPrice: '' } });
+  const rMissing = await computeConvertibleValueBreakdown({ booking: await Booking.findById(bMissing._id).lean() });
+  assert.equal(rMissing.ok, false);
+  assert.ok(rMissing.reasons.some((r) => r.startsWith('MISSING_TOTAL_PRICE')), JSON.stringify(rMissing.reasons));
+
+  // NaN totalPrice requires review.
+  const bNaN = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
+  await Booking.collection.updateOne({ _id: bNaN._id }, { $set: { totalPrice: 'not-a-number' } });
+  // MongoDB rejects non-numeric for a Number path, so set via NaN-capable field using $set on a string cast is not possible;
+  // simulate by passing an object directly to the service with NaN totalPrice.
+  const directBooking = { ...(await Booking.findById(bNaN._id).lean()), totalPrice: NaN };
+  const rNaN = await computeConvertibleValueBreakdown({ booking: directBooking });
+  assert.equal(rNaN.ok, false);
+  assert.ok(rNaN.reasons.some((r) => r.startsWith('NAN_TOTAL_PRICE')), JSON.stringify(rNaN.reasons));
+
+  // Negative totalPrice requires review.
+  const bNeg = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
+  await Booking.collection.updateOne({ _id: bNeg._id }, { $set: { totalPrice: -50 } });
+  const rNeg = await computeConvertibleValueBreakdown({ booking: await Booking.findById(bNeg._id).lean() });
+  assert.equal(rNeg.ok, false);
+  assert.ok(rNeg.reasons.some((r) => r.startsWith('NEGATIVE_TOTAL_PRICE')), JSON.stringify(rNeg.reasons));
+});
