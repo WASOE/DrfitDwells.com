@@ -424,7 +424,8 @@ function buildBookingData({
   if (quotePolicy && !bookingData.resourceFinalizationSnapshot) {
     bookingData.resourceFinalizationSnapshot = {
       quoteSnapshotHash: session.quoteSnapshotHash || null,
-      cancellationPolicy: quotePolicy
+      cancellationPolicy: quotePolicy,
+      winterEvidence: session.quoteSnapshot?.winterEvidence || null
     };
   }
 
@@ -1549,6 +1550,7 @@ function buildResourceFinalizationSnapshot({
     participants: snap.participants != null ? snap.participants : null,
     facilitySelections: snap.facilitySelections != null ? snap.facilitySelections : null,
     cancellationPolicy: snap.cancellationPolicySnapshot || snap.cancellationPolicy || null,
+    winterEvidence: snap.winterEvidence || null,
     nightlyPricing: snap.ratePlanPricingBreakdown?.nightlyPricing || null
   };
 }

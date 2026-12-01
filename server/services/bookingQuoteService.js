@@ -50,7 +50,43 @@ const {
   LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
   LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
 } = require('../config/legalAcceptance');
+const {
+  resolveCancellationPolicyDocumentFromSnapshot
+} = require('./cancellationPolicyDocumentResolver');
+const {
+  resolveWinterContext,
+  WinterConfigIntegrityError
+} = require('./winter/winterConfigService');
+const {
+  buildWinterEvidence,
+  evidenceFromPolicy
+} = require('./winter/winterEvidenceService');
 const { loadNightlyRateOverrides } = require('./nightlyRateOverrideService');
+
+/**
+ * Convert a winter configuration/policy integrity failure into a typed,
+ * fail-closed quote result so new affected checkout sessions cannot be created.
+ */
+function isWinterIntegrityFailure(error) {
+  if (!error) return false;
+  return (
+    error instanceof WinterConfigIntegrityError ||
+    error.name === 'WinterConfigIntegrityError' ||
+    // Canonical document resolution failure for the winter policy identity.
+    error.name === 'PolicyDocumentResolutionError'
+  );
+}
+
+function winterIntegrityFailure(error) {
+  return {
+    ok: false,
+    status: 503,
+    code: 'WINTER_CONFIG_INTEGRITY',
+    message:
+      'Winter configuration integrity error; booking is temporarily unavailable for this destination. Please try again later.',
+    details: { reason: error?.code || 'WINTER_CONFIG_INTEGRITY' }
+  };
+}
 
 function roundMoney(value) {
   return Math.round(Number(value) * 100) / 100;
@@ -66,17 +102,28 @@ function __setQuoteCancellationPolicyLoaderForTesting(loader) {
  * Explicit rate-plan/package identity wins; otherwise the server default applies.
  * Never accepts client-supplied policy fields.
  */
-async function attachQuoteCancellationPolicy(quote, ratePlan, deps = {}) {
+async function attachQuoteCancellationPolicy(quote, ratePlan, deps = {}, policyIdentity = null) {
   try {
-    return await applyCancellationPolicyToQuote(quote, {
+    const attached = await applyCancellationPolicyToQuote(quote, {
       ...deps,
       loadCancellationPolicyByCodeVersion:
         deps.loadCancellationPolicyByCodeVersion || injectedPolicyLoader,
-      cancellationPolicyCode: ratePlan?.cancellationPolicy?.code || undefined,
-      cancellationPolicyVersion: ratePlan?.cancellationPolicy?.version ?? undefined,
+      cancellationPolicyCode: policyIdentity?.code || ratePlan?.cancellationPolicy?.code || undefined,
+      cancellationPolicyVersion:
+        policyIdentity?.version ?? ratePlan?.cancellationPolicy?.version ?? undefined,
       defaultCancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
       defaultCancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
     });
+    if (attached?.ok !== false && attached?.cancellationPolicySnapshot) {
+      const snapshot = attached.cancellationPolicySnapshot;
+      const document = resolveCancellationPolicyDocumentFromSnapshot(snapshot);
+      attached.cancellationPolicy = {
+        code: document.code,
+        version: document.version,
+        url: document.url
+      };
+    }
+    return attached;
   } catch (error) {
     if (error instanceof CancellationPolicyError) {
       return {
@@ -571,7 +618,42 @@ async function buildQuoteForResolvedEntity(
   void checkIn;
   void checkOut;
 
-  return attachQuoteCancellationPolicy(result, seasonal.resolved, deps);
+  const winterResolver = deps.resolveWinterContext || resolveWinterContext;
+  let winter;
+  try {
+    winter = await winterResolver({
+      checkIn: checkInDate,
+      checkOut: checkOutDate,
+      entity,
+      now: deps.now || new Date()
+    });
+  } catch (error) {
+    if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+    throw error;
+  }
+  const policyIdentity = winter.applicable
+    ? { code: winter.config.policyCode, version: winter.config.policyVersion }
+    : null;
+
+  const attached = await attachQuoteCancellationPolicy(
+    result,
+    seasonal.resolved,
+    deps,
+    policyIdentity
+  );
+  if (attached?.ok !== false && winter.applicable) {
+    try {
+      attached.winterEvidence = evidenceFromPolicy(
+        winter.config,
+        attached.cancellationPolicySnapshot,
+        { policyApplied: true }
+      );
+    } catch (error) {
+      if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+      throw error;
+    }
+  }
+  return attached;
 }
 
 /**
@@ -1106,7 +1188,37 @@ async function buildFixedPackageQuote(input = {}, deps = {}) {
     fixedPackage: true
   };
 
-  return attachQuoteCancellationPolicy(result, resolved, deps);
+  const winterResolver = deps.resolveWinterContext || resolveWinterContext;
+  let winter;
+  try {
+    winter = await winterResolver({
+      checkIn: checkInStr,
+      checkOut: checkOutStr,
+      entity,
+      now: deps.now || new Date()
+    });
+  } catch (error) {
+    if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+    throw error;
+  }
+  const attached = await attachQuoteCancellationPolicy(result, resolved, deps);
+  if (attached?.ok !== false && winter.applicable) {
+    try {
+      attached.winterEvidence = await buildWinterEvidence(winter.config, {
+        deps,
+        policyApplied: false
+      });
+    } catch (error) {
+      if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+      throw error;
+    }
+    // Preserve commercial terms; record both contractual documents explicitly.
+    attached.winterEvidence.commercialPolicyCode = attached.cancellationPolicy?.code || null;
+    attached.winterEvidence.commercialPolicyVersion = attached.cancellationPolicy?.version || null;
+    attached.winterEvidence.commercialPolicyUrl = attached.cancellationPolicy?.url || null;
+    attached.winterEvidence.commercialPolicyPreserved = true;
+  }
+  return attached;
 }
 
 module.exports = {

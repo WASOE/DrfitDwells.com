@@ -199,8 +199,19 @@ test('quote snapshot hash covers the cancellation policy snapshot', () => {
   const hashA = hashQuoteSnapshot({ ...base, cancellationPolicySnapshot: policyA });
   const hashB = hashQuoteSnapshot({ ...base, cancellationPolicySnapshot: policyB });
   const hashLegacy = hashQuoteSnapshot(base);
+  const hashWinterA = hashQuoteSnapshot({
+    ...base,
+    cancellationPolicySnapshot: policyA,
+    winterEvidence: { destinationKey: 'cabin', disclosureVersion: 'a' }
+  });
+  const hashWinterB = hashQuoteSnapshot({
+    ...base,
+    cancellationPolicySnapshot: policyA,
+    winterEvidence: { destinationKey: 'cabin', disclosureVersion: 'b' }
+  });
   assert.notEqual(hashA, hashB);
   assert.notEqual(hashA, hashLegacy);
+  assert.notEqual(hashWinterA, hashWinterB);
 });
 
 test('quote fails safely when authoritative policy lookup is unavailable', async () => {

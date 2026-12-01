@@ -119,7 +119,7 @@ test('quote integration changes total and snapshot hash while fixed methods stay
       minNights: 1,
       inventoryMode: 'shared',
       requiresFullPayment: true,
-      cancellationPolicyCode: 'standard',
+      cancellationPolicyCode: 'normal-stay-standard',
       cancellationPolicyVersion: 1,
       accommodations: [{
         accommodationKey: 'stone-house',

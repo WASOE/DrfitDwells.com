@@ -239,6 +239,32 @@ function validateAndNormalizeCancellationPolicy(input) {
     errors.push('legalReviewStatus must be pending, approved, or rejected');
   }
 
+  const winterConditions = input.winterConditions == null ? null : input.winterConditions;
+  if (winterConditions != null) {
+    if (typeof winterConditions !== 'object' || Array.isArray(winterConditions)) {
+      errors.push('winterConditions must be an object');
+    } else {
+      if (!winterConditions.version || !winterConditions.documentUrl) {
+        errors.push('winterConditions.version and documentUrl are required');
+      }
+      if (!winterConditions.shared || typeof winterConditions.shared !== 'object') {
+        errors.push('winterConditions.shared is required');
+      }
+    }
+  }
+
+  const weatherRule = input.weatherPostponementRule == null ? null : input.weatherPostponementRule;
+  if (weatherRule != null) {
+    if (typeof weatherRule !== 'object' || Array.isArray(weatherRule)) {
+      errors.push('weatherPostponementRule must be an object');
+    } else if (
+      weatherRule.defaultResolution != null &&
+      weatherRule.defaultResolution !== 'alternative_dates_or_stay_credit'
+    ) {
+      errors.push('weatherPostponementRule.defaultResolution is unsupported');
+    }
+  }
+
   if (errors.length) return { ok: false, errors };
 
   const tiers = [...input.refundTiers]
@@ -321,6 +347,18 @@ function validateAndNormalizeCancellationPolicy(input) {
       )
         ? input.nonQualifyingCancellationReasons.map((s) => String(s))
         : [],
+      winterConditions: winterConditions == null ? null : freezeDeep(winterConditions),
+      weatherPostponementRule:
+        weatherRule == null
+          ? null
+          : {
+              enabled: weatherRule.enabled === true,
+              defaultResolution: weatherRule.defaultResolution || null,
+              adminFeeCents: Number(weatherRule.adminFeeCents || 0),
+              requiresManualExecution: weatherRule.requiresManualExecution !== false,
+              ordinaryWeatherAutomatic: weatherRule.ordinaryWeatherAutomatic === true,
+              mandatoryRightsUnaffected: weatherRule.mandatoryRightsUnaffected !== false
+            },
       travelInsuranceRecommendation:
         input.travelInsuranceRecommendation != null
           ? String(input.travelInsuranceRecommendation)
@@ -568,6 +606,39 @@ function evaluateOrganizerCancellationClaim({
     automaticOrganizerCancellation: false,
     reasonCode: 'MANUAL_REVIEW_REQUIRED',
     requiresManualReview: true
+  };
+}
+
+/**
+ * Distinct weather-postponement evaluation. Never reuses organizer service
+ * failure semantics and never authorizes an automatic refund.
+ *
+ * Accepts either a full policy snapshot (normal winter stays) or winter
+ * evidence attached to a stay whose commercial policy is different (e.g. fixed
+ * packages), so weather rights can be evaluated without replacing that policy.
+ */
+function evaluateWeatherPostponementClaim({ policySnapshot, winterEvidence } = {}) {
+  const rule =
+    winterEvidence?.weatherPostponementRule ||
+    policySnapshot?.weatherPostponementRule;
+  if (!rule || rule.enabled !== true) {
+    return {
+      available: false,
+      reasonCode: 'WEATHER_POSTPONEMENT_NOT_CONFIGURED',
+      requiresManualReview: true
+    };
+  }
+  return {
+    available: true,
+    eventType: 'weather_postponement',
+    defaultResolution: rule.defaultResolution || 'alternative_dates_or_stay_credit',
+    adminFeeCents: Number(rule.adminFeeCents || 0),
+    refundPercent: null,
+    automaticCancellation: false,
+    automaticRefund: false,
+    requiresManualExecution: rule.requiresManualExecution !== false,
+    ordinaryWeatherNotAutomatic: rule.ordinaryWeatherAutomatic !== true,
+    mandatoryRightsUnaffected: rule.mandatoryRightsUnaffected !== false
   };
 }
 
@@ -885,6 +956,7 @@ module.exports = {
   findTierRefundPercent,
   calculateCancellationOutcome,
   evaluateOrganizerCancellationClaim,
+  evaluateWeatherPostponementClaim,
   evaluateDateTransferEligibility,
   evaluateNameTransferEligibility,
   resolveCancellationPolicySnapshot,

@@ -1,11 +1,19 @@
+const {
+  resolveCancellationPolicyDocument
+} = require('../services/cancellationPolicyDocumentResolver');
+
 const LEGAL_ACCEPTANCE_TERMS_VERSION = '2026-04-19-v2';
 const LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION = '2026-04-19-v2';
 const LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE = 'normal-stay-standard';
 const LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION = 2;
-const LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL =
-  '/legal/cancellation-policy-2026-10-12-v2.pdf';
-const LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL =
-  '/legal/cancellation-policy-2026-04-19-v1.pdf';
+const LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL = resolveCancellationPolicyDocument(
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
+).url;
+const LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL = resolveCancellationPolicyDocument(
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+  1
+).url;
 
 /** Legacy cached-client checkbox1 snapshot (pre-RP6A concise consent). */
 const LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT =

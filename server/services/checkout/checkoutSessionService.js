@@ -440,6 +440,23 @@ async function refreshCheckoutSessionQuote({
     normalizedInput,
     quote: authoritativeQuote
   });
+  // Contractual evidence is frozen at session creation. A later quote refresh
+  // (e.g. payment preparation) must never add, remove or replace contractual
+  // terms — even if the seasonal configuration was activated/retired/replaced or
+  // the live policy changed between checkout and finalization. Both the PRESENCE
+  // and ABSENCE of winter evidence are preserved: absence is not silently filled
+  // when winter becomes applicable after the session was created.
+  const storedQuoteSnapshot =
+    session.quoteSnapshot && typeof session.quoteSnapshot === 'object'
+      ? session.quoteSnapshot
+      : {};
+  for (const frozenField of ['cancellationPolicySnapshot', 'cancellationPolicy', 'winterEvidence']) {
+    if (Object.prototype.hasOwnProperty.call(storedQuoteSnapshot, frozenField)) {
+      quoteSnapshot[frozenField] = storedQuoteSnapshot[frozenField];
+    } else {
+      delete quoteSnapshot[frozenField];
+    }
+  }
   quoteSnapshot.stayCreditAppliedCents = stayReservation.stayCreditAppliedCents;
   quoteSnapshot.stayCreditCode = stayReservation.stayCreditCode || '';
   quoteSnapshot.stayCreditId = stayReservation.stayCreditId || null;

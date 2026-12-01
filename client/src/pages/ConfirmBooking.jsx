@@ -108,6 +108,16 @@ export function resolveBookingPaymentState({
  * Copy lives in locales/en|bg/booking.json — not hardcoded English.
  * Correction 3: checkbox1TextSnapshot is the same plain-text sentence for the active locale.
  */
+
+/** Server-authoritative checkout policy identity; falls back to legacy v2 constants. */
+export function resolveCheckoutCancellationPolicy(policy) {
+  return {
+    code: policy?.code || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
+    version: policy?.version || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+    url: policy?.url || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
+  };
+}
+
 export const CONFIRM_TERMS_PATH = '/terms';
 export const CONFIRM_CANCELLATION_POLICY_PATH = '/cancellation-policy';
 export const CONFIRM_BOOKING_CONSENT_BEFORE_KEY = 'confirm.bookingConsentBefore';
@@ -464,9 +474,10 @@ export function validateV2RedirectPaymentIntent({ pending, urlPaymentIntentId })
 export function buildRedirectBookingPayloadFromPending(
   pending,
   paymentIntentId,
-  { routeId, language, attribution, metaClientContext }
+  { routeId, language, attribution, metaClientContext, cancellationPolicy = null }
 ) {
   const fd = pending.formData || {};
+  const acceptedPolicy = resolveCheckoutCancellationPolicy(cancellationPolicy || pending.legalCancellationPolicy);
   const bookingData = {
     checkIn: pending.checkIn,
     checkOut: pending.checkOut,
@@ -489,9 +500,9 @@ export function buildRedirectBookingPayloadFromPending(
       acceptedActivityRisk: !!fd.agreedToActivityRisk,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
+      cancellationPolicyCode: acceptedPolicy.code,
+      cancellationPolicyVersion: acceptedPolicy.version,
+      cancellationPolicyUrl: acceptedPolicy.url,
       checkbox1TextSnapshot: buildTermsConsentPlainText(language),
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale: language || undefined
@@ -599,8 +610,10 @@ export function buildCreateBookingPayload({
   language,
   paymentIntentId = null,
   attribution = null,
-  metaClientContext = null
+  metaClientContext = null,
+  cancellationPolicy = null
 }) {
+  const acceptedPolicy = resolveCheckoutCancellationPolicy(cancellationPolicy);
   const bookingData = {
     checkIn: formatDateOnlyLocal(checkIn),
     checkOut: formatDateOnlyLocal(checkOut),
@@ -622,9 +635,9 @@ export function buildCreateBookingPayload({
       acceptedActivityRisk: !!formData.agreedToActivityRisk,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
+      cancellationPolicyCode: acceptedPolicy.code,
+      cancellationPolicyVersion: acceptedPolicy.version,
+      cancellationPolicyUrl: acceptedPolicy.url,
       checkbox1TextSnapshot: buildTermsConsentPlainText(language),
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale: language || undefined
@@ -661,11 +674,13 @@ export function buildFinalizeIntentClientPayload({
   attribution = null,
   metaClientContext = null,
   expectedSessionVersion = null,
+  cancellationPolicy = null,
   tripType = null,
   customTripType = null,
   transportMethod = null,
   romanticSetup = false
 }) {
+  const acceptedPolicy = resolveCheckoutCancellationPolicy(cancellationPolicy);
   return {
     guestInfo: {
       firstName: formData.firstName.trim(),
@@ -679,9 +694,9 @@ export function buildFinalizeIntentClientPayload({
       acceptedActivityRisk: !!formData.agreedToActivityRisk,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
+      cancellationPolicyCode: acceptedPolicy.code,
+      cancellationPolicyVersion: acceptedPolicy.version,
+      cancellationPolicyUrl: acceptedPolicy.url,
       checkbox1TextSnapshot: buildTermsConsentPlainText(language),
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale: language || undefined
@@ -1229,6 +1244,13 @@ const ConfirmBooking = () => {
   const previewVoucherAppliedCents = Number(serverQuote?.voucherAppliedCents || 0);
   const amountDueTodayCents = resolveAmountDueTodayCents(serverQuote, displayTotal);
   const previewFullVoucherCoverage = Boolean(serverQuote?.fullVoucherCoverage);
+  const checkoutCancellationPolicyUrl =
+    serverQuote?.cancellationPolicy?.url || CONFIRM_CANCELLATION_POLICY_PATH;
+  const winterDisclosure = serverQuote?.winterEvidence?.disclosure?.[language] || null;
+  const winterDocumentUrl = serverQuote?.winterEvidence?.documentUrl || null;
+  const showWinterDocumentLink = Boolean(
+    winterDocumentUrl && winterDocumentUrl !== checkoutCancellationPolicyUrl
+  );
 
   const experienceExtras = useMemo(() => {
     const guests = adults + children;
@@ -1943,7 +1965,8 @@ const ConfirmBooking = () => {
           language,
           attribution: attrPayload && Object.values(attrPayload).some(Boolean) ? attrPayload : null,
           metaClientContext: getMetaClientContextPayload(),
-          expectedSessionVersion: sessionVersion
+          expectedSessionVersion: sessionVersion,
+          cancellationPolicy: serverQuote?.cancellationPolicy || null
         });
         Object.assign(payload, finalizeBody);
       }
@@ -2343,6 +2366,7 @@ const ConfirmBooking = () => {
       appliedVoucherCode,
       language,
       paymentIntentId,
+      cancellationPolicy: serverQuote?.cancellationPolicy || null,
       attribution: attr,
       metaClientContext: getMetaClientContextPayload()
     });
@@ -2386,7 +2410,8 @@ const ConfirmBooking = () => {
       language,
       attribution: attr && Object.values(attr).some(Boolean) ? attr : null,
       metaClientContext: getMetaClientContextPayload(),
-      expectedSessionVersion: sessionVersion
+      expectedSessionVersion: sessionVersion,
+      cancellationPolicy: serverQuote?.cancellationPolicy || null
     });
 
     const persistRes = await bookingAPI.persistFinalizeIntent(checkoutId, payload);
@@ -2598,6 +2623,7 @@ const ConfirmBooking = () => {
         voucherCode: appliedVoucherCode || undefined,
         promoCode: lockedPromoCode || undefined,
         formData: { ...formData },
+        legalCancellationPolicy: serverQuote?.cancellationPolicy || null,
         experiences: Array.from(selectedExpKeys).map((key) => {
           const exp = experiences.find((e) => e.key === key);
           const qty = exp?.unit === 'per_guest' ? adults + children : 1;
@@ -3124,6 +3150,25 @@ const ConfirmBooking = () => {
         </div>
 
         <div className="py-4 border-t border-gray-200 space-y-4">
+          {winterDisclosure && (
+            <p className="text-sm leading-relaxed text-stone-700" data-testid="confirm-winter-disclosure">
+              {winterDisclosure}
+              {showWinterDocumentLink && (
+                <>
+                  {' '}
+                  <a
+                    href={winterDocumentUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline"
+                    data-testid="confirm-winter-document-link"
+                  >
+                    {t('confirm.winterConditionsLink')}
+                  </a>
+                </>
+              )}
+            </p>
+          )}
           <label className="flex items-start gap-3 cursor-pointer">
             <input
               id="confirm-agreed-to-terms"
@@ -3146,14 +3191,14 @@ const ConfirmBooking = () => {
                 {t(CONFIRM_TERMS_LINK_KEY)}
               </Link>
               {t(CONFIRM_BOOKING_CONSENT_MIDDLE_KEY)}
-              <Link
-                to={CONFIRM_CANCELLATION_POLICY_PATH}
+              <a
+                href={checkoutCancellationPolicyUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="underline"
               >
                 {t(CONFIRM_CANCELLATION_POLICY_LINK_KEY)}
-              </Link>
+              </a>
               {t(CONFIRM_BOOKING_CONSENT_AFTER_KEY)}
             </span>
           </label>

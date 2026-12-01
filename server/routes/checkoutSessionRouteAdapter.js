@@ -191,7 +191,9 @@ function buildEnsureQuoteFromPublicResult(quoteResult) {
     remainingDueCents: quoteResult.remainingDueCents,
     fullVoucherCoverage: quoteResult.fullVoucherCoverage,
     ratePlan: quoteResult.ratePlan || null,
-    cancellationPolicySnapshot: quoteResult.cancellationPolicySnapshot || null
+    cancellationPolicy: quoteResult.cancellationPolicy || null,
+    cancellationPolicySnapshot: quoteResult.cancellationPolicySnapshot || null,
+    winterEvidence: quoteResult.winterEvidence || null
   };
 }
 
@@ -464,6 +466,7 @@ async function handleCreatePaymentIntentV2(req, stripeClient) {
       body: {
         success: false,
         message: quoteResult.message,
+        ...(quoteResult.code ? { code: quoteResult.code } : {}),
         errors: quoteResult.errors
       }
     };

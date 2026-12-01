@@ -277,7 +277,24 @@ function sanitizeCancellationPolicySnapshotForCheckout(policySnapshot) {
       reviewedAt: legalApprovalMetadata.reviewedAt || null,
       reviewedBy: legalApprovalMetadata.reviewedBy || null,
       notes: legalApprovalMetadata.notes || null
-    }
+    },
+    winterConditions: policySnapshot.winterConditions
+      ? stableSortKeys(policySnapshot.winterConditions)
+      : null,
+    weatherPostponementRule: policySnapshot.weatherPostponementRule
+      ? {
+          enabled: policySnapshot.weatherPostponementRule.enabled === true,
+          defaultResolution:
+            policySnapshot.weatherPostponementRule.defaultResolution || null,
+          adminFeeCents: Number(policySnapshot.weatherPostponementRule.adminFeeCents || 0),
+          requiresManualExecution:
+            policySnapshot.weatherPostponementRule.requiresManualExecution !== false,
+          ordinaryWeatherAutomatic:
+            policySnapshot.weatherPostponementRule.ordinaryWeatherAutomatic === true,
+          mandatoryRightsUnaffected:
+            policySnapshot.weatherPostponementRule.mandatoryRightsUnaffected !== false
+        }
+      : null
   };
 }
 
@@ -427,6 +444,9 @@ function buildQuoteSnapshotHashPayload(snapshot) {
           cancellationPolicySnapshot: stableSortKeys(snapshot.cancellationPolicySnapshot)
         }
       : {}),
+    ...(snapshot.winterEvidence
+      ? { winterEvidence: stableSortKeys(snapshot.winterEvidence) }
+      : {}),
     ...(snapshot.facilitySelections
       ? {
           facilitySelections: stableSortKeys(snapshot.facilitySelections),
@@ -574,6 +594,20 @@ function buildQuoteSnapshot({ normalizedInput, quote }) {
       return Object.freeze(value);
     };
     snapshot.cancellationPolicySnapshot = freezeDeep(cloned);
+  }
+
+  if (quote.winterEvidence && typeof quote.winterEvidence === 'object') {
+    const deepFreeze = (value) => {
+      if (value == null || typeof value !== 'object') return value;
+      if (Object.isFrozen(value)) return value;
+      if (Array.isArray(value)) {
+        value.forEach(deepFreeze);
+        return Object.freeze(value);
+      }
+      Object.keys(value).forEach((k) => deepFreeze(value[k]));
+      return Object.freeze(value);
+    };
+    snapshot.winterEvidence = deepFreeze(stableSortKeys(quote.winterEvidence));
   }
 
   // B8E: sanitized facility selections (no hold/reservation implication).
