@@ -15,6 +15,7 @@ const {
 const { requestSecureLink } = require('../services/creditRequests/reservationCreditLookupService');
 const { buildBookingRef } = require('../services/bookings/bookingConfirmationReadModel');
 const { formatSofiaDateOnly } = require('../utils/dateTime');
+const { redactSecretsFromText } = require('../utils/redactAccessLogUrl');
 
 const router = express.Router();
 
@@ -36,6 +37,12 @@ const lookupLimiter = rateLimit({
 
 function creditRequestsEnabled() {
   return featureFlags.isReservationCreditRequestsEnabled();
+}
+
+/** Log an error without ever emitting the raw token. */
+function logSafe(label, err, req) {
+  const message = redactSecretsFromText(err?.message || String(err), [req?.params?.token]);
+  console.error(label, message);
 }
 
 /** Never leak the token via referrer or caches, and never cache responses. */
@@ -89,7 +96,7 @@ router.get('/reservation-credit-request/:token', tokenLimiter, async (req, res) 
     const state = await getStateForBooking(resolved.booking);
     return res.json({ success: true, data: buildGuestPayload(state, resolved.booking) });
   } catch (err) {
-    console.error('[public-credit-request] get failed', err?.message || err);
+    logSafe('[public-credit-request] get failed', err, req);
     return res.status(500).json({ success: false, message: 'Could not load request' });
   }
 });
@@ -111,7 +118,7 @@ router.post('/reservation-credit-request/lookup', lookupLimiter, async (req, res
     // Always generic — never reveal whether a booking matched.
     return res.json({ success: true, message: 'If the details match a reservation, we have emailed a secure link.' });
   } catch (err) {
-    console.error('[public-credit-request] lookup failed', err?.message || err);
+    logSafe('[public-credit-request] lookup failed', err, req);
     return res.json({ success: true, message: 'If the details match a reservation, we have emailed a secure link.' });
   }
 });
@@ -155,7 +162,7 @@ router.post('/reservation-credit-request/:token', tokenLimiter, async (req, res)
       }
     });
   } catch (err) {
-    console.error('[public-credit-request] create failed', err?.message || err);
+    logSafe('[public-credit-request] create failed', err, req);
     return res.status(500).json({ success: false, message: 'Could not create request' });
   }
 });
@@ -186,7 +193,7 @@ router.post('/reservation-credit-request/:token/withdraw', tokenLimiter, async (
     }
     return res.json({ success: true, data: { status: result.request.status } });
   } catch (err) {
-    console.error('[public-credit-request] withdraw failed', err?.message || err);
+    logSafe('[public-credit-request] withdraw failed', err, req);
     return res.status(500).json({ success: false, message: 'Could not withdraw request' });
   }
 });

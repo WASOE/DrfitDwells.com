@@ -12,7 +12,6 @@ const {
 const { OPEN_STATUSES } = require('../../models/ReservationCreditRequest');
 
 const DEFAULT_PROCESSING_LEASE_MS = 15 * 60 * 1000;
-
 const AUDIT_ENTITY = 'reservationCreditRequest';
 
 class ReservationCreditRequestError extends Error {
@@ -37,8 +36,30 @@ async function findLatestRequest(bookingId) {
 }
 
 /**
- * Guest/state view for a booking: current request + guest-safe eligibility.
+ * Write an audit event; if it fails, durably flag the request for audit recovery
+ * and surface the failure (never silently lose audit evidence).
  */
+async function auditOrMark(request, payload) {
+  try {
+    await appendAuditEvent(payload);
+  } catch (error) {
+    const message = error?.message || 'audit write failed';
+    try {
+      await ReservationCreditRequest.updateOne(
+        { _id: request._id },
+        { $set: { auditPending: true, auditError: String(message).slice(0, 1000) } }
+      );
+    } catch {
+      /* best-effort durable mark */
+    }
+    throw new ReservationCreditRequestError(
+      'AUDIT_WRITE_FAILED',
+      'Audit write failed; request flagged for audit recovery',
+      { requestId: String(request._id) }
+    );
+  }
+}
+
 async function getStateForBooking(booking, { now = new Date() } = {}) {
   const [openRequest, latest] = await Promise.all([
     findOpenRequest(booking._id),
@@ -47,6 +68,7 @@ async function getStateForBooking(booking, { now = new Date() } = {}) {
   const eligibility = await evaluateEligibility({
     booking,
     existingOpenRequest: openRequest || null,
+    ownRequestId: openRequest ? openRequest._id : null,
     now
   });
   return {
@@ -57,11 +79,6 @@ async function getStateForBooking(booking, { now = new Date() } = {}) {
   };
 }
 
-/**
- * Create a pending credit request. Idempotent: an existing open request is
- * returned instead of creating a duplicate. Never cancels or mutates the
- * reservation or its payment obligations.
- */
 async function createRequest({
   booking,
   tokenId = null,
@@ -128,7 +145,7 @@ async function createRequest({
     throw error;
   }
 
-  await appendAuditEvent({
+  await auditOrMark(request, {
     actorType: 'system',
     actorRole: 'guest',
     entityType: AUDIT_ENTITY,
@@ -148,9 +165,6 @@ async function createRequest({
   return { ok: true, request, duplicate: false };
 }
 
-/**
- * Withdraw a pending request. Permitted only before processing begins.
- */
 async function withdrawRequest({
   requestId,
   bookingId = null,
@@ -175,7 +189,7 @@ async function withdrawRequest({
     };
   }
 
-  await appendAuditEvent({
+  await auditOrMark(updated, {
     actorType: 'system',
     actorRole: 'guest',
     entityType: AUDIT_ENTITY,
@@ -191,9 +205,8 @@ async function withdrawRequest({
 }
 
 /**
- * Atomically claim a pending request for processing (approval begins).
- * Durable execution identity is assigned exactly once. No financial execution
- * occurs here (Batch 3).
+ * Atomically claim a pending request for processing (approval begins) with a
+ * durable execution identity and a fresh fencing token. No financial execution.
  */
 async function claimForProcessing({
   requestId,
@@ -212,7 +225,8 @@ async function claimForProcessing({
         processingOwner: owner,
         processingLeaseExpiresAt: leaseExpiresAt,
         executionId
-      }
+      },
+      $inc: { processingFence: 1 }
     },
     { new: true }
   );
@@ -225,23 +239,97 @@ async function claimForProcessing({
     };
   }
 
-  await appendAuditEvent({
+  await auditOrMark(claimed, {
     actorType: 'user',
     actorId: owner,
     entityType: AUDIT_ENTITY,
     entityId: claimed._id,
     action: 'reservation_credit_request.claim',
     beforeSnapshot: { status: 'pending' },
-    afterSnapshot: { status: 'processing', executionId },
+    afterSnapshot: { status: 'processing', executionId, fence: claimed.processingFence },
     metadata: { owner, leaseExpiresAt }
   });
 
-  return { ok: true, request: claimed, executionId };
+  return { ok: true, request: claimed, executionId, fence: claimed.processingFence };
 }
 
 /**
- * Deny a pending request (denial permitted only before processing begins).
+ * Atomically recover expired processing leases. Preserves the single execution
+ * identity and increments the fencing token so stale workers can no longer
+ * finalize. Returns the recovered requests with their new fences.
  */
+async function recoverExpiredProcessing({
+  requestId = null,
+  owner = 'recovery',
+  now = new Date(),
+  leaseMs = DEFAULT_PROCESSING_LEASE_MS
+} = {}) {
+  const leaseExpiresAt = new Date(now.getTime() + Math.max(1, leaseMs));
+  const filter = {
+    status: 'processing',
+    processingLeaseExpiresAt: { $lt: now }
+  };
+  if (requestId) filter._id = requestId;
+
+  const candidates = await ReservationCreditRequest.find(filter).select('_id').lean();
+  const recovered = [];
+  for (const candidate of candidates) {
+    // Atomic per-document reclaim: only the writer that still observes an
+    // expired lease wins; a concurrent recoverer sees the extended lease.
+    const updated = await ReservationCreditRequest.findOneAndUpdate(
+      { _id: candidate._id, status: 'processing', processingLeaseExpiresAt: { $lt: now } },
+      {
+        $set: {
+          processingClaimedAt: now,
+          processingOwner: owner,
+          processingLeaseExpiresAt: leaseExpiresAt,
+          executionId: ReservationCreditRequest.generateExecutionId(candidate._id)
+        },
+        $inc: { processingFence: 1 }
+      },
+      { new: true }
+    );
+    if (updated) recovered.push({ requestId: String(updated._id), fence: updated.processingFence });
+  }
+  return recovered;
+}
+
+/**
+ * Resume a needs_review request for another processing attempt, keeping its
+ * duplicate-prevention slot and incrementing the fence.
+ */
+async function resumeFromNeedsReview({
+  requestId,
+  owner = 'ops',
+  now = new Date(),
+  leaseMs = DEFAULT_PROCESSING_LEASE_MS
+} = {}) {
+  const leaseExpiresAt = new Date(now.getTime() + Math.max(1, leaseMs));
+  const resumed = await ReservationCreditRequest.findOneAndUpdate(
+    { _id: requestId, status: 'needs_review' },
+    {
+      $set: {
+        status: 'processing',
+        processingClaimedAt: now,
+        processingOwner: owner,
+        processingLeaseExpiresAt: leaseExpiresAt,
+        executionId: ReservationCreditRequest.generateExecutionId(requestId)
+      },
+      $inc: { processingFence: 1 }
+    },
+    { new: true }
+  );
+  if (!resumed) {
+    const current = await ReservationCreditRequest.findById(requestId).lean();
+    return {
+      ok: false,
+      code: current ? 'RESUME_NOT_ALLOWED' : 'REQUEST_NOT_FOUND',
+      status: current ? current.status : null
+    };
+  }
+  return { ok: true, request: resumed, fence: resumed.processingFence };
+}
+
 async function denyPending({ requestId, decidedByActorId = null, decisionReason = null, now = new Date() } = {}) {
   const denied = await ReservationCreditRequest.findOneAndUpdate(
     { _id: requestId, status: 'pending' },
@@ -256,7 +344,7 @@ async function denyPending({ requestId, decidedByActorId = null, decisionReason 
       status: current ? current.status : null
     };
   }
-  await appendAuditEvent({
+  await auditOrMark(denied, {
     actorType: 'user',
     actorId: decidedByActorId,
     entityType: AUDIT_ENTITY,
@@ -270,12 +358,13 @@ async function denyPending({ requestId, decidedByActorId = null, decisionReason 
 }
 
 /**
- * Finalize a claimed (processing) request. `execution` carries Batch 3 financial
- * references. Only approved/denied release the open slot; needs_review keeps it.
+ * Finalize a claimed (processing) request. Requires the caller's fencing token
+ * to match, so a stale worker whose lease was recovered cannot finalize.
  */
 async function finalizeProcessing({
   requestId,
   outcome,
+  expectedFence,
   execution = null,
   decidedByActorId = null,
   decisionReason = null,
@@ -284,22 +373,23 @@ async function finalizeProcessing({
   if (!['approved', 'denied', 'needs_review'].includes(outcome)) {
     throw new ReservationCreditRequestError('INVALID_OUTCOME', `Unsupported finalize outcome: ${outcome}`);
   }
+  if (!Number.isInteger(Number(expectedFence))) {
+    throw new ReservationCreditRequestError('INVALID_FENCE', 'expectedFence is required to finalize');
+  }
   const set = {
     status: outcome,
     decidedAt: now,
     decidedByActorId,
-    decisionReason
+    decisionReason,
+    processingLeaseExpiresAt: null
   };
-  if (outcome === 'needs_review') {
-    set.processingLeaseExpiresAt = null;
-  } else {
+  if (outcome !== 'needs_review') {
     set.openSlot = null;
-    set.processingLeaseExpiresAt = null;
   }
   if (execution != null) set.execution = execution;
 
   const updated = await ReservationCreditRequest.findOneAndUpdate(
-    { _id: requestId, status: 'processing' },
+    { _id: requestId, status: 'processing', processingFence: Number(expectedFence) },
     { $set: set },
     { new: true }
   );
@@ -307,11 +397,12 @@ async function finalizeProcessing({
     const current = await ReservationCreditRequest.findById(requestId).lean();
     return {
       ok: false,
-      code: current ? 'FINALIZE_NOT_ALLOWED' : 'REQUEST_NOT_FOUND',
-      status: current ? current.status : null
+      code: current ? 'STALE_OR_INVALID_FENCE' : 'REQUEST_NOT_FOUND',
+      status: current ? current.status : null,
+      fence: current ? current.processingFence : null
     };
   }
-  await appendAuditEvent({
+  await auditOrMark(updated, {
     actorType: 'user',
     actorId: decidedByActorId,
     entityType: AUDIT_ENTITY,
@@ -319,20 +410,39 @@ async function finalizeProcessing({
     action: `reservation_credit_request.finalize_${outcome}`,
     beforeSnapshot: { status: 'processing' },
     afterSnapshot: { status: outcome },
-    metadata: { execution: execution || null },
+    metadata: { execution: execution || null, fence: updated.processingFence },
     reason: decisionReason
   });
   return { ok: true, request: updated };
 }
 
 /**
- * Recovery contract: list processing requests whose lease has expired.
+ * Revalidate eligibility for an approval attempt. The request owns its own open
+ * slot, so it must not be rejected for OPEN_REQUEST_EXISTS.
  */
+async function revalidateForApproval({ requestId, now = new Date() } = {}) {
+  const request = await ReservationCreditRequest.findById(requestId).lean();
+  if (!request) return { ok: false, code: 'REQUEST_NOT_FOUND' };
+  const booking = await Booking.findById(request.bookingId);
+  if (!booking) return { ok: false, code: 'RESERVATION_NOT_FOUND' };
+  const eligibility = await evaluateEligibility({
+    booking,
+    existingOpenRequest: request,
+    ownRequestId: request._id,
+    now
+  });
+  return { ok: eligibility.eligible, eligibility, booking, request };
+}
+
 async function listStaleProcessing({ now = new Date() } = {}) {
   return ReservationCreditRequest.find({
     status: 'processing',
     processingLeaseExpiresAt: { $lt: now }
   }).lean();
+}
+
+async function listPendingAuditRequests({ limit = 100 } = {}) {
+  return ReservationCreditRequest.find({ auditPending: true }).limit(limit).lean();
 }
 
 module.exports = {
@@ -345,7 +455,11 @@ module.exports = {
   createRequest,
   withdrawRequest,
   claimForProcessing,
+  recoverExpiredProcessing,
+  resumeFromNeedsReview,
   denyPending,
   finalizeProcessing,
-  listStaleProcessing
+  revalidateForApproval,
+  listStaleProcessing,
+  listPendingAuditRequests
 };

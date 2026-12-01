@@ -1,4 +1,5 @@
 import { readConsentChoice } from './consent';
+import { sanitizeTrackingPath, sanitizeTrackingUrl } from './sensitivePaths';
 import {
   getAttributionPayload,
   getFunnelSessionKey,
@@ -129,7 +130,7 @@ export function trackFunnelEvent(eventType, fields = {}) {
     sessionKey,
     ...(visitorKey ? { visitorKey, anonymousId: visitorKey } : {}),
     occurredAt: fields.occurredAt || new Date().toISOString(),
-    pagePath: fields.pagePath || window.location.pathname,
+    pagePath: fields.pagePath || sanitizeTrackingPath(window.location.pathname),
     pageTitle: fields.pageTitle || (typeof document !== 'undefined' ? document.title : undefined),
     deviceCategory: fields.deviceCategory || coarseDeviceCategory(),
     screenCategory: fields.screenCategory || coarseScreenCategory(),
@@ -180,7 +181,7 @@ export function trackLandingOnce(extra = {}) {
     return;
   }
   trackFunnelEvent('landing', {
-    landingPage: window.location.pathname + window.location.search,
+    landingPage: sanitizeTrackingUrl(window.location.pathname + window.location.search),
     referrer: typeof document !== 'undefined' ? document.referrer || undefined : undefined,
     ...extra
   });
@@ -210,8 +211,8 @@ export function trackPageViewForPath(pathname, extra = {}) {
 
   trackLandingOnce();
   trackFunnelEvent('page_view', {
-    pagePath: pathname,
-    routeName: pathname,
+    pagePath: sanitizeTrackingPath(pathname),
+    routeName: sanitizeTrackingPath(pathname),
     ...extra
   });
 }

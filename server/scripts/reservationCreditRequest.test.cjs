@@ -33,15 +33,27 @@ const {
   createRequest,
   withdrawRequest,
   claimForProcessing,
+  recoverExpiredProcessing,
+  resumeFromNeedsReview,
   denyPending,
   finalizeProcessing,
+  revalidateForApproval,
   listStaleProcessing,
+  listPendingAuditRequests,
   findOpenRequest,
   getStateForBooking
 } = require('../services/creditRequests/reservationCreditRequestService');
 const {
   evaluateEligibility
 } = require('../services/creditRequests/reservationCreditEligibilityService');
+const {
+  computeConvertibleValueBreakdown
+} = require('../services/creditRequests/convertibleValueService');
+const {
+  resetRecipientLimiterForTests
+} = require('../services/creditRequests/reservationCreditLookupService');
+const { assertCreditRequestIndexes } = require('../services/creditRequests/reservationCreditIndexes');
+const { redactAccessLogUrl } = require('../utils/redactAccessLogUrl');
 const emailService = require('../services/emailService');
 const { formatSofiaDateOnly } = require('../utils/dateTime');
 const {
@@ -175,6 +187,7 @@ test.after(async () => {
 test.beforeEach(async () => {
   process.env.RESERVATION_CREDIT_REQUESTS_ENABLED = '1';
   process.env.WINTER_OPERATIONS_ENABLED = '1';
+  resetRecipientLimiterForTests();
   await Promise.all([
     Cabin.deleteMany({}),
     CabinType.deleteMany({}),
@@ -267,7 +280,7 @@ test('denial is only allowed before processing; claim is atomic and durable', as
   assert.equal(withdraw.ok, false);
   assert.equal(withdraw.code, 'WITHDRAWAL_NOT_ALLOWED');
 
-  const finalized = await finalizeProcessing({ requestId, outcome: 'approved', decidedByActorId: 'ops-a' });
+  const finalized = await finalizeProcessing({ requestId, outcome: 'approved', expectedFence: claim1.fence, decidedByActorId: 'ops-a' });
   assert.equal(finalized.ok, true);
   assert.equal(finalized.request.status, 'approved');
   assert.equal(finalized.request.openSlot, null);
@@ -473,3 +486,229 @@ test('operational config gate: creditRequestsEnabled=false blocks eligibility', 
   assert.equal(elig.eligible, false);
   assert.ok(elig.blockingReasons.includes('CREDIT_REQUESTS_NOT_ENABLED_FOR_DESTINATION'));
 });
+
+test('required database indexes are present', async () => {
+  const result = await assertCreditRequestIndexes();
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+test('concurrent recovery of an expired lease recovers exactly once', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const created = await createRequest({ booking });
+  const requestId = created.request._id;
+
+  // Claim with an already-expired lease.
+  const claim = await claimForProcessing({
+    requestId,
+    owner: 'worker-1',
+    now: new Date(Date.now() - 60 * 60 * 1000),
+    leaseMs: 1000
+  });
+  assert.equal(claim.ok, true);
+  assert.ok((await listStaleProcessing({ now: new Date() })).length === 1);
+
+  const [a, b] = await Promise.all([
+    recoverExpiredProcessing({ owner: 'recover-a', now: new Date() }),
+    recoverExpiredProcessing({ owner: 'recover-b', now: new Date() })
+  ]);
+  assert.equal(a.length + b.length, 1, 'only one recoverer wins the expired lease');
+  const after = await ReservationCreditRequest.findById(requestId).lean();
+  assert.equal(after.status, 'processing');
+  assert.equal(after.processingFence, 2);
+});
+
+test('stale worker cannot finalize a recovered request; live fence can', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const created = await createRequest({ booking });
+  const requestId = created.request._id;
+
+  const claim = await claimForProcessing({
+    requestId,
+    owner: 'worker-1',
+    now: new Date(Date.now() - 60 * 60 * 1000),
+    leaseMs: 1000
+  });
+  assert.equal(claim.fence, 1);
+  const recovered = await recoverExpiredProcessing({ owner: 'recover', now: new Date() });
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].fence, 2);
+
+  // Stale worker still holding fence 1 must be rejected.
+  const stale = await finalizeProcessing({ requestId, outcome: 'approved', expectedFence: 1, decidedByActorId: 'worker-1' });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, 'STALE_OR_INVALID_FENCE');
+
+  // Current owner with fence 2 succeeds.
+  const fresh = await finalizeProcessing({ requestId, outcome: 'approved', expectedFence: 2, decidedByActorId: 'recover' });
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.request.status, 'approved');
+});
+
+test('needs_review keeps the duplicate-prevention slot and is resumable', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const created = await createRequest({ booking });
+  const requestId = created.request._id;
+
+  const claim = await claimForProcessing({ requestId, owner: 'ops' });
+  const reviewed = await finalizeProcessing({ requestId, outcome: 'needs_review', expectedFence: claim.fence, decidedByActorId: 'ops' });
+  assert.equal(reviewed.ok, true);
+  const inReview = await ReservationCreditRequest.findById(requestId).lean();
+  assert.equal(inReview.status, 'needs_review');
+  assert.equal(inReview.openSlot, String(booking._id), 'open slot preserved for duplicates');
+
+  const resumed = await resumeFromNeedsReview({ requestId, owner: 'ops' });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.fence, claim.fence + 1);
+  const afterResume = await ReservationCreditRequest.findById(requestId).lean();
+  assert.equal(afterResume.status, 'processing');
+  assert.equal(afterResume.openSlot, String(booking._id));
+
+  const approved = await finalizeProcessing({ requestId, outcome: 'approved', expectedFence: resumed.fence, decidedByActorId: 'ops' });
+  assert.equal(approved.ok, true);
+  const done = await ReservationCreditRequest.findById(requestId).lean();
+  assert.equal(done.openSlot, null);
+});
+
+test('approval revalidation does not reject a request that owns its own open slot', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const created = await createRequest({ booking });
+  const result = await revalidateForApproval({ requestId: created.request._id });
+  assert.equal(result.ok, true, JSON.stringify(result.eligibility?.blockingReasons));
+});
+
+test('audit write failure after a transition is durably flagged for recovery', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const previous = process.env.FORCE_AUDIT_WRITE_FAIL;
+  process.env.FORCE_AUDIT_WRITE_FAIL = '1';
+  let error;
+  try {
+    const created = await createRequest({ booking });
+    // create resolves only if audit succeeded; with forced failure it throws.
+    if (created.ok) error = null;
+  } catch (err) {
+    error = err;
+  } finally {
+    if (previous === undefined) delete process.env.FORCE_AUDIT_WRITE_FAIL;
+    else process.env.FORCE_AUDIT_WRITE_FAIL = previous;
+  }
+  assert.ok(error, 'createRequest must surface the audit failure');
+  assert.equal(error.code, 'AUDIT_WRITE_FAILED');
+  const pending = await listPendingAuditRequests();
+  assert.equal(pending.length, 1, 'audit evidence is durably flagged');
+  assert.equal(pending[0].auditPending, true);
+});
+
+test('public endpoint reports invalid configuration approval as ineligible', async () => {
+  await require('../models/WinterOperationsConfig').deleteMany({});
+  const window = winterWindow();
+  await seedWinterConfig({
+    destinationKey: 'cabin',
+    overrides: { legalReviewStatus: 'pending', legalApprovalMetadata: { reviewedAt: null, reviewedBy: null } },
+    ...window
+  });
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const issued = await issueAccessToken({ booking });
+
+  const stateRes = await request(app).get(`/api/public/reservation-credit-request/${issued.rawToken}`);
+  assert.equal(stateRes.status, 200, JSON.stringify(stateRes.body));
+  assert.equal(stateRes.body.data.eligibility.eligible, false);
+  assert.ok(stateRes.body.data.eligibility.reasons.includes('WINTER_CONFIG_INTEGRITY'));
+
+  const createRes = await request(app).post(`/api/public/reservation-credit-request/${issued.rawToken}`).send({});
+  assert.equal(createRes.status, 409);
+});
+
+test('public endpoint reports invalid policy approval as ineligible', async () => {
+  await CancellationPolicy.updateOne({ version: 3 }, { $set: { legalReviewStatus: 'pending' } });
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const issued = await issueAccessToken({ booking });
+
+  const stateRes = await request(app).get(`/api/public/reservation-credit-request/${issued.rawToken}`);
+  assert.equal(stateRes.status, 200, JSON.stringify(stateRes.body));
+  assert.equal(stateRes.body.data.eligibility.eligible, false);
+  assert.ok(stateRes.body.data.eligibility.reasons.includes('WINTER_POLICY_INTEGRITY'));
+
+  const createRes = await request(app).post(`/api/public/reservation-credit-request/${issued.rawToken}`).send({});
+  assert.equal(createRes.status, 409);
+});
+
+test('public endpoint reports conflicting active configurations as ineligible', async () => {
+  await WinterOperationsConfigCleanupSafe();
+  const window = winterWindow();
+  await require('../models/WinterOperationsConfig').collection.dropIndex('winter_config_one_active_per_destination').catch(() => {});
+  await seedWinterConfig({ destinationKey: 'cabin', status: 'active', version: 1, ...window });
+  await seedWinterConfig({ destinationKey: 'cabin', status: 'active', version: 2, ...window });
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin);
+  const issued = await issueAccessToken({ booking });
+
+  const stateRes = await request(app).get(`/api/public/reservation-credit-request/${issued.rawToken}`);
+  assert.equal(stateRes.status, 200, JSON.stringify(stateRes.body));
+  assert.equal(stateRes.body.data.eligibility.eligible, false);
+  assert.ok(stateRes.body.data.eligibility.reasons.includes('WINTER_CONFIG_INTEGRITY'));
+
+  const createRes = await request(app).post(`/api/public/reservation-credit-request/${issued.rawToken}`).send({});
+  assert.equal(createRes.status, 409);
+
+  await require('../models/WinterOperationsConfig').deleteMany({ status: 'active' });
+  await require('../models/WinterOperationsConfig').syncIndexes();
+});
+
+test('convertible value distinguishes components and excludes OTA booking sources', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 20000,
+    giftVoucherAppliedCents: 5000,
+    stayCreditAppliedCents: 3000
+  });
+  const breakdown = await computeConvertibleValueBreakdown({ booking });
+  assert.equal(breakdown.settledCashCents, 20000);
+  assert.equal(breakdown.redeemedVoucherValueCents, 5000);
+  assert.equal(breakdown.redeemedStayCreditValueCents, 3000);
+  assert.equal(breakdown.valueRequiringRestorationCents, 8000);
+  assert.equal(breakdown.grossSettledValueCents, 28000);
+  assert.equal(breakdown.eligibleForNewCreditCents, 28000);
+
+  // Real production OTA identity (channel) is excluded by the public endpoint.
+  const ota = await bookingForEntity(cabin, 'cabin', {
+    provenance: { source: 'airbnb_ical', channel: 'airbnb' }
+  });
+  const elig = await evaluateEligibility({ booking: ota });
+  assert.equal(elig.eligible, false);
+  assert.ok(elig.blockingReasons.includes('OTA_AUTOMATIC_SETTLEMENT_UNSUPPORTED'));
+});
+
+test('access-log redaction removes path tokens for sensitive routes', () => {
+  const tok = 'T'.repeat(43);
+  assert.equal(
+    redactAccessLogUrl(`/api/public/reservation-credit-request/${tok}`),
+    '/api/public/reservation-credit-request/[redacted]'
+  );
+  assert.equal(
+    redactAccessLogUrl(`/api/public/reservation-credit-request/${tok}/withdraw`),
+    '/api/public/reservation-credit-request/[redacted]/withdraw'
+  );
+  assert.equal(
+    redactAccessLogUrl(`/reservation-credit-request/${tok}`),
+    '/reservation-credit-request/[redacted]'
+  );
+  assert.equal(
+    redactAccessLogUrl('/reservation-credit-request/lookup'),
+    '/reservation-credit-request/lookup'
+  );
+  assert.equal(
+    redactAccessLogUrl(`/communication-preferences/${tok}`),
+    '/communication-preferences/[redacted]'
+  );
+});
+
+function WinterOperationsConfigCleanupSafe() {
+  return require('../models/WinterOperationsConfig').deleteMany({});
+}

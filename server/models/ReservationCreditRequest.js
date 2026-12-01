@@ -71,6 +71,12 @@ const schema = new mongoose.Schema(
     processingClaimedAt: { type: Date, default: null },
     processingOwner: { type: String, trim: true, default: null },
     processingLeaseExpiresAt: { type: Date, default: null, index: true },
+    /** Monotonic fencing token; incremented on every claim/recovery. Stale workers are rejected. */
+    processingFence: { type: Number, default: 0, min: 0 },
+
+    /** Durable audit bookkeeping (set when an audit write must be retried). */
+    auditPending: { type: Boolean, default: false },
+    auditError: { type: String, trim: true, default: null },
 
     /** Financial execution references persisted by Batch 3 (null in Batch 2). */
     execution: { type: mongoose.Schema.Types.Mixed, default: null },

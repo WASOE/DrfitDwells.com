@@ -1,4 +1,5 @@
 import { onCLS, onINP, onLCP } from 'web-vitals';
+import { sanitizeTrackingPath } from './sensitivePaths';
 
 function pickLcpTarget(metric) {
   if (metric.name !== 'LCP') return null;
@@ -35,7 +36,7 @@ function sendToEndpoint(payload) {
 }
 
 export function initWebVitals() {
-  const route = typeof window !== 'undefined' ? window.location.pathname : '';
+  const route = typeof window !== 'undefined' ? sanitizeTrackingPath(window.location.pathname) : '';
 
   const report = (metric) => {
     const payload = {
