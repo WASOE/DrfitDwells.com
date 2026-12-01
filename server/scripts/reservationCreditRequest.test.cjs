@@ -902,16 +902,64 @@ test('integrity guards: refund requires cashRefundEvidence with amountCents; fal
   assert.equal(r2.newCreditCents, 15000);
 });
 
-test('integrity guards: redemption evidence mismatch flagged when records disagree', async () => {
+test('integrity guards: voucher and stay-credit redemption evidence mismatches flagged independently', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
-  const booking = await bookingForEntity(cabin, 'cabin', {
-    stripePaidAmountCents: 30000,
+  // booking says 10000 voucher applied but no GiftVoucherRedemption record.
+  const booking1 = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 20000,
     giftVoucherAppliedCents: 10000
   });
-  // booking says 10000 voucher applied but no GiftVoucherRedemption record exists.
-  const breakdown = await computeConvertibleValueBreakdown({ booking });
-  assert.equal(breakdown.ok, false);
-  assert.ok(breakdown.reasons.includes('REDEMPTION_EVIDENCE_MISMATCH'));
+  const r1 = await computeConvertibleValueBreakdown({ booking: booking1 });
+  assert.equal(r1.ok, false);
+  assert.ok(r1.reasons.includes('VOUCHER_REDEMPTION_EVIDENCE_MISMATCH'));
+
+  // booking says 5000 stay credit applied but no redemption record.
+  const booking2 = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 20000,
+    stayCreditAppliedCents: 5000
+  });
+  const r2 = await computeConvertibleValueBreakdown({ booking: booking2 });
+  assert.equal(r2.ok, false);
+  assert.ok(r2.reasons.includes('STAY_CREDIT_REDEMPTION_EVIDENCE_MISMATCH'));
+
+  // Both zero → no mismatch (trivially consistent).
+  const booking3 = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
+  const r3 = await computeConvertibleValueBreakdown({ booking: booking3 });
+  assert.equal(r3.ok, true);
+  assert.ok(!r3.reasons.some((r) => r.includes('REDEMPTION_EVIDENCE_MISMATCH')));
+});
+
+test('integrity guards: every toCents validation reason propagates and forces ok:false', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+
+  // Negative installed amount → NEGATIVE_ from a direct DB update.
+  const negInstallment = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 0 });
+  await BookingInstallment.create({
+    bookingId: negInstallment._id, sequence: 1, amountCents: 100, currency: 'EUR',
+    amountType: 'fixed_cents', dueRule: 'checkout', dueOffsetDays: 0, dueAtDateOnly: formatSofiaDateOnly(new Date()),
+    cancellationTreatment: 'forfeit', status: 'paid'
+  });
+  await BookingInstallment.updateOne({ bookingId: negInstallment._id }, { $set: { amountCents: -500 } });
+  const r1 = await computeConvertibleValueBreakdown({ booking: negInstallment });
+  assert.equal(r1.ok, false);
+  assert.ok(r1.reasons.some((r) => r.startsWith('NEGATIVE_') || r.startsWith('MISSING_')), `expected negative/missing reason in ${JSON.stringify(r1.reasons)}`);
+
+  // Negative stripePaidAmountCents → NEGATIVE_ from direct DB update.
+  const negStripe = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
+  await Booking.collection.updateOne({ _id: negStripe._id }, { $set: { stripePaidAmountCents: -100 } });
+  const negStripeReloaded = await Booking.findById(negStripe._id).lean();
+  const r2 = await computeConvertibleValueBreakdown({ booking: negStripeReloaded });
+  assert.equal(r2.ok, false);
+  assert.ok(r2.reasons.some((r) => r.startsWith('NEGATIVE_')), `expected NEGATIVE_ reason in ${JSON.stringify(r2.reasons)}`);
+
+  // Fractional stripePaidAmountCents → FRACTIONAL_STRIPE_PAID_CENTS.
+  const fracBooking = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
+  // bypass schema validation
+  await Booking.updateOne({ _id: fracBooking._id }, { $set: { stripePaidAmountCents: 200.5 } });
+  const reloaded = await Booking.findById(fracBooking._id).lean();
+  const r3 = await computeConvertibleValueBreakdown({ booking: reloaded });
+  assert.equal(r3.ok, false);
+  assert.ok(r3.reasons.some((r) => r.startsWith('FRACTIONAL_')), `expected FRACTIONAL_ reason in ${JSON.stringify(r3.reasons)}`);
 });
 
 test('integrity guards: fractional cents are rejected with typed reason', async () => {

@@ -96,16 +96,22 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
   const redeemedStayCreditCents = stayCreditRedemptionsAgg.length > 0
     ? toCents(stayCreditRedemptionsAgg[0].totalCents, 'STAY_CREDIT_REDEMPTIONS_AGG').cents
     : 0;
+  if (stayCreditRedemptionsAgg.length > 0) {
+    const r = toCents(stayCreditRedemptionsAgg[0].totalCents, 'STAY_CREDIT_REDEMPTIONS_AGG');
+    if (r.reason) reasons.push(r.reason);
+  }
 
-  // -- Guard 3: reconcile recorded application amounts against actual redemption evidence --
-  const recordedGiftVoucherApplied = toCents(booking.giftVoucherAppliedCents, 'GV_APPLIED_CENTS').cents;
-  const recordedStayCreditApplied = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS').cents;
-  const recordedTotalNonCash = recordedGiftVoucherApplied + recordedStayCreditApplied;
-  if (!hasInstallments && recordedTotalNonCash > 0) {
-    const actualRedemptionTotal = redeemedVoucherCents + redeemedStayCreditCents;
-    if (Math.abs(recordedTotalNonCash - actualRedemptionTotal) > 1) {
-      reasons.push('REDEMPTION_EVIDENCE_MISMATCH');
-    }
+  // -- Guard 3: reconcile voucher and stay-credit amounts independently, including split bookings.
+  //    Compare exact cents; include cases where recorded amounts are zero. --
+  const recordedGiftVoucherApplied = toCents(booking.giftVoucherAppliedCents, 'GV_APPLIED_CENTS');
+  if (recordedGiftVoucherApplied.reason) reasons.push(recordedGiftVoucherApplied.reason);
+  const recordedStayCreditApplied = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS');
+  if (recordedStayCreditApplied.reason) reasons.push(recordedStayCreditApplied.reason);
+  if (Math.abs(recordedGiftVoucherApplied.cents - redeemedVoucherCents) > 1) {
+    reasons.push('VOUCHER_REDEMPTION_EVIDENCE_MISMATCH');
+  }
+  if (Math.abs(recordedStayCreditApplied.cents - redeemedStayCreditCents) > 1) {
+    reasons.push('STAY_CREDIT_REDEMPTION_EVIDENCE_MISMATCH');
   }
 
   // -- Prior cash compensation (e.g. cancellation compensation vouchers from a previous cancel) --
@@ -166,14 +172,19 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
   if (hasInstallments) {
     for (const inst of installments) {
       if (OUTSTANDING_INSTALLMENT_STATUSES.has(inst.status)) {
-        outstandingObligationCents += toCents(inst.amountCents, 'INSTALLMENT_AMOUNT').cents;
+        const r = toCents(inst.amountCents, 'INSTALLMENT_AMOUNT');
+        if (r.reason) reasons.push(r.reason);
+        outstandingObligationCents += r.cents;
       }
     }
   } else {
-    const totalCents = toCents(Math.round((Number(booking.totalPrice) || 0) * 100), 'TOTAL_PRICE_CENTS').cents;
-    const voucher = toCents(booking.giftVoucherAppliedCents, 'GV_APPLIED_CENTS').cents;
-    const stayCredit = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS').cents;
-    outstandingObligationCents = Math.max(0, totalCents - settledCashCents - voucher - stayCredit);
+    const totalCentsRes = toCents(Math.round((Number(booking.totalPrice) || 0) * 100), 'TOTAL_PRICE_CENTS');
+    if (totalCentsRes.reason) reasons.push(totalCentsRes.reason);
+    const voucherRes = toCents(booking.giftVoucherAppliedCents, 'GV_APPLIED_CENTS');
+    if (voucherRes.reason) reasons.push(voucherRes.reason);
+    const stayCreditRes = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS');
+    if (stayCreditRes.reason) reasons.push(stayCreditRes.reason);
+    outstandingObligationCents = Math.max(0, totalCentsRes.cents - settledCashCents - voucherRes.cents - stayCreditRes.cents);
   }
 
   return {
