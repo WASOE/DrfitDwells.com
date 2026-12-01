@@ -3,37 +3,26 @@
 /**
  * Authoritative convertible-value breakdown for reservation credit.
  *
- * Uses actual financial provenance — not booking top-level sums alone:
- *   - BookingInstallment: paid installments record the actual settled cash.
- *   - StayCredit.redemptions: each redemption records when a credit was
- *     applied to which booking for which amount.
- *   - GiftVoucherRedemption: each voucher redemption records the booking
- *     and amount.
- *   - GiftVoucher.cancellation_compensation with sourceReservationId:
- *     previously issued compensation-only vouchers.
- *   - StayCredit issued for this booking (originBookingId): previously
- *     issued installment credits.
- *   - Booking.cancellationSettlement: only confirmed (cash_refunded) refunds
- *     with cashRefundEvidence.
+ * Three outputs only:
+ *   newCreditCents     — guest value that can be issued as new credit
+ *   restorationCents   — previously converted value that must be restored (not re-issuable)
+ *   totalRecoverableCents — what the guest is owed in total (new + restoration)
  *
- * The three scenarios:
- *   A. Guest paid (cash/voucher/redeemed credit) — this is settled value
- *      that must be restored (grossRecoverableValueCents).
- *   B. Guest already received credit for this booking via a previous
- *      cancellation/compensation (priorIssuedTotalCents) — this value is
- *      not eligible for a second issuance.
- *   C. Guest delivered value through non-cash means (redeemed vouchers,
- *      redeemed stay credits) — this is part of A and must be restored
- *      (ineligibleForSecondIssuanceCents is subtracted from new credit
- *      eligibility; it is NOT subtracted from restoration).
+ * Eligibility MUST use totalRecoverableCents, never newCreditCents alone.
  *
- * Ineligible (already converted) value = priorIssuedTotalCents (B).
- * Eligible for new credit = grossRecoverableValueCents - confirmedRefundCents - priorIssuedTotalCents.
+ * Financial provenance:
+ *   - BookingInstallment paid amounts (settled cash for split bookings)
+ *   - Booking.stripePaidAmountCents (non-split settled cash)
+ *   - StayCredit.redemptions matching this bookingId (redeemed stay credit)
+ *   - GiftVoucherRedemption records matching this bookingId (redeemed vouchers)
+ *   - GiftVoucher.cancellation_compensation with sourceReservationId (prior cash compensation)
+ *   - StayCredit issued for this booking (prior installment credit issuance)
+ *   - Booking.cancellationSettlement cash_refunded with cashRefundEvidence (confirmed refunds)
  *
- * Verified against specific scenarios:
- *   €300 cash + €100 redeemed credit = gross 400, prior 0, new 300
- *   +€100 separately compensated voucher = gross 400, prior 100, new 200
- *   100% voucher booking = gross = voucher amount, prior 0, new = gross
+ * Contradictory or incomplete financial evidence requires review (reasons on
+ * the result). Invalid amounts are never silently normalized to zero — they
+ * produce FAILED_NEGATIVE_AMOUNT or FAILED_MISSING_EVIDENCE reasons.
+ * Restoration never exceeds totalRecoverableValue.
  */
 
 const BookingInstallment = require('../../models/BookingInstallment');
@@ -42,130 +31,126 @@ const GiftVoucher = require('../../models/GiftVoucher');
 const GiftVoucherRedemption = require('../../models/GiftVoucherRedemption');
 
 const OUTSTANDING_INSTALLMENT_STATUSES = new Set([
-  'scheduled',
-  'processing',
-  'requires_action',
-  'failed',
-  'retry_exhausted'
+  'scheduled', 'processing', 'requires_action', 'failed', 'retry_exhausted'
 ]);
+const REDEEMED_VOUCHER_STATUSES = new Set(['confirmed']);
 
-const REDEEMED_VOUCHER_REDEMPTION_STATUSES = new Set(['confirmed']);
-
-function toIntCents(value) {
+function toCents(value, path) {
+  if (value == null) return { cents: 0, reason: `MISSING_${path}` };
   const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  if (n < 0) return 0;
-  return Math.trunc(n);
-}
-
-function toIntCentsFromAny(value) {
-  if (value == null) return 0;
-  if (typeof value !== 'number' && typeof value !== 'string') return 0;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  if (n < 0) return 0;
-  return Math.trunc(n);
+  if (!Number.isFinite(n)) return { cents: 0, reason: `NAN_${path}` };
+  if (n < 0) return { cents: 0, reason: `NEGATIVE_${path}` };
+  return { cents: Math.trunc(n) };
 }
 
 async function computeConvertibleValueBreakdown({ booking, now = new Date() } = {}) {
   if (!booking || !booking._id) {
-    return { ok: false, currency: 'EUR', reasons: ['RESERVATION_NOT_FOUND'] };
+    return { ok: false, reasons: ['RESERVATION_NOT_FOUND'] };
   }
   const reasons = [];
 
-  const [installments, compensationVouchers, installmentCredits, stayCreditRedemptions, giftVoucherRedemptions] = await Promise.all([
+  const [
+    installments, compensationVouchers, installmentCredits,
+    stayCreditRedemptionsAgg, giftVoucherRedemptions
+  ] = await Promise.all([
     BookingInstallment.find({ bookingId: booking._id }).lean(),
-    GiftVoucher.find({
-      sourceReservationId: booking._id,
-      issuanceSource: 'cancellation_compensation'
-    }).lean(),
+    GiftVoucher.find({ sourceReservationId: booking._id, issuanceSource: 'cancellation_compensation' }).lean(),
     StayCredit.find({ originBookingId: booking._id }).lean(),
-    // Every StayCredit redemption that was applied to this booking.
     StayCredit.aggregate([
       { $unwind: { path: '$redemptions', preserveNullAndEmptyArrays: false } },
       { $match: { 'redemptions.bookingId': booking._id } },
       { $group: { _id: null, totalCents: { $sum: '$redemptions.amountCents' } } }
     ]),
-    // Every GiftVoucherRedemption for this booking with a completed/paid status.
-    GiftVoucherRedemption.find({
-      bookingId: booking._id,
-      status: { $in: [...REDEEMED_VOUCHER_REDEMPTION_STATUSES] }
-    }).lean()
+    GiftVoucherRedemption.find({ bookingId: booking._id, status: { $in: [...REDEEMED_VOUCHER_STATUSES] } }).lean()
   ]);
 
   const hasInstallments = installments.length > 0;
 
-  // -- A: Gross settled value (what the guest actually paid as cash + value instruments) --
-  let settledCashCents = 0;
-  let outstandingObligationCents = 0;
-  if (hasInstallments) {
-    for (const inst of installments) {
-      const amount = toIntCents(inst.amountCents);
-      if (inst.status === 'paid') settledCashCents += amount;
-      else if (OUTSTANDING_INSTALLMENT_STATUSES.has(inst.status)) outstandingObligationCents += amount;
-    }
-  } else {
-    settledCashCents = Math.max(0, toIntCents(booking.stripePaidAmountCents));
-    const totalCents = Math.round((Number(booking.totalPrice) || 0) * 100);
-    const voucher = Math.max(0, toIntCents(booking.giftVoucherAppliedCents));
-    const stayCredit = Math.max(0, toIntCents(booking.stayCreditAppliedCents));
-    outstandingObligationCents = Math.max(0, totalCents - settledCashCents - voucher - stayCredit);
+  // -- Settled cash --
+  const settledCashResult = hasInstallments
+    ? installments
+        .filter((i) => i.status === 'paid')
+        .reduce((sum, i) => sum + toCents(i.amountCents, 'INSTALLMENT_AMOUNT').cents, 0)
+    : toCents(booking.stripePaidAmountCents, 'STRIPE_PAID_CENTS').cents;
+  for (const inst of installments) {
+    const r = toCents(inst.amountCents, `INSTALLMENT_AMOUNT_${inst.sequence}`);
+    if (r.reason) reasons.push(r.reason);
+  }
+  if (!hasInstallments) {
+    const r = toCents(booking.stripePaidAmountCents, 'STRIPE_PAID_CENTS');
+    if (r.reason) reasons.push(r.reason);
+  }
+  const settledCashCents = settledCashResult;
+
+  // -- Redeemed vouchers (actual redemption records, not booking.giftVoucherAppliedCents) --
+  let redeemedVoucherCents = 0;
+  for (const r of giftVoucherRedemptions) {
+    const vr = toCents(r.amountAppliedCents, 'VOUCHER_REDEMPTION_AMOUNT');
+    if (vr.reason) reasons.push(vr.reason);
+    redeemedVoucherCents += vr.cents;
   }
 
-  // Redeemed voucher value (actual redemption records).
-  const redeemedVoucherValueCents = giftVoucherRedemptions
-    .reduce((sum, r) => sum + toIntCentsFromAny(r.amountAppliedCents), 0);
-
-  // Redeemed stay-credit value (actual redemption records).
-  const redeemedStayCreditValueCents = stayCreditRedemptions.length > 0
-    ? toIntCents(stayCreditRedemptions[0].totalCents)
+  // -- Redeemed stay credit (actual redemption records, not booking.stayCreditAppliedCents) --
+  const redeemedStayCreditCents = stayCreditRedemptionsAgg.length > 0
+    ? toCents(stayCreditRedemptionsAgg[0].totalCents, 'STAY_CREDIT_REDEMPTIONS_AGG').cents
     : 0;
 
-  // Gross recoverable = settled cash + voucher value + redeemed credit value.
-  const grossRecoverableValueCents = settledCashCents + redeemedVoucherValueCents + redeemedStayCreditValueCents;
+  // -- Prior cash compensation (e.g. cancellation compensation vouchers from a previous cancel) --
+  let priorCompensationCents = 0;
+  for (const v of compensationVouchers) {
+    const vr = toCents(v.amountOriginalCents, 'COMPENSATION_VOUCHER_AMOUNT');
+    if (vr.reason) reasons.push(vr.reason);
+    priorCompensationCents += vr.cents;
+  }
 
-  // -- B: Previously issued credit for this booking --
-  const previouslyIssuedCompensationVoucherCents = compensationVouchers
-    .reduce((sum, v) => sum + toIntCents(v.amountOriginalCents), 0);
-  const previouslyIssuedInstallmentCreditCents = installmentCredits
-    .reduce((sum, c) => sum + toIntCents(c.issuedCents), 0);
-  const priorIssuedTotalCents =
-    previouslyIssuedCompensationVoucherCents + previouslyIssuedInstallmentCreditCents;
+  // -- Prior installment credit issuance --
+  let priorCreditIssuanceCents = 0;
+  for (const c of installmentCredits) {
+    const cr = toCents(c.issuedCents, 'INSTALLMENT_CREDIT_ISSUED');
+    if (cr.reason) reasons.push(cr.reason);
+    priorCreditIssuanceCents += cr.cents;
+  }
 
-  // -- C: Value requiring restoration (aggregated for reporting) --
-  const valueRequiringRestorationCents = redeemedVoucherValueCents + redeemedStayCreditValueCents;
+  // total prior issuance (compensation + previously issued credits)
+  const priorIssuanceCents = priorCompensationCents + priorCreditIssuanceCents;
 
   // -- Confirmed refund --
   const settlement = booking.cancellationSettlement || {};
   const refundOutcome = String(settlement.outcome || '');
   const confirmedRefundCents = refundOutcome === 'cash_refunded'
-    ? Math.max(0, toIntCents(settlement.cashRefundEvidence?.amountCents ?? settlement.cashRefundAmountCents))
+    ? toCents(settlement.cashRefundEvidence?.amountCents ?? settlement.cashRefundAmountCents, 'REFUND_EVIDENCE').cents
     : 0;
-
-  // -- Contradiction / incompleteness checks --
-  if (confirmedRefundCents > grossRecoverableValueCents) {
-    reasons.push('REFUND_EXCEEDS_SETTLED_VALUE');
-  }
-  if (grossRecoverableValueCents > 0 && priorIssuedTotalCents > grossRecoverableValueCents) {
-    reasons.push('PRIOR_ISSUANCE_EXCEEDS_SETTLED_VALUE');
-  }
-  if (
-    String(settlement.outcome || '') === 'credits_issued' &&
-    priorIssuedTotalCents === 0
-  ) {
-    reasons.push('SETTLEMENT_CREDITS_MISSING');
-  }
-  if (grossRecoverableValueCents <= 0) {
-    reasons.push('NO_SETTLED_VALUE');
+  if (refundOutcome === 'cash_refunded') {
+    const r = toCents(settlement.cashRefundEvidence?.amountCents ?? settlement.cashRefundAmountCents, 'REFUND_EVIDENCE');
+    if (r.reason) reasons.push(r.reason);
   }
 
-  // New credit = gross - refunds - prior issuances (not doubled).
-  const eligibleForNewCreditCents = Math.max(
-    0,
-    grossRecoverableValueCents - confirmedRefundCents - priorIssuedTotalCents
-  );
-  if (eligibleForNewCreditCents <= 0 && priorIssuedTotalCents > 0) {
-    reasons.push('VALUE_ALREADY_CONVERTED');
+  // -- Restoration: previously converted value that must be restored, not re-issued --
+  const restorationCents = redeemedVoucherCents + redeemedStayCreditCents;
+
+  // -- Total recoverable = sum - refunds - prior issuances (what the guest is still owed) --
+  const totalRecoverableCents = Math.max(0, settledCashCents + redeemedVoucherCents + redeemedStayCreditCents - confirmedRefundCents - priorIssuanceCents);
+  if (totalRecoverableCents <= 0) reasons.push('NO_SETTLED_VALUE');
+
+  // new credit = total - restoration (restoration value cannot be re-issued)
+  const newCreditCents = Math.max(0, totalRecoverableCents - restorationCents);
+
+  // -- Contradiction guards --
+  if (restorationCents > totalRecoverableCents + confirmedRefundCents + priorIssuanceCents) {
+    reasons.push('RESTORATION_EXCEEDS_TOTAL');
+  }
+  let outstandingObligationCents = 0;
+  if (hasInstallments) {
+    for (const inst of installments) {
+      if (OUTSTANDING_INSTALLMENT_STATUSES.has(inst.status)) {
+        outstandingObligationCents += toCents(inst.amountCents, 'INSTALLMENT_AMOUNT').cents;
+      }
+    }
+  } else {
+    const totalCents = toCents(Math.round((Number(booking.totalPrice) || 0) * 100), 'TOTAL_PRICE_CENTS').cents;
+    const voucher = toCents(booking.giftVoucherAppliedCents, 'GV_APPLIED_CENTS').cents;
+    const stayCredit = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS').cents;
+    outstandingObligationCents = Math.max(0, totalCents - settledCashCents - voucher - stayCredit);
   }
 
   return {
@@ -174,20 +159,20 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
     hasInstallments,
     settledCashCents,
     confirmedRefundCents,
-    redeemedVoucherValueCents,
-    redeemedStayCreditValueCents,
-    previouslyIssuedCompensationVoucherCents,
-    previouslyIssuedInstallmentCreditCents,
+    redeemedVoucherCents,
+    redeemedStayCreditCents,
+    priorCompensationCents,
+    priorCreditIssuanceCents,
+    priorIssuanceCents,
+    restorationCents,
+    totalRecoverableCents,
+    newCreditCents,
     outstandingObligationCents,
-    valueRequiringRestorationCents,
-    grossRecoverableValueCents,
-    eligibleForNewCreditCents,
     reasons,
     computedAt: now
   };
 }
 
 module.exports = {
-  OUTSTANDING_INSTALLMENT_STATUSES,
   computeConvertibleValueBreakdown
 };

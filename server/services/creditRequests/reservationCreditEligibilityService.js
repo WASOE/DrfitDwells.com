@@ -208,19 +208,19 @@ function evaluateOperationalEligibility({ commercial }) {
 async function computeFinancialEligibility({ booking, now }) {
   const breakdown = await computeConvertibleValueBreakdown({ booking, now });
   const reasons = [...(breakdown.reasons || [])];
-  if (breakdown.ok && breakdown.eligibleForNewCreditCents <= 0) {
-    reasons.push('NO_ELIGIBLE_VALUE');
+  if (breakdown.ok && breakdown.totalRecoverableCents <= 0) {
+    reasons.push('NO_SETTLED_VALUE');
   }
   return {
-    ok: breakdown.ok && breakdown.eligibleForNewCreditCents > 0,
+    ok: breakdown.ok && breakdown.totalRecoverableCents > 0,
     hasInstallments: Boolean(breakdown.hasInstallments),
     settledCents: breakdown.settledCashCents || 0,
     outstandingCents: breakdown.outstandingObligationCents || 0,
     refundedCents: breakdown.confirmedRefundCents || 0,
-    previouslyIssuedCreditCents:
-      (breakdown.previouslyIssuedInstallmentCreditCents || 0) +
-      (breakdown.previouslyIssuedCompensationVoucherCents || 0),
-    eligibleCents: breakdown.eligibleForNewCreditCents || 0,
+    previouslyIssuedCreditCents: breakdown.priorIssuanceCents || 0,
+    restorationCents: breakdown.restorationCents || 0,
+    totalRecoverableCents: breakdown.totalRecoverableCents || 0,
+    newCreditCents: breakdown.newCreditCents || 0,
     breakdown,
     reasons
   };
@@ -265,7 +265,7 @@ async function evaluateEligibility({
 function toGuestEligibilityView(eligibility) {
   return {
     eligible: Boolean(eligibility?.eligible),
-    eligibleCreditCents: Number(eligibility?.financial?.eligibleCents) || 0,
+    eligibleCreditCents: Number(eligibility?.financial?.totalRecoverableCents) || 0,
     reasons: Array.isArray(eligibility?.blockingReasons) ? eligibility.blockingReasons : []
   };
 }

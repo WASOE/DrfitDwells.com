@@ -372,10 +372,9 @@ test('OTA bookings are excluded from automatic settlement', async () => {
   assert.ok(elig.blockingReasons.includes('OTA_AUTOMATIC_SETTLEMENT_UNSUPPORTED'));
 });
 
-test('financial eligibility uses settled value and accounts for refunds and prior credits', async () => {
+test('financial eligibility uses totalRecoverableCents and accounts for refunds and prior credits', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
 
-  // Confirmed refund reduces eligible value.
   const refunded = await bookingForEntity(cabin, 'cabin', {
     stripePaidAmountCents: 20000,
     cancellationSettlement: {
@@ -385,9 +384,9 @@ test('financial eligibility uses settled value and accounts for refunds and prio
     }
   });
   const e1 = await evaluateEligibility({ booking: refunded });
-  assert.equal(e1.financial.eligibleCents, 15000);
+  assert.equal(e1.financial.totalRecoverableCents, 15000);
+  assert.equal(e1.financial.newCreditCents, 15000);
 
-  // Previously issued stay credit prevents duplication.
   const converted = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
   await StayCredit.create({
     code: 'SC-TESTCREDIT01',
@@ -402,10 +401,10 @@ test('financial eligibility uses settled value and accounts for refunds and prio
     cashConvertible: false
   });
   const e2 = await evaluateEligibility({ booking: converted });
-  assert.equal(e2.financial.eligibleCents, 0);
+  assert.equal(e2.financial.totalRecoverableCents, 0);
+  assert.equal(e2.financial.newCreditCents, 0);
   assert.equal(e2.financial.previouslyIssuedCreditCents, 20000);
 
-  // Split booking: paid installments count; outstanding obligations do not.
   const split = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 0 });
   await BookingInstallment.create({
     bookingId: split._id, sequence: 1, amountCents: 8000, currency: 'EUR',
@@ -420,7 +419,8 @@ test('financial eligibility uses settled value and accounts for refunds and prio
   const e3 = await evaluateEligibility({ booking: split });
   assert.equal(e3.financial.settledCents, 8000);
   assert.equal(e3.financial.outstandingCents, 12000);
-  assert.equal(e3.financial.eligibleCents, 8000);
+  assert.equal(e3.financial.totalRecoverableCents, 8000);
+  assert.equal(e3.financial.newCreditCents, 8000);
 });
 
 test('lookup returns a generic response and emails a link only for an exact match', async () => {
@@ -682,10 +682,11 @@ test('convertible value uses actual financial provenance not booking top-level s
   // Without actual redemption records, redeemed values are 0 (provenance-based).
   const breakdown = await computeConvertibleValueBreakdown({ booking });
   assert.equal(breakdown.settledCashCents, 20000);
-  assert.equal(breakdown.redeemedVoucherValueCents, 0);
-  assert.equal(breakdown.redeemedStayCreditValueCents, 0);
-  assert.equal(breakdown.grossRecoverableValueCents, 20000);
-  assert.equal(breakdown.eligibleForNewCreditCents, 20000);
+  assert.equal(breakdown.redeemedVoucherCents, 0);
+  assert.equal(breakdown.redeemedStayCreditCents, 0);
+  assert.equal(breakdown.totalRecoverableCents, 20000);
+  assert.equal(breakdown.newCreditCents, 20000);
+  assert.equal(breakdown.restorationCents, 0);
 
   // Add actual stay-credit redemption records.
   const credit = await StayCredit.create({
@@ -707,11 +708,12 @@ test('convertible value uses actual financial provenance not booking top-level s
     }]
   });
   const b2 = await computeConvertibleValueBreakdown({ booking });
-  assert.equal(b2.redeemedStayCreditValueCents, 10000);
-  assert.equal(b2.grossRecoverableValueCents, 30000);
-  assert.equal(b2.eligibleForNewCreditCents, 30000);
+  assert.equal(b2.redeemedStayCreditCents, 10000);
+  assert.equal(b2.totalRecoverableCents, 30000);
+  assert.equal(b2.restorationCents, 10000);
+  assert.equal(b2.newCreditCents, 20000);
 
-  // Real production OTA identity (channel) is excluded by the public endpoint.
+  // Real production OTA identity (channel) is excluded.
   const ota = await bookingForEntity(cabin, 'cabin', {
     provenance: { source: 'airbnb_ical', channel: 'airbnb' }
   });
@@ -778,12 +780,12 @@ test('value conservation: redeemed credits and prior issuances are correctly sep
 
   const breakdown = await computeConvertibleValueBreakdown({ booking });
   assert.equal(breakdown.settledCashCents, 30000);
-  assert.equal(breakdown.redeemedStayCreditValueCents, 10000);
-  assert.equal(breakdown.grossRecoverableValueCents, 40000);
-  assert.equal(breakdown.previouslyIssuedInstallmentCreditCents, 0);
-  assert.equal(breakdown.eligibleForNewCreditCents, 40000);
+  assert.equal(breakdown.redeemedStayCreditCents, 10000);
+  assert.equal(breakdown.totalRecoverableCents, 40000);
+  assert.equal(breakdown.restorationCents, 10000);
+  assert.equal(breakdown.newCreditCents, 30000);
 
-  // Now simulate a prior compensation voucher for €100 (already received credit).
+  // Scenario 2: same, with €100 prior cash compensation voucher.
   await require('../models/GiftVoucher').create({
     code: 'GV-COMP-TEST',
     amountOriginalCents: 10000,
@@ -794,11 +796,12 @@ test('value conservation: redeemed credits and prior issuances are correctly sep
     recipientEmail: 'ada@example.test'
   });
   const b2 = await computeConvertibleValueBreakdown({ booking });
-  assert.equal(b2.previouslyIssuedCompensationVoucherCents, 10000);
-  assert.equal(b2.grossRecoverableValueCents, 40000);
-  assert.equal(b2.eligibleForNewCreditCents, 30000);
+  assert.equal(b2.priorCompensationCents, 10000);
+  assert.equal(b2.totalRecoverableCents, 30000);
+  assert.equal(b2.restorationCents, 10000);
+  assert.equal(b2.newCreditCents, 20000);
 
-  // 100% voucher-funded reservation: gross = voucher amount, no cash.
+  // Scenario 3: €200 fully voucher-funded. new=0, restoration=200, total=200.
   const voucherBooking = await bookingForEntity(cabin, 'cabin', {
     stripePaidAmountCents: 0,
     giftVoucherAppliedCents: 20000,
@@ -818,13 +821,20 @@ test('value conservation: redeemed credits and prior issuances are correctly sep
     status: 'confirmed'
   });
   const b3 = await computeConvertibleValueBreakdown({ booking: voucherBooking });
-  assert.equal(b3.redeemedVoucherValueCents, 20000);
-  assert.equal(b3.grossRecoverableValueCents, 20000);
-  assert.equal(b3.eligibleForNewCreditCents, 20000);
+  assert.equal(b3.redeemedVoucherCents, 20000);
+  assert.equal(b3.totalRecoverableCents, 20000);
+  assert.equal(b3.restorationCents, 20000);
+  assert.equal(b3.newCreditCents, 0);
+  // Check that a 100% voucher reservation IS eligible (totalRecoverableCents > 0).
+  const elig3 = await evaluateEligibility({ booking: voucherBooking });
+  assert.equal(elig3.eligible, true, 'voucher-funded reservation must be eligible');
+  assert.equal(elig3.financial.totalRecoverableCents, 20000);
 });
 
 test('partial refund reduces eligible value and is not confused with proposed amounts', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
+
+  // Scenario 4: €500 cash, €150 confirmed refund.
   const booking = await bookingForEntity(cabin, 'cabin', {
     stripePaidAmountCents: 50000,
     cancellationSettlement: {
@@ -836,9 +846,11 @@ test('partial refund reduces eligible value and is not confused with proposed am
   const breakdown = await computeConvertibleValueBreakdown({ booking });
   assert.equal(breakdown.settledCashCents, 50000);
   assert.equal(breakdown.confirmedRefundCents, 15000);
-  assert.equal(breakdown.grossRecoverableValueCents, 50000);
-  assert.equal(breakdown.eligibleForNewCreditCents, 35000);
-  // A proposed but not yet completed refund must not be counted.
+  assert.equal(breakdown.totalRecoverableCents, 35000);
+  assert.equal(breakdown.restorationCents, 0);
+  assert.equal(breakdown.newCreditCents, 35000);
+
+  // A proposed (pending) refund must not be counted.
   const withProposed = await bookingForEntity(cabin, 'cabin', {
     stripePaidAmountCents: 50000,
     cancellationSettlement: {
@@ -848,6 +860,8 @@ test('partial refund reduces eligible value and is not confused with proposed am
     }
   });
   const b2 = await computeConvertibleValueBreakdown({ booking: withProposed });
-  assert.equal(b2.confirmedRefundCents, 0, 'proposed refund must not be counted as confirmed');
-  assert.equal(b2.eligibleForNewCreditCents, 50000);
+  assert.equal(b2.confirmedRefundCents, 0, 'proposed refund must not be counted');
+  assert.equal(b2.totalRecoverableCents, 50000);
+  assert.equal(b2.newCreditCents, 50000);
+  assert.equal(b2.restorationCents, 0);
 });
