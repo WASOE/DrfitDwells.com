@@ -74,8 +74,29 @@ const schema = new mongoose.Schema(
     /** Monotonic fencing token; incremented on every claim/recovery. Stale workers are rejected. */
     processingFence: { type: Number, default: 0, min: 0 },
 
-    /** Durable audit bookkeeping — removed in final correction; atomic rollback */
-    /* auditPending: Boolean (removed), auditError: String (removed) */
+    /**
+     * Embedded durable event log. Each transition atomically appends its
+     * complete audit evidence to this array within the same updateOne.
+     * Events are never mutated. The idempotent eventId (dedupeKey) prevents
+     * duplicate projection. An external audit writer consumes + projects
+     * events with dedupeKey to the canonical AuditEvent collection.
+     */
+    events: {
+      type: [
+        {
+          eventId: { type: String, required: true },
+          happenedAt: { type: Date, required: true },
+          actorType: { type: String, required: true },
+          actorId: { type: String, default: null },
+          actorRole: { type: String, default: null },
+          action: { type: String, required: true },
+          before: { type: mongoose.Schema.Types.Mixed, default: null },
+          after: { type: mongoose.Schema.Types.Mixed, default: null },
+          reason: { type: String, default: null }
+        }
+      ],
+      default: []
+    },
 
     /** Financial execution references persisted by Batch 3 (null in Batch 2). */
     execution: { type: mongoose.Schema.Types.Mixed, default: null },

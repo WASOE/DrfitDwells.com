@@ -564,7 +564,8 @@ test('needs_review keeps the duplicate-prevention slot and is resumable', async 
 
   const resumed = await resumeFromNeedsReview({ requestId, owner: 'ops' });
   assert.equal(resumed.ok, true);
-  assert.equal(resumed.fence, claim.fence + 1);
+  // fence = 0 (create) +1 (claim) +1 (finalize) +1 (resume) = 3
+  assert.equal(resumed.fence, 3);
   const afterResume = await ReservationCreditRequest.findById(requestId).lean();
   assert.equal(afterResume.status, 'processing');
   assert.equal(afterResume.openSlot, String(booking._id));
@@ -583,26 +584,34 @@ test('approval revalidation does not reject a request that owns its own open slo
   assert.equal(result.ok, true, JSON.stringify(result.eligibility?.blockingReasons));
 });
 
-test('audit write failure atomically reverts the state transition', async () => {
+test('embedded event log atomically preserves every transition', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const booking = await bookingForEntity(cabin);
-  const previous = process.env.FORCE_AUDIT_WRITE_FAIL;
-  process.env.FORCE_AUDIT_WRITE_FAIL = '1';
-  let error;
-  try {
-    const created = await createRequest({ booking });
-    if (created.ok) error = null;
-  } catch (err) {
-    error = err;
-  } finally {
-    if (previous === undefined) delete process.env.FORCE_AUDIT_WRITE_FAIL;
-    else process.env.FORCE_AUDIT_WRITE_FAIL = previous;
-  }
-  assert.ok(error, 'createRequest must surface the audit failure');
-  assert.equal(error.code, 'AUDIT_WRITE_FAILED');
-  // The transition was reverted: no pending request for this booking.
-  const open = await findOpenRequest(booking._id);
-  assert.equal(open, null, 'no request survived the reverted transition');
+  const created = await createRequest({ booking });
+  assert.equal(created.ok, true);
+  const requestId = created.request._id;
+
+  const r1 = await ReservationCreditRequest.findById(requestId).lean();
+  assert.equal(r1.events.length, 1);
+  assert.equal(r1.events[0].action, 'reservation_credit_request.create');
+
+  const claim = await claimForProcessing({ requestId, owner: 'ops' });
+  assert.equal(claim.ok, true);
+
+  const r2 = await ReservationCreditRequest.findById(requestId).lean();
+  assert.equal(r2.events.length, 2);
+  assert.equal(r2.events[1].action, 'reservation_credit_request.claim');
+
+  const finalized = await finalizeProcessing({ requestId, outcome: 'approved', expectedFence: claim.fence, decidedByActorId: 'ops' });
+  assert.equal(finalized.ok, true);
+
+  const r3 = await ReservationCreditRequest.findById(requestId).lean();
+  assert.equal(r3.events.length, 3);
+  assert.equal(r3.events[2].action, 'reservation_credit_request.finalize_approved');
+  assert.equal(r3.events[2].before.status, 'processing');
+  assert.equal(r3.events[2].after.status, 'approved');
+  assert.equal(r3.openSlot, null);
+  assert.equal(r3.status, 'approved');
 });
 
 test('public endpoint reports invalid configuration approval as ineligible', async () => {
@@ -663,21 +672,44 @@ test('public endpoint reports conflicting active configurations as ineligible', 
   await require('../models/WinterOperationsConfig').syncIndexes();
 });
 
-test('convertible value distinguishes components and excludes OTA booking sources', async () => {
+test('convertible value uses actual financial provenance not booking top-level sums', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const booking = await bookingForEntity(cabin, 'cabin', {
     stripePaidAmountCents: 20000,
     giftVoucherAppliedCents: 5000,
     stayCreditAppliedCents: 3000
   });
+  // Without actual redemption records, redeemed values are 0 (provenance-based).
   const breakdown = await computeConvertibleValueBreakdown({ booking });
   assert.equal(breakdown.settledCashCents, 20000);
-  assert.equal(breakdown.redeemedVoucherValueCents, 5000);
-  assert.equal(breakdown.redeemedStayCreditValueCents, 3000);
-  assert.equal(breakdown.valueRequiringRestorationCents, 8000);
-  assert.equal(breakdown.grossRecoverableValueCents, 28000);
-  assert.equal(breakdown.ineligibleForSecondIssuanceCents, 8000);
+  assert.equal(breakdown.redeemedVoucherValueCents, 0);
+  assert.equal(breakdown.redeemedStayCreditValueCents, 0);
+  assert.equal(breakdown.grossRecoverableValueCents, 20000);
   assert.equal(breakdown.eligibleForNewCreditCents, 20000);
+
+  // Add actual stay-credit redemption records.
+  const credit = await StayCredit.create({
+    code: 'SC-REDEEMED-TEST',
+    originBookingId: new mongoose.Types.ObjectId(),
+    originInstallmentId: new mongoose.Types.ObjectId(),
+    originInstallmentSequence: 1,
+    guestEmail: 'ada@example.test',
+    issuedCents: 10000,
+    remainingCents: 0,
+    status: 'redeemed',
+    issuanceIdempotencyKey: 'stay-credit:redeem:provenance-test',
+    cashConvertible: false,
+    redemptions: [{
+      redemptionKey: 'stay-credit:reserve:redemption:test',
+      amountCents: 10000,
+      bookingId: booking._id,
+      redeemedAt: new Date()
+    }]
+  });
+  const b2 = await computeConvertibleValueBreakdown({ booking });
+  assert.equal(b2.redeemedStayCreditValueCents, 10000);
+  assert.equal(b2.grossRecoverableValueCents, 30000);
+  assert.equal(b2.eligibleForNewCreditCents, 30000);
 
   // Real production OTA identity (channel) is excluded by the public endpoint.
   const ota = await bookingForEntity(cabin, 'cabin', {
@@ -716,37 +748,79 @@ function WinterOperationsConfigCleanupSafe() {
   return require('../models/WinterOperationsConfig').deleteMany({});
 }
 
-test('value conservation: redeemed credits are not eligible for second issuance; only new cash value is', async () => {
+test('value conservation: redeemed credits and prior issuances are correctly separated', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
-  // €300 cash + €100 redeemed stay credit = €400 gross recoverable, but only
-  // €300 is eligible for new credit (the €100 was already a credit).
+  // €300 cash + €100 redeemed stay credit applied at checkout.
+  // The redeemed credit created a StayCredit record with a redemption to this booking.
   const booking = await bookingForEntity(cabin, 'cabin', {
     stripePaidAmountCents: 30000,
-    giftVoucherAppliedCents: 0,
     stayCreditAppliedCents: 10000
   });
-  // Simulate previously issued credit for this booking (the redeemed stay credit).
-  await StayCredit.create({
-    code: 'SC-PREVIOUS-ISSUANCE',
-    originBookingId: booking._id,
+  // Add actual redemption record for the stay credit.
+  const redeemedCredit = await StayCredit.create({
+    code: 'SC-REDEEMED-PREV',
+    originBookingId: new mongoose.Types.ObjectId(),
     originInstallmentId: new mongoose.Types.ObjectId(),
     originInstallmentSequence: 1,
     guestEmail: 'ada@example.test',
     issuedCents: 10000,
-    remainingCents: 10000,
-    status: 'active',
-    issuanceIdempotencyKey: 'stay-credit:issue:test:value-conservation',
-    cashConvertible: false
+    remainingCents: 0,
+    status: 'redeemed',
+    issuanceIdempotencyKey: 'stay-credit:redeem:value-c-test',
+    cashConvertible: false,
+    redemptions: [{
+      redemptionKey: 'stay-credit:reserve:redemption:test-vc',
+      amountCents: 10000,
+      bookingId: booking._id,
+      redeemedAt: new Date()
+    }]
   });
+
   const breakdown = await computeConvertibleValueBreakdown({ booking });
   assert.equal(breakdown.settledCashCents, 30000);
   assert.equal(breakdown.redeemedStayCreditValueCents, 10000);
-  assert.equal(breakdown.valueRequiringRestorationCents, 10000);
-  assert.equal(breakdown.previouslyIssuedInstallmentCreditCents, 10000);
   assert.equal(breakdown.grossRecoverableValueCents, 40000);
-  assert.equal(breakdown.ineligibleForSecondIssuanceCents, 10000);
-  // grossRecoverable 40000 - refunds 0 - prior 10000 - ineligible 10000 = 20000
-  assert.equal(breakdown.eligibleForNewCreditCents, 20000);
+  assert.equal(breakdown.previouslyIssuedInstallmentCreditCents, 0);
+  assert.equal(breakdown.eligibleForNewCreditCents, 40000);
+
+  // Now simulate a prior compensation voucher for €100 (already received credit).
+  await require('../models/GiftVoucher').create({
+    code: 'GV-COMP-TEST',
+    amountOriginalCents: 10000,
+    balanceRemainingCents: 0,
+    status: 'redeemed',
+    issuanceSource: 'cancellation_compensation',
+    sourceReservationId: booking._id,
+    recipientEmail: 'ada@example.test'
+  });
+  const b2 = await computeConvertibleValueBreakdown({ booking });
+  assert.equal(b2.previouslyIssuedCompensationVoucherCents, 10000);
+  assert.equal(b2.grossRecoverableValueCents, 40000);
+  assert.equal(b2.eligibleForNewCreditCents, 30000);
+
+  // 100% voucher-funded reservation: gross = voucher amount, no cash.
+  const voucherBooking = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 0,
+    giftVoucherAppliedCents: 20000,
+    totalPrice: 200
+  });
+  const voucher = await require('../models/GiftVoucher').create({
+    code: 'GV-FULL-TEST',
+    amountOriginalCents: 20000,
+    balanceRemainingCents: 0,
+    status: 'redeemed',
+    recipientEmail: 'ada@example.test'
+  });
+  await require('../models/GiftVoucherRedemption').create({
+    giftVoucherId: voucher._id,
+    bookingId: voucherBooking._id,
+    amountAppliedCents: 20000,
+    status: 'confirmed'
+  });
+  const b3 = await computeConvertibleValueBreakdown({ booking: voucherBooking });
+  assert.equal(b3.redeemedVoucherValueCents, 20000);
+  assert.equal(b3.grossRecoverableValueCents, 20000);
+  assert.equal(b3.eligibleForNewCreditCents, 20000);
 });
 
 test('partial refund reduces eligible value and is not confused with proposed amounts', async () => {
