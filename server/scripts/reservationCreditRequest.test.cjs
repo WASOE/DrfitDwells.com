@@ -865,3 +865,68 @@ test('partial refund reduces eligible value and is not confused with proposed am
   assert.equal(b2.newCreditCents, 50000);
   assert.equal(b2.restorationCents, 0);
 });
+
+test('integrity guards: new + restoration equals total; restoration never exceeds total', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 40000 });
+  const breakdown = await computeConvertibleValueBreakdown({ booking });
+  assert.equal(breakdown.ok, true);
+  assert.equal(breakdown.newCreditCents + breakdown.restorationCents, breakdown.totalRecoverableCents);
+  assert.ok(breakdown.restorationCents <= breakdown.totalRecoverableCents);
+});
+
+test('integrity guards: refund requires cashRefundEvidence with amountCents; fallback rejected', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  // cashRefundAmountCents present but no cashRefundEvidence → must fail.
+  const badRefund = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 20000,
+    cancellationSettlement: { outcome: 'cash_refunded', cashRefundAmountCents: 5000 }
+  });
+  const r1 = await computeConvertibleValueBreakdown({ booking: badRefund });
+  assert.equal(r1.ok, false);
+  assert.ok(r1.reasons.includes('MISSING_REFUND_EVIDENCE'));
+
+  // cashRefundEvidence with amountCents present → success.
+  const goodRefund = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 20000,
+    cancellationSettlement: {
+      outcome: 'cash_refunded',
+      cashRefundAmountCents: 5000,
+      cashRefundEvidence: { amountCents: 5000, reference: 'ok' }
+    }
+  });
+  const r2 = await computeConvertibleValueBreakdown({ booking: goodRefund });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.confirmedRefundCents, 5000);
+  assert.equal(r2.totalRecoverableCents, 15000);
+  assert.equal(r2.newCreditCents, 15000);
+});
+
+test('integrity guards: redemption evidence mismatch flagged when records disagree', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 30000,
+    giftVoucherAppliedCents: 10000
+  });
+  // booking says 10000 voucher applied but no GiftVoucherRedemption record exists.
+  const breakdown = await computeConvertibleValueBreakdown({ booking });
+  assert.equal(breakdown.ok, false);
+  assert.ok(breakdown.reasons.includes('REDEMPTION_EVIDENCE_MISMATCH'));
+});
+
+test('integrity guards: fractional cents are rejected with typed reason', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin, 'cabin', { stripePaidAmountCents: 20000 });
+  // stripePaidAmountCents is integer (20000), so it passes.
+  // Test toCents directly: 200.5 cents is fractional.
+  booking.stripePaidAmountCents = 200.5;
+  // Force re-load (skip schema validation for test).
+  await Booking.updateOne({ _id: booking._id }, { $set: { stripePaidAmountCents: 200.5 } });
+  const reloaded = await Booking.findById(booking._id).lean();
+  const breakdown = await computeConvertibleValueBreakdown({ booking: reloaded });
+  assert.equal(breakdown.ok, false);
+  assert.ok(
+    breakdown.reasons.some((r) => r.startsWith('FRACTIONAL_')),
+    `expected a FRACTIONAL_ reason in ${JSON.stringify(breakdown.reasons)}`
+  );
+});

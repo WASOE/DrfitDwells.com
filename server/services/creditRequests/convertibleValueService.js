@@ -40,6 +40,8 @@ function toCents(value, path) {
   const n = Number(value);
   if (!Number.isFinite(n)) return { cents: 0, reason: `NAN_${path}` };
   if (n < 0) return { cents: 0, reason: `NEGATIVE_${path}` };
+  // Guard 5: reject fractional cents.
+  if (Math.trunc(n) !== n) return { cents: 0, reason: `FRACTIONAL_${path}` };
   return { cents: Math.trunc(n) };
 }
 
@@ -95,6 +97,17 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
     ? toCents(stayCreditRedemptionsAgg[0].totalCents, 'STAY_CREDIT_REDEMPTIONS_AGG').cents
     : 0;
 
+  // -- Guard 3: reconcile recorded application amounts against actual redemption evidence --
+  const recordedGiftVoucherApplied = toCents(booking.giftVoucherAppliedCents, 'GV_APPLIED_CENTS').cents;
+  const recordedStayCreditApplied = toCents(booking.stayCreditAppliedCents, 'SC_APPLIED_CENTS').cents;
+  const recordedTotalNonCash = recordedGiftVoucherApplied + recordedStayCreditApplied;
+  if (!hasInstallments && recordedTotalNonCash > 0) {
+    const actualRedemptionTotal = redeemedVoucherCents + redeemedStayCreditCents;
+    if (Math.abs(recordedTotalNonCash - actualRedemptionTotal) > 1) {
+      reasons.push('REDEMPTION_EVIDENCE_MISMATCH');
+    }
+  }
+
   // -- Prior cash compensation (e.g. cancellation compensation vouchers from a previous cancel) --
   let priorCompensationCents = 0;
   for (const v of compensationVouchers) {
@@ -114,15 +127,19 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
   // total prior issuance (compensation + previously issued credits)
   const priorIssuanceCents = priorCompensationCents + priorCreditIssuanceCents;
 
-  // -- Confirmed refund --
+  // -- Confirmed refund: cashRefundEvidence with amountCents is REQUIRED --
   const settlement = booking.cancellationSettlement || {};
   const refundOutcome = String(settlement.outcome || '');
-  const confirmedRefundCents = refundOutcome === 'cash_refunded'
-    ? toCents(settlement.cashRefundEvidence?.amountCents ?? settlement.cashRefundAmountCents, 'REFUND_EVIDENCE').cents
-    : 0;
+  let confirmedRefundCents = 0;
   if (refundOutcome === 'cash_refunded') {
-    const r = toCents(settlement.cashRefundEvidence?.amountCents ?? settlement.cashRefundAmountCents, 'REFUND_EVIDENCE');
-    if (r.reason) reasons.push(r.reason);
+    const evidence = settlement.cashRefundEvidence;
+    if (evidence && evidence.amountCents != null) {
+      const r = toCents(evidence.amountCents, 'REFUND_EVIDENCE');
+      if (r.reason) reasons.push(r.reason);
+      confirmedRefundCents = r.cents;
+    } else {
+      reasons.push('MISSING_REFUND_EVIDENCE');
+    }
   }
 
   // -- Restoration: previously converted value that must be restored, not re-issued --
@@ -136,7 +153,13 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
   const newCreditCents = Math.max(0, totalRecoverableCents - restorationCents);
 
   // -- Contradiction guards --
-  if (restorationCents > totalRecoverableCents + confirmedRefundCents + priorIssuanceCents) {
+  // Guard 1: new + restoration must exactly equal total for every successful result.
+  const computedTotal = newCreditCents + restorationCents;
+  if (computedTotal !== totalRecoverableCents) {
+    reasons.push('NEW_PLUS_RESTORATION_MISMATCH_TOTAL');
+  }
+  // Guard 2: restoration must not exceed total.
+  if (restorationCents > totalRecoverableCents) {
     reasons.push('RESTORATION_EXCEEDS_TOTAL');
   }
   let outstandingObligationCents = 0;
