@@ -39,7 +39,6 @@ const {
   finalizeProcessing,
   revalidateForApproval,
   listStaleProcessing,
-  listPendingAuditRequests,
   findOpenRequest,
   getStateForBooking
 } = require('../services/creditRequests/reservationCreditRequestService');
@@ -376,10 +375,14 @@ test('OTA bookings are excluded from automatic settlement', async () => {
 test('financial eligibility uses settled value and accounts for refunds and prior credits', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
 
-  // Refund reduces eligible value.
+  // Confirmed refund reduces eligible value.
   const refunded = await bookingForEntity(cabin, 'cabin', {
     stripePaidAmountCents: 20000,
-    cancellationSettlement: { cashRefundAmountCents: 5000 }
+    cancellationSettlement: {
+      outcome: 'cash_refunded',
+      cashRefundAmountCents: 5000,
+      cashRefundEvidence: { amountCents: 5000, reference: 'refund-1' }
+    }
   });
   const e1 = await evaluateEligibility({ booking: refunded });
   assert.equal(e1.financial.eligibleCents, 15000);
@@ -580,7 +583,7 @@ test('approval revalidation does not reject a request that owns its own open slo
   assert.equal(result.ok, true, JSON.stringify(result.eligibility?.blockingReasons));
 });
 
-test('audit write failure after a transition is durably flagged for recovery', async () => {
+test('audit write failure atomically reverts the state transition', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const booking = await bookingForEntity(cabin);
   const previous = process.env.FORCE_AUDIT_WRITE_FAIL;
@@ -588,7 +591,6 @@ test('audit write failure after a transition is durably flagged for recovery', a
   let error;
   try {
     const created = await createRequest({ booking });
-    // create resolves only if audit succeeded; with forced failure it throws.
     if (created.ok) error = null;
   } catch (err) {
     error = err;
@@ -598,9 +600,9 @@ test('audit write failure after a transition is durably flagged for recovery', a
   }
   assert.ok(error, 'createRequest must surface the audit failure');
   assert.equal(error.code, 'AUDIT_WRITE_FAILED');
-  const pending = await listPendingAuditRequests();
-  assert.equal(pending.length, 1, 'audit evidence is durably flagged');
-  assert.equal(pending[0].auditPending, true);
+  // The transition was reverted: no pending request for this booking.
+  const open = await findOpenRequest(booking._id);
+  assert.equal(open, null, 'no request survived the reverted transition');
 });
 
 test('public endpoint reports invalid configuration approval as ineligible', async () => {
@@ -673,8 +675,9 @@ test('convertible value distinguishes components and excludes OTA booking source
   assert.equal(breakdown.redeemedVoucherValueCents, 5000);
   assert.equal(breakdown.redeemedStayCreditValueCents, 3000);
   assert.equal(breakdown.valueRequiringRestorationCents, 8000);
-  assert.equal(breakdown.grossSettledValueCents, 28000);
-  assert.equal(breakdown.eligibleForNewCreditCents, 28000);
+  assert.equal(breakdown.grossRecoverableValueCents, 28000);
+  assert.equal(breakdown.ineligibleForSecondIssuanceCents, 8000);
+  assert.equal(breakdown.eligibleForNewCreditCents, 20000);
 
   // Real production OTA identity (channel) is excluded by the public endpoint.
   const ota = await bookingForEntity(cabin, 'cabin', {
@@ -712,3 +715,65 @@ test('access-log redaction removes path tokens for sensitive routes', () => {
 function WinterOperationsConfigCleanupSafe() {
   return require('../models/WinterOperationsConfig').deleteMany({});
 }
+
+test('value conservation: redeemed credits are not eligible for second issuance; only new cash value is', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  // €300 cash + €100 redeemed stay credit = €400 gross recoverable, but only
+  // €300 is eligible for new credit (the €100 was already a credit).
+  const booking = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 30000,
+    giftVoucherAppliedCents: 0,
+    stayCreditAppliedCents: 10000
+  });
+  // Simulate previously issued credit for this booking (the redeemed stay credit).
+  await StayCredit.create({
+    code: 'SC-PREVIOUS-ISSUANCE',
+    originBookingId: booking._id,
+    originInstallmentId: new mongoose.Types.ObjectId(),
+    originInstallmentSequence: 1,
+    guestEmail: 'ada@example.test',
+    issuedCents: 10000,
+    remainingCents: 10000,
+    status: 'active',
+    issuanceIdempotencyKey: 'stay-credit:issue:test:value-conservation',
+    cashConvertible: false
+  });
+  const breakdown = await computeConvertibleValueBreakdown({ booking });
+  assert.equal(breakdown.settledCashCents, 30000);
+  assert.equal(breakdown.redeemedStayCreditValueCents, 10000);
+  assert.equal(breakdown.valueRequiringRestorationCents, 10000);
+  assert.equal(breakdown.previouslyIssuedInstallmentCreditCents, 10000);
+  assert.equal(breakdown.grossRecoverableValueCents, 40000);
+  assert.equal(breakdown.ineligibleForSecondIssuanceCents, 10000);
+  // grossRecoverable 40000 - refunds 0 - prior 10000 - ineligible 10000 = 20000
+  assert.equal(breakdown.eligibleForNewCreditCents, 20000);
+});
+
+test('partial refund reduces eligible value and is not confused with proposed amounts', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 50000,
+    cancellationSettlement: {
+      outcome: 'cash_refunded',
+      cashRefundAmountCents: 15000,
+      cashRefundEvidence: { amountCents: 15000, reference: 'refund-123', note: 'partial' }
+    }
+  });
+  const breakdown = await computeConvertibleValueBreakdown({ booking });
+  assert.equal(breakdown.settledCashCents, 50000);
+  assert.equal(breakdown.confirmedRefundCents, 15000);
+  assert.equal(breakdown.grossRecoverableValueCents, 50000);
+  assert.equal(breakdown.eligibleForNewCreditCents, 35000);
+  // A proposed but not yet completed refund must not be counted.
+  const withProposed = await bookingForEntity(cabin, 'cabin', {
+    stripePaidAmountCents: 50000,
+    cancellationSettlement: {
+      outcome: 'cash_refund_pending',
+      cashRefundAmountCents: 25000
+      // No cashRefundEvidence — not a confirmed refund.
+    }
+  });
+  const b2 = await computeConvertibleValueBreakdown({ booking: withProposed });
+  assert.equal(b2.confirmedRefundCents, 0, 'proposed refund must not be counted as confirmed');
+  assert.equal(b2.eligibleForNewCreditCents, 50000);
+});

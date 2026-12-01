@@ -68,10 +68,13 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
   const redeemedStayCreditValueCents = Math.max(0, toIntCents(booking.stayCreditAppliedCents));
 
   const settlement = booking.cancellationSettlement || {};
-  const confirmedRefundCents = Math.max(
-    0,
-    toIntCents(settlement.cashRefundEvidence?.amountCents ?? settlement.cashRefundAmountCents)
-  );
+  const refundOutcome = String(settlement.outcome || '');
+  const confirmedRefundCents = refundOutcome === 'cash_refunded'
+    ? Math.max(
+        0,
+        toIntCents(settlement.cashRefundEvidence?.amountCents ?? settlement.cashRefundAmountCents)
+      )
+    : 0;
 
   const [compensationVouchers, installmentCredits] = await Promise.all([
     GiftVoucher.find({
@@ -89,23 +92,25 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
     0
   );
 
-  // For split bookings the installment amounts already represent the settled
-  // obligation (including any credit/voucher coverage), so restored value is not
-  // added again. For non-split bookings the applied voucher/stay-credit is value
-  // the guest already delivered and must be restored (counted once).
+  // Value the guest delivered through non-cash means that must be restored to
+  // the guest (restored) but is not eligible for a second issuance as new credit.
+  // For split bookings, the installment paid amounts already incorporate any
+  // voucher/stay-credit coverage (installments record what was paid, not the
+  // payment instrument), so restoration value is zero and prior credit exclusions
+  // still apply via previouslyIssuedInstallmentCreditCents.
   const valueRequiringRestorationCents = hasInstallments
     ? 0
     : redeemedVoucherValueCents + redeemedStayCreditValueCents;
 
-  const grossSettledValueCents = settledCashCents + valueRequiringRestorationCents;
+  const grossRecoverableValueCents = settledCashCents + valueRequiringRestorationCents;
   const priorIssuedTotalCents =
     previouslyIssuedCompensationVoucherCents + previouslyIssuedInstallmentCreditCents;
 
   // --- Contradiction / incompleteness checks (fail safe) ---
-  if (confirmedRefundCents > grossSettledValueCents) {
+  if (confirmedRefundCents > grossRecoverableValueCents) {
     reasons.push('REFUND_EXCEEDS_SETTLED_VALUE');
   }
-  if (grossSettledValueCents > 0 && priorIssuedTotalCents > grossSettledValueCents) {
+  if (grossRecoverableValueCents > 0 && priorIssuedTotalCents > grossRecoverableValueCents) {
     reasons.push('PRIOR_ISSUANCE_EXCEEDS_SETTLED_VALUE');
   }
   if (
@@ -114,13 +119,14 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
   ) {
     reasons.push('SETTLEMENT_CREDITS_MISSING');
   }
-  if (grossSettledValueCents <= 0) {
+  if (grossRecoverableValueCents <= 0) {
     reasons.push('NO_SETTLED_VALUE');
   }
 
+  const ineligibleForSecondIssuanceCents = valueRequiringRestorationCents;
   const eligibleForNewCreditCents = Math.max(
     0,
-    grossSettledValueCents - confirmedRefundCents - priorIssuedTotalCents
+    grossRecoverableValueCents - confirmedRefundCents - priorIssuedTotalCents - ineligibleForSecondIssuanceCents
   );
   if (eligibleForNewCreditCents <= 0 && priorIssuedTotalCents > 0) {
     reasons.push('VALUE_ALREADY_CONVERTED');
@@ -138,7 +144,9 @@ async function computeConvertibleValueBreakdown({ booking, now = new Date() } = 
     previouslyIssuedInstallmentCreditCents,
     outstandingObligationCents,
     valueRequiringRestorationCents,
-    grossSettledValueCents,
+    grossSettledValueCents: settledCashCents,
+    grossRecoverableValueCents,
+    ineligibleForSecondIssuanceCents,
     eligibleForNewCreditCents,
     reasons,
     computedAt: now

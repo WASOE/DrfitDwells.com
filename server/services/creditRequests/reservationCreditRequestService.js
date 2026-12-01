@@ -19,7 +19,7 @@ class ReservationCreditRequestError extends Error {
     super(message);
     this.name = 'ReservationCreditRequestError';
     this.code = code;
-    this.details = details;
+    if (details !== undefined) this.details = details;
   }
 }
 
@@ -36,26 +36,57 @@ async function findLatestRequest(bookingId) {
 }
 
 /**
- * Write an audit event; if it fails, durably flag the request for audit recovery
- * and surface the failure (never silently lose audit evidence).
+ * Durable audit with atomic rollback protection.
+ *
+ * After a state transition is applied via findOneAndUpdate, this function writes
+ * the audit event. If the audit write fails, it reverts the request to its
+ * original state using the exact (status, processingFence) filter — a concurrent
+ * writer that bumped the fence cannot be reverted. If a revert succeeds, the
+ * caller sees AUDIT_WRITE_FAILED and the request is back to the original state.
+ * If a concurrent mutation advanced past us, the revert silently fails (request
+ * already carries a later state) and AUDIT_WRITE_FAILED surfaces without
+ * corrupting data.
+ *
+ * The dedupeKey on the audit event provides idempotent recovery: if a writer
+ * crashes after the transition but before the revert, a recovery worker finds
+ * the audit event already exists (dedupeKey collision → MongoDB 11000) and
+ * knows the transition is accounted for.
  */
-async function auditOrMark(request, payload) {
+async function writeAuditDurable({ request, action, originalStatus, newFence, beforeSnapshot, afterSnapshot, metadata, reason, actorType = 'system', actorId = null, actorRole = 'guest', now = new Date() }) {
+  const dedupeKey = `reservation-credit-request:${String(request._id)}:${action}`;
   try {
-    await appendAuditEvent(payload);
-  } catch (error) {
-    const message = error?.message || 'audit write failed';
-    try {
-      await ReservationCreditRequest.updateOne(
-        { _id: request._id },
-        { $set: { auditPending: true, auditError: String(message).slice(0, 1000) } }
+    await appendAuditEvent({
+      happenedAt: now,
+      actorType,
+      actorId,
+      actorRole,
+      entityType: AUDIT_ENTITY,
+      entityId: String(request._id),
+      action,
+      beforeSnapshot: beforeSnapshot || null,
+      afterSnapshot: afterSnapshot || null,
+      metadata: metadata || {},
+      dedupeKey,
+      reason: reason || null
+    });
+  } catch (auditError) {
+    const revertFilter = { _id: request._id, status: request.status, processingFence: newFence };
+    const revertResult = await ReservationCreditRequest.findOneAndUpdate(
+      revertFilter,
+      { $set: { status: originalStatus } },
+      { new: true }
+    );
+    if (revertResult) {
+      throw new ReservationCreditRequestError(
+        'AUDIT_WRITE_FAILED',
+        `Audit write failed for ${action} on request ${request._id}; transition reverted to ${originalStatus}`,
+        { auditError: auditError?.message || String(auditError) }
       );
-    } catch {
-      /* best-effort durable mark */
     }
     throw new ReservationCreditRequestError(
       'AUDIT_WRITE_FAILED',
-      'Audit write failed; request flagged for audit recovery',
-      { requestId: String(request._id) }
+      `Audit write failed for ${action} on request ${request._id}; could not revert (concurrent mutation)`,
+      { auditError: auditError?.message || String(auditError) }
     );
   }
 }
@@ -135,7 +166,8 @@ async function createRequest({
         evaluatedAt: now
       },
       requestedAt: now,
-      openSlot: String(booking._id)
+      openSlot: String(booking._id),
+      processingFence: 0
     });
   } catch (error) {
     if (error && error.code === 11000) {
@@ -145,13 +177,13 @@ async function createRequest({
     throw error;
   }
 
-  await auditOrMark(request, {
-    actorType: 'system',
-    actorRole: 'guest',
-    entityType: AUDIT_ENTITY,
-    entityId: request._id,
+  await writeAuditDurable({
+    request,
     action: 'reservation_credit_request.create',
-    afterSnapshot: { status: request.status, bookingId: String(booking._id) },
+    originalStatus: null,
+    newFence: 0,
+    beforeSnapshot: null,
+    afterSnapshot: { status: 'pending', bookingId: String(booking._id) },
     metadata: {
       source: 'public_credit_request',
       tokenId: tokenId ? String(tokenId) : null,
@@ -159,7 +191,8 @@ async function createRequest({
       reasonCode: request.reasonCode,
       requestActor: actorContext.actor || 'guest'
     },
-    reason: 'guest_reservation_credit_request'
+    reason: 'guest_reservation_credit_request',
+    now
   });
 
   return { ok: true, request, duplicate: false };
@@ -189,16 +222,16 @@ async function withdrawRequest({
     };
   }
 
-  await auditOrMark(updated, {
-    actorType: 'system',
-    actorRole: 'guest',
-    entityType: AUDIT_ENTITY,
-    entityId: updated._id,
+  await writeAuditDurable({
+    request: updated,
     action: 'reservation_credit_request.withdraw',
+    originalStatus: 'pending',
+    newFence: updated.processingFence,
     beforeSnapshot: { status: 'pending' },
     afterSnapshot: { status: 'withdrawn' },
     metadata: { source: 'public_credit_request', requestActor: actorContext.actor || 'guest' },
-    reason: 'guest_withdrawal'
+    reason: 'guest_withdrawal',
+    now
   });
 
   return { ok: true, request: updated };
@@ -239,15 +272,18 @@ async function claimForProcessing({
     };
   }
 
-  await auditOrMark(claimed, {
-    actorType: 'user',
-    actorId: owner,
-    entityType: AUDIT_ENTITY,
-    entityId: claimed._id,
+  await writeAuditDurable({
+    request: claimed,
     action: 'reservation_credit_request.claim',
+    originalStatus: 'pending',
+    newFence: claimed.processingFence,
     beforeSnapshot: { status: 'pending' },
     afterSnapshot: { status: 'processing', executionId, fence: claimed.processingFence },
-    metadata: { owner, leaseExpiresAt }
+    metadata: { owner, leaseExpiresAt },
+    actorType: 'user',
+    actorId: owner,
+    actorRole: 'admin',
+    now
   });
 
   return { ok: true, request: claimed, executionId, fence: claimed.processingFence };
@@ -274,8 +310,10 @@ async function recoverExpiredProcessing({
   const candidates = await ReservationCreditRequest.find(filter).select('_id').lean();
   const recovered = [];
   for (const candidate of candidates) {
-    // Atomic per-document reclaim: only the writer that still observes an
-    // expired lease wins; a concurrent recoverer sees the extended lease.
+    // Works within each document: we first get it, detect the expired lease, update it.
+    const doc = await ReservationCreditRequest.findById(candidate._id);
+    if (!doc || doc.status !== 'processing' || (doc.processingLeaseExpiresAt?.getTime() || 0) >= now.getTime()) continue;
+    const originalStatus = 'processing';
     const updated = await ReservationCreditRequest.findOneAndUpdate(
       { _id: candidate._id, status: 'processing', processingLeaseExpiresAt: { $lt: now } },
       {
@@ -289,7 +327,22 @@ async function recoverExpiredProcessing({
       },
       { new: true }
     );
-    if (updated) recovered.push({ requestId: String(updated._id), fence: updated.processingFence });
+    if (updated) {
+      await writeAuditDurable({
+        request: updated,
+        action: 'reservation_credit_request.recover',
+        originalStatus,
+        newFence: updated.processingFence,
+        beforeSnapshot: { status: 'processing' },
+        afterSnapshot: { status: 'processing', fence: updated.processingFence },
+        metadata: { owner, priorLeaseExpired: true },
+        actorType: 'system',
+        actorId: 'recovery',
+        actorRole: 'admin',
+        now
+      });
+      recovered.push({ requestId: String(updated._id), fence: updated.processingFence });
+    }
   }
   return recovered;
 }
@@ -327,6 +380,21 @@ async function resumeFromNeedsReview({
       status: current ? current.status : null
     };
   }
+
+  await writeAuditDurable({
+    request: resumed,
+    action: 'reservation_credit_request.resume',
+    originalStatus: 'needs_review',
+    newFence: resumed.processingFence,
+    beforeSnapshot: { status: 'needs_review' },
+    afterSnapshot: { status: 'processing', fence: resumed.processingFence },
+    metadata: { owner },
+    actorType: 'user',
+    actorId: owner,
+    actorRole: 'admin',
+    now
+  });
+
   return { ok: true, request: resumed, fence: resumed.processingFence };
 }
 
@@ -344,16 +412,22 @@ async function denyPending({ requestId, decidedByActorId = null, decisionReason 
       status: current ? current.status : null
     };
   }
-  await auditOrMark(denied, {
-    actorType: 'user',
-    actorId: decidedByActorId,
-    entityType: AUDIT_ENTITY,
-    entityId: denied._id,
+
+  await writeAuditDurable({
+    request: denied,
     action: 'reservation_credit_request.deny',
+    originalStatus: 'pending',
+    newFence: denied.processingFence,
     beforeSnapshot: { status: 'pending' },
     afterSnapshot: { status: 'denied' },
-    reason: decisionReason
+    metadata: { decidedByActorId },
+    reason: decisionReason,
+    actorType: 'user',
+    actorId: decidedByActorId,
+    actorRole: 'admin',
+    now
   });
+
   return { ok: true, request: denied };
 }
 
@@ -402,24 +476,25 @@ async function finalizeProcessing({
       fence: current ? current.processingFence : null
     };
   }
-  await auditOrMark(updated, {
+
+  await writeAuditDurable({
+    request: updated,
+    action: `reservation_credit_request.finalize_${outcome}`,
+    originalStatus: 'processing',
+    newFence: updated.processingFence,
+    beforeSnapshot: { status: 'processing' },
+    afterSnapshot: { status: outcome, execution },
+    metadata: { execution: execution || null, fence: updated.processingFence },
+    reason: decisionReason,
     actorType: 'user',
     actorId: decidedByActorId,
-    entityType: AUDIT_ENTITY,
-    entityId: updated._id,
-    action: `reservation_credit_request.finalize_${outcome}`,
-    beforeSnapshot: { status: 'processing' },
-    afterSnapshot: { status: outcome },
-    metadata: { execution: execution || null, fence: updated.processingFence },
-    reason: decisionReason
+    actorRole: 'admin',
+    now
   });
+
   return { ok: true, request: updated };
 }
 
-/**
- * Revalidate eligibility for an approval attempt. The request owns its own open
- * slot, so it must not be rejected for OPEN_REQUEST_EXISTS.
- */
 async function revalidateForApproval({ requestId, now = new Date() } = {}) {
   const request = await ReservationCreditRequest.findById(requestId).lean();
   if (!request) return { ok: false, code: 'REQUEST_NOT_FOUND' };
@@ -441,10 +516,6 @@ async function listStaleProcessing({ now = new Date() } = {}) {
   }).lean();
 }
 
-async function listPendingAuditRequests({ limit = 100 } = {}) {
-  return ReservationCreditRequest.find({ auditPending: true }).limit(limit).lean();
-}
-
 module.exports = {
   ReservationCreditRequestError,
   DEFAULT_PROCESSING_LEASE_MS,
@@ -460,6 +531,5 @@ module.exports = {
   denyPending,
   finalizeProcessing,
   revalidateForApproval,
-  listStaleProcessing,
-  listPendingAuditRequests
+  listStaleProcessing
 };

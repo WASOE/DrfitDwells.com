@@ -3,7 +3,8 @@
 
 /**
  * Ensure + verify the indexes required by the reservation credit feature before
- * enabling it. Safe to run repeatedly. Does not enable any feature flag.
+ * enabling it. This MUST pass (exit 0) before
+ * RESERVATION_CREDIT_REQUESTS_ENABLED is set to 1 in production.
  *
  *   node server/scripts/ensureReservationCreditIndexes.cjs
  */
@@ -21,7 +22,10 @@ async function main() {
   const result = await assertCreditRequestIndexes();
   console.log(JSON.stringify(result));
   await mongoose.disconnect();
-  if (!result.ok) process.exitCode = 1;
+  if (!result.ok) {
+    console.error('Index verification FAILED — do NOT enable RESERVATION_CREDIT_REQUESTS_ENABLED');
+    process.exitCode = 2;
+  }
 }
 
 main().catch(async (error) => {

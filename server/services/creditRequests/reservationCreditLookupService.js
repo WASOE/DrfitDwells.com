@@ -6,6 +6,7 @@ const { buildBookingRef } = require('../bookings/bookingConfirmationReadModel');
 const { PROPERTY_TIMEZONE, formatSofiaDateOnly } = require('../../utils/dateTime');
 const { issueAccessToken } = require('./reservationCreditAccessTokenService');
 const { sendCreditRequestLinkEmail } = require('./reservationCreditRequestEmailService');
+const { redactSecretsFromText } = require('../../utils/redactAccessLogUrl');
 
 const RECIPIENT_WINDOW_MS = 15 * 60 * 1000;
 const RECIPIENT_MAX_PER_WINDOW = 3;
@@ -110,7 +111,7 @@ async function requestSecureLink({
         await sendCreditRequestLinkEmail({ booking, url: issued.url, language });
       } catch (error) {
         // Delivery failure must not change the generic response or leak the token.
-        console.error('[credit-request-lookup] link email failed', error?.message || error);
+        console.error('[credit-request-lookup] link email failed', redactSecretsFromText(error?.message || String(error), [issued.rawToken]));
       }
     }
   }
