@@ -77,17 +77,43 @@ promoting a draft:
 - valid destination and accommodation scope (`propertyKind` matches, non-empty,
   no duplicates, optional live accommodation existence check)
 - complete approved disclosure and conditions (EN/BG)
-- referenced cancellation policy exists **and is active** and carries winter
-  terms + weather rule
-- complete legal approval metadata
+- referenced cancellation policy exists, **is active**, **has approved legal
+  review**, has **complete approval metadata**, carries winter terms + weather
+  rule, and has a **valid immutable published document identity**
+- complete legal approval metadata on the configuration itself
 - required indexes exist (unique `(destinationKey, version)` and the unique
   active-per-destination index)
 
-Replacement is validated before any mutation, swaps safely and restores the
-previous active configuration if activation fails or the post-state is invalid.
-Multiple active configurations are never silently resolved by "newest"; the
-loader fails closed and callers treat it as not-applicable with an explicit
-reason. Draft creation refuses to overwrite conflicting existing content.
+The swap runs inside a **MongoDB transaction** (`utils/mongoTransactions.js`
+`canUseMongoTransactions`): the previous active configuration is retired and the
+target activated atomically, so readers never observe zero active
+configurations (no interval where new bookings silently lose winter protection).
+Process interruption aborts the uncommitted transaction, leaving the previous
+active configuration in place; concurrent activation is serialized by the
+transaction and the partial unique index. The post-state is **verified** before
+success is reported (never reported without verification). If the deployment
+cannot offer transactions, activation **refuses** (`ACTIVATION_REQUIRES_TRANSACTION`)
+rather than perform a non-atomic swap.
+
+When a destination has multiple active configurations the invariant is broken:
+`loadActiveWinterConfig` raises a typed `WinterConfigIntegrityError`, which
+`resolveWinterContext` propagates. `buildPublicBookingQuote` converts it into a
+fail-closed `503 WINTER_CONFIG_INTEGRITY`, so new quote and checkout creation is
+prevented instead of silently quoting non-winter terms. Draft creation refuses to
+overwrite conflicting existing content.
+
+## Runtime legal integrity
+
+The same legal invariants are enforced at runtime (not only activation):
+
+- an applicable active configuration must have approved legal review and
+  complete approval metadata (`resolveWinterContext` → `assertActiveWinterConfigIntegrity`)
+- the referenced winter policy must be active, legally approved, have complete
+  approval metadata and a valid immutable document identity
+  (`evidenceFromPolicy` → `assertWinterPolicyIntegrity`)
+
+Any failure is a typed `WinterConfigIntegrityError`/document-resolution error
+that fails the quote closed.
 
 ## Fixed-package winter acceptance
 
@@ -107,10 +133,19 @@ snapshot hash) → finalize intent (canonical identity/URL validation) →
 finalization → `Booking.resourceFinalizationSnapshot.winterEvidence`.
 
 Contractual evidence (`cancellationPolicySnapshot`, `winterEvidence`) is frozen
-at checkout creation and is **not** rewritten by later quote refreshes (payment
-preparation). Existing checkout sessions keep their original terms even if the
-configuration is retired or the winter feature flag is disabled between checkout
-and finalization.
+at checkout creation and is **not** added, removed or replaced by later quote
+refreshes (payment preparation). Both the **presence and absence** of winter
+evidence are preserved:
+
+- winter activated after a non-winter checkout → absence preserved (never
+  silently injected)
+- winter retired after a winter checkout → presence preserved
+- winter configuration replaced during checkout → original evidence preserved
+- payment recovery with the winter flag disabled → presence preserved
+- legacy sessions without contractual winter fields → absence preserved
+
+Existing checkout sessions and bookings keep their original terms regardless of
+later configuration or feature-flag changes between checkout and finalization.
 
 ## Safety defaults
 

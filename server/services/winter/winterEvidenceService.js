@@ -4,6 +4,45 @@ const { resolveCancellationPolicySnapshot } = require('../cancellationPolicyServ
 const {
   resolveCancellationPolicyDocumentFromSnapshot
 } = require('../cancellationPolicyDocumentResolver');
+const { WinterConfigIntegrityError } = require('./winterConfigService');
+
+/**
+ * Runtime legal-integrity guard for the referenced winter cancellation policy.
+ * Mirrors activation-time invariants so an applicable winter stay can never use
+ * a policy that is not active, not legally approved, missing approval metadata,
+ * or lacks a valid immutable published document.
+ */
+function assertWinterPolicyIntegrity(policySnapshot) {
+  if (!policySnapshot || typeof policySnapshot !== 'object') {
+    throw new WinterConfigIntegrityError(
+      'WINTER_POLICY_MISSING',
+      'Referenced winter cancellation policy snapshot is required'
+    );
+  }
+  if (policySnapshot.status !== 'active') {
+    throw new WinterConfigIntegrityError(
+      'WINTER_POLICY_NOT_ACTIVE',
+      'Referenced winter cancellation policy is not active',
+      { status: policySnapshot.status ?? null }
+    );
+  }
+  if (policySnapshot.legalReviewStatus !== 'approved') {
+    throw new WinterConfigIntegrityError(
+      'WINTER_POLICY_LEGAL_NOT_APPROVED',
+      'Referenced winter cancellation policy has not passed legal approval',
+      { legalReviewStatus: policySnapshot.legalReviewStatus ?? null }
+    );
+  }
+  const meta = policySnapshot.legalApprovalMetadata || {};
+  if (!meta.reviewedAt || !meta.reviewedBy) {
+    throw new WinterConfigIntegrityError(
+      'WINTER_POLICY_LEGAL_METADATA_INCOMPLETE',
+      'Referenced winter cancellation policy is missing complete legal approval metadata'
+    );
+  }
+  // Valid immutable document identity (throws POLICY_DOCUMENT_* if unpublished/drifted).
+  resolveCancellationPolicyDocumentFromSnapshot(policySnapshot);
+}
 
 /**
  * Compose immutable winter evidence from an active destination config and the
@@ -19,6 +58,7 @@ const {
  *           packages); winter evidence is attached alongside, never replacing it.
  */
 function evidenceFromPolicy(config, policySnapshot, { policyApplied = false } = {}) {
+  assertWinterPolicyIntegrity(policySnapshot);
   const shared = policySnapshot?.winterConditions?.shared || null;
   const weatherRule = policySnapshot?.weatherPostponementRule || null;
   const document = resolveCancellationPolicyDocumentFromSnapshot(policySnapshot || {});
@@ -65,6 +105,7 @@ async function buildWinterEvidence(config, {
 }
 
 module.exports = {
+  assertWinterPolicyIntegrity,
   evidenceFromPolicy,
   buildWinterEvidence
 };

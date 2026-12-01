@@ -25,6 +25,7 @@ const CheckoutSession = require('../models/CheckoutSession');
 const CancellationPolicy = require('../models/CancellationPolicy');
 const PaymentTermTemplate = require('../models/PaymentTermTemplate');
 const RatePlan = require('../models/RatePlan');
+const WinterOperationsConfig = require('../models/WinterOperationsConfig');
 const bookingRoutes = require('../routes/bookingRoutes');
 const { validateAndNormalizePaymentTermTemplate } = require('../services/paymentTermService');
 const { buildFutureChargeConsentContract } = require('../services/splitPaymentChoiceService');
@@ -69,6 +70,21 @@ async function seedWinter() {
 
 function legalV3() {
   const doc = resolveCancellationPolicyDocument('normal-stay-standard', 3);
+  return {
+    acceptedTermsAndCancellation: true,
+    acceptedActivityRisk: true,
+    termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
+    activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
+    cancellationPolicyCode: doc.code,
+    cancellationPolicyVersion: doc.version,
+    cancellationPolicyUrl: doc.url,
+    checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
+    checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT
+  };
+}
+
+function legalV2() {
+  const doc = resolveCancellationPolicyDocument('normal-stay-standard', 2);
   return {
     acceptedTermsAndCancellation: true,
     acceptedActivityRisk: true,
@@ -608,4 +624,107 @@ test('payment recovery while the winter flag is disabled keeps stored evidence',
   assert.equal(newQuote.status, 200, JSON.stringify(newQuote.body));
   assert.equal(newQuote.body.data.cancellationPolicy.version, 2);
   assert.equal(newQuote.body.data.winterEvidence, null);
+});
+
+test('winter activated AFTER a non-winter checkout does not inject winter evidence on refresh', async () => {
+  const cabin = await createCabin('lux-cabin', 'valley');
+  // Remove valley winter configuration so this checkout is created as non-winter.
+  await WinterOperationsConfig.deleteMany({ destinationKey: 'valley' });
+  const checkIn = daysFromNow(20);
+  const checkOut = daysFromNow(23);
+  const body = { cabinId: String(cabin._id), checkIn: checkIn.toISOString(), checkOut: checkOut.toISOString(), adults: 2, children: 0 };
+  bookingRoutes.__setStripeClientForTesting(buildStripeMock());
+
+  const checkoutId = await startCheckout(body, '10.72.0.1');
+  const sessionBefore = await CheckoutSession.findOne({ checkoutId }).lean();
+  assert.equal(sessionBefore.quoteSnapshot.cancellationPolicySnapshot.version, 2);
+  assert.equal(Boolean(sessionBefore.quoteSnapshot.winterEvidence), false);
+
+  // Activate winter for valley AFTER the checkout was created (covers the stay).
+  await seedWinterConfig({ destinationKey: 'valley', ...winterWindow() });
+
+  const booking = await finalizeAndBook({
+    body,
+    checkoutId,
+    guest: { firstName: 'Pre', lastName: 'Winter', email: 'pre-winter@example.com', phone: '+359811111120' },
+    legal: legalV2(),
+    ipPrefix: '10.72.1'
+  });
+
+  // Absence of winter evidence is preserved: refresh must never silently add it.
+  const sessionAfter = await CheckoutSession.findOne({ checkoutId }).lean();
+  assert.equal(Boolean(sessionAfter.quoteSnapshot.winterEvidence), false);
+  assert.equal(sessionAfter.quoteSnapshot.cancellationPolicySnapshot.version, 2);
+  assert.equal(Boolean(booking.resourceFinalizationSnapshot.winterEvidence), false);
+  assert.equal(booking.resourceFinalizationSnapshot.cancellationPolicy.version, 2);
+  assert.equal(booking.legalAcceptance.cancellationPolicyVersion, 2);
+});
+
+test('replacing the winter configuration during checkout keeps the original frozen evidence', async () => {
+  const cabin = await createCabin('lux-cabin', 'valley');
+  const checkIn = daysFromNow(21);
+  const checkOut = daysFromNow(24);
+  const body = { cabinId: String(cabin._id), checkIn: checkIn.toISOString(), checkOut: checkOut.toISOString(), adults: 2, children: 0 };
+  bookingRoutes.__setStripeClientForTesting(buildStripeMock());
+
+  const checkoutId = await startCheckout(body, '10.73.0.1');
+  const before = await CheckoutSession.findOne({ checkoutId }).lean();
+  assert.equal(before.quoteSnapshot.winterEvidence.configVersion, 1);
+  const originalDisclosureEn = before.quoteSnapshot.winterEvidence.disclosure.en;
+  const originalDisclosureVersion = before.quoteSnapshot.winterEvidence.disclosureVersion;
+
+  // Replace the active winter configuration mid-checkout with a different one.
+  await WinterOperationsConfig.updateMany(
+    { destinationKey: 'valley', status: 'active' },
+    { $set: { status: 'retired' } }
+  );
+  await seedWinterConfig({
+    destinationKey: 'valley',
+    version: 2,
+    overrides: {
+      disclosureVersion: 'valley-winter-replacement-v2',
+      disclosure: { en: 'Replacement disclosure (must not leak)', bg: 'Заменено (не трябва да изтече)' }
+    },
+    ...winterWindow()
+  });
+
+  const booking = await finalizeAndBook({
+    body,
+    checkoutId,
+    guest: { firstName: 'Replace', lastName: 'Guest', email: 'replace@example.com', phone: '+359811111121' },
+    legal: legalV3(),
+    ipPrefix: '10.73.1'
+  });
+
+  const winter = booking.resourceFinalizationSnapshot.winterEvidence;
+  assert.equal(winter.configVersion, 1, 'frozen config version must not be replaced');
+  assert.equal(winter.disclosureVersion, originalDisclosureVersion);
+  assert.equal(winter.disclosure.en, originalDisclosureEn);
+  assert.doesNotMatch(JSON.stringify(winter), /Replacement disclosure/);
+});
+
+test('legacy checkout session without contractual winter fields keeps winter absent on refresh', async () => {
+  const cabin = await createCabin('stone-house', 'valley');
+  const checkIn = daysFromNow(22);
+  const checkOut = daysFromNow(25);
+  const body = { cabinId: String(cabin._id), checkIn: checkIn.toISOString(), checkOut: checkOut.toISOString(), adults: 2, children: 0 };
+  bookingRoutes.__setStripeClientForTesting(buildStripeMock());
+
+  const checkoutId = await startCheckout(body, '10.74.0.1');
+  // Simulate a legacy persisted session whose snapshot never carried winterEvidence.
+  await CheckoutSession.updateOne({ checkoutId }, { $unset: { 'quoteSnapshot.winterEvidence': '' } });
+  const legacyBefore = await CheckoutSession.findOne({ checkoutId }).lean();
+  assert.equal(Boolean(legacyBefore.quoteSnapshot.winterEvidence), false);
+
+  const booking = await finalizeAndBook({
+    body,
+    checkoutId,
+    guest: { firstName: 'Legacy', lastName: 'Guest', email: 'legacy@example.com', phone: '+359811111122' },
+    legal: legalV3(),
+    ipPrefix: '10.74.1'
+  });
+
+  const sessionAfter = await CheckoutSession.findOne({ checkoutId }).lean();
+  assert.equal(Boolean(sessionAfter.quoteSnapshot.winterEvidence), false);
+  assert.equal(Boolean(booking.resourceFinalizationSnapshot.winterEvidence), false);
 });

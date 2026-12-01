@@ -16,7 +16,8 @@ const {
   resolveWinterContext,
   isWinterApplicable,
   loadActiveWinterConfig,
-  CANONICAL_HOSTING_AVAILABILITY
+  CANONICAL_HOSTING_AVAILABILITY,
+  WinterConfigIntegrityError
 } = require('../services/winter/winterConfigService');
 const {
   validateWinterConfigForActivation,
@@ -226,7 +227,7 @@ test('retiring winter terms per destination never suspends canonical hosting ava
   assert.equal(CANONICAL_HOSTING_AVAILABILITY.owner, 'canonical-availability');
 });
 
-test('multiple active configurations fail closed instead of choosing the newest', async () => {
+test('multiple active configurations raise a typed integrity error instead of choosing the newest', async () => {
   process.env.WINTER_OPERATIONS_ENABLED = '1';
   const fakeModel = {
     find: () => ({
@@ -238,16 +239,61 @@ test('multiple active configurations fail closed instead of choosing the newest'
   };
   await assert.rejects(
     () => loadActiveWinterConfig({ destinationKey: 'valley', Model: fakeModel }),
-    (err) => err.code === 'MULTIPLE_ACTIVE_WINTER_CONFIGS'
+    (err) => err instanceof WinterConfigIntegrityError && err.code === 'MULTIPLE_ACTIVE_WINTER_CONFIGS'
   );
-  const context = await resolveWinterContext({
-    checkIn: dates().checkIn,
-    checkOut: dates().checkOut,
-    entity: { propertyKind: 'valley', slug: 'a-frame' },
-    Model: fakeModel
+  // The typed failure must propagate from resolveWinterContext, never be
+  // downgraded to applicable:false.
+  await assert.rejects(
+    () => resolveWinterContext({
+      checkIn: dates().checkIn,
+      checkOut: dates().checkOut,
+      entity: { propertyKind: 'valley', slug: 'a-frame' },
+      Model: fakeModel
+    }),
+    (err) => err instanceof WinterConfigIntegrityError && err.code === 'MULTIPLE_ACTIVE_WINTER_CONFIGS'
+  );
+});
+
+test('runtime legal integrity: active config without legal approval fails the quote closed', async () => {
+  process.env.WINTER_OPERATIONS_ENABLED = '1';
+  await seedWinterPolicyV3({ status: 'active' });
+  const entity = await cabin('a-frame', 'valley');
+  const { checkIn, checkOut } = dates();
+  // Active config present but not legally approved (and no approval metadata).
+  await seedWinterConfig({
+    destinationKey: 'valley',
+    status: 'active',
+    overrides: { legalReviewStatus: 'pending', legalApprovalMetadata: { reviewedAt: null, reviewedBy: null, notes: null } }
   });
-  assert.equal(context.applicable, false);
-  assert.equal(context.reason, 'multiple_active_configs');
+  const quote = await buildPublicBookingQuote({
+    cabinId: String(entity._id),
+    checkIn: checkIn.toISOString(),
+    checkOut: checkOut.toISOString(),
+    adults: 2,
+    children: 0
+  });
+  assert.equal(quote.ok, false);
+  assert.equal(quote.status, 503);
+  assert.equal(quote.code, 'WINTER_CONFIG_INTEGRITY');
+});
+
+test('runtime legal integrity: referenced policy without legal approval fails the quote closed', async () => {
+  process.env.WINTER_OPERATIONS_ENABLED = '1';
+  // Winter policy active but not legally approved.
+  await seedWinterPolicyV3({ status: 'active', legalReviewStatus: 'pending' });
+  await seedWinterConfig({ destinationKey: 'valley', status: 'active' });
+  const entity = await cabin('a-frame', 'valley');
+  const { checkIn, checkOut } = dates();
+  const quote = await buildPublicBookingQuote({
+    cabinId: String(entity._id),
+    checkIn: checkIn.toISOString(),
+    checkOut: checkOut.toISOString(),
+    adults: 2,
+    children: 0
+  });
+  assert.equal(quote.ok, false);
+  assert.equal(quote.status, 503);
+  assert.equal(quote.code, 'WINTER_CONFIG_INTEGRITY');
 });
 
 test('policy document resolver is the single source for v1, v2 and v3', () => {
@@ -261,6 +307,18 @@ test('policy document resolver is the single source for v1, v2 and v3', () => {
   const v3 = buildCancellationPolicySnapshot(buildWinterPolicyV3Document());
   const resolved = resolveCancellationPolicyDocumentFromSnapshot(v3);
   assert.equal(resolved.url, '/legal/cancellation-policy-2026-12-01-v3.pdf');
+});
+
+test('canonical document registry covers every currently applicable commercial policy', async () => {
+  await seedWinterPolicyV3({ status: 'active' });
+  const policies = await require('../models/CancellationPolicy').find({ status: 'active' }).lean();
+  assert.ok(policies.length >= 3);
+  for (const policy of policies) {
+    const resolved = resolveCancellationPolicyDocument(policy.code, policy.version);
+    assert.equal(resolved.code, String(policy.code).toLowerCase());
+    assert.equal(resolved.version, Number(policy.version));
+    assert.ok(resolved.url.startsWith('/legal/'), `missing public document for ${policy.code}@v${policy.version}`);
+  }
 });
 
 test('finalize intent accepts complete v1, v2 and v3 checkout policies', () => {
@@ -396,24 +454,32 @@ test('activation validation rejects invalid dates, scope, disclosure, policy and
   assert.match(indexErrors, /index/);
 });
 
-test('activation swaps the active configuration and preserves the previous one on failure', async () => {
+test('activation refuses a non-atomic swap and leaves the active configuration untouched on failure', async () => {
   await seedWinterPolicyV3({ status: 'active' });
   const v1 = await seedWinterConfig({ destinationKey: 'cabin', status: 'active', version: 1, overrides: approvedConfigOverrides() });
   const v2 = await seedWinterConfig({ destinationKey: 'cabin', status: 'draft', version: 2, overrides: approvedConfigOverrides() });
 
-  const result = await activateWinterConfig({ destinationKey: 'cabin', version: 2 });
-  assert.equal(result.ok, true);
-  assert.equal(result.previousVersion, 1);
-  assert.equal((await WinterOperationsConfig.findById(v1._id).lean()).status, 'retired');
-  assert.equal((await WinterOperationsConfig.findById(v2._id).lean()).status, 'active');
+  // Plain (non-replica-set) Mongo cannot guarantee an atomic swap, so activation
+  // must refuse rather than drop winter protection for even a moment.
+  await assert.rejects(
+    () => activateWinterConfig({ destinationKey: 'cabin', version: 2 }),
+    (err) => err instanceof WinterConfigActivationError && err.code === 'ACTIVATION_REQUIRES_TRANSACTION'
+  );
+  assert.equal((await WinterOperationsConfig.findById(v1._id).lean()).status, 'active');
+  assert.equal((await WinterOperationsConfig.findById(v2._id).lean()).status, 'draft');
 
-  // A failing replacement must leave the active configuration untouched.
-  const v3 = await seedWinterConfig({ destinationKey: 'cabin', status: 'draft', version: 3 });
+  // An invalid replacement fails validation and leaves the active one untouched.
+  const v3 = await seedWinterConfig({
+    destinationKey: 'cabin',
+    status: 'draft',
+    version: 3,
+    overrides: { ...approvedConfigOverrides(), startsOn: '2026-12-01', endsOn: '2026-12-01' }
+  });
   await assert.rejects(
     () => activateWinterConfig({ destinationKey: 'cabin', version: 3 }),
     (err) => err instanceof WinterConfigActivationError && err.code === 'CONFIG_INVALID'
   );
-  assert.equal((await WinterOperationsConfig.findById(v2._id).lean()).status, 'active');
+  assert.equal((await WinterOperationsConfig.findById(v1._id).lean()).status, 'active');
   assert.equal((await WinterOperationsConfig.findById(v3._id).lean()).status, 'draft');
   const actives = await WinterOperationsConfig.find({ destinationKey: 'cabin', status: 'active' }).lean();
   assert.equal(actives.length, 1);

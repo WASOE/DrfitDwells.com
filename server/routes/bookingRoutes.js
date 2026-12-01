@@ -740,6 +740,7 @@ router.post('/quote', bookingQuoteLimiter, bookingQuoteBodyValidators, async (re
       return res.status(result.status).json({
         success: false,
         message: result.message,
+        ...(result.code ? { code: result.code } : {}),
         errors: result.errors
       });
     }
@@ -1054,6 +1055,7 @@ router.post('/create-payment-intent', paymentIntentLimiter, bookingQuoteBodyVali
       return res.status(result.status).json({
         success: false,
         message: result.message,
+        ...(result.code ? { code: result.code } : {}),
         errors: result.errors
       });
     }

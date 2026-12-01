@@ -54,13 +54,39 @@ const {
   resolveCancellationPolicyDocumentFromSnapshot
 } = require('./cancellationPolicyDocumentResolver');
 const {
-  resolveWinterContext
+  resolveWinterContext,
+  WinterConfigIntegrityError
 } = require('./winter/winterConfigService');
 const {
   buildWinterEvidence,
   evidenceFromPolicy
 } = require('./winter/winterEvidenceService');
 const { loadNightlyRateOverrides } = require('./nightlyRateOverrideService');
+
+/**
+ * Convert a winter configuration/policy integrity failure into a typed,
+ * fail-closed quote result so new affected checkout sessions cannot be created.
+ */
+function isWinterIntegrityFailure(error) {
+  if (!error) return false;
+  return (
+    error instanceof WinterConfigIntegrityError ||
+    error.name === 'WinterConfigIntegrityError' ||
+    // Canonical document resolution failure for the winter policy identity.
+    error.name === 'PolicyDocumentResolutionError'
+  );
+}
+
+function winterIntegrityFailure(error) {
+  return {
+    ok: false,
+    status: 503,
+    code: 'WINTER_CONFIG_INTEGRITY',
+    message:
+      'Winter configuration integrity error; booking is temporarily unavailable for this destination. Please try again later.',
+    details: { reason: error?.code || 'WINTER_CONFIG_INTEGRITY' }
+  };
+}
 
 function roundMoney(value) {
   return Math.round(Number(value) * 100) / 100;
@@ -593,12 +619,18 @@ async function buildQuoteForResolvedEntity(
   void checkOut;
 
   const winterResolver = deps.resolveWinterContext || resolveWinterContext;
-  const winter = await winterResolver({
-    checkIn: checkInDate,
-    checkOut: checkOutDate,
-    entity,
-    now: deps.now || new Date()
-  });
+  let winter;
+  try {
+    winter = await winterResolver({
+      checkIn: checkInDate,
+      checkOut: checkOutDate,
+      entity,
+      now: deps.now || new Date()
+    });
+  } catch (error) {
+    if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+    throw error;
+  }
   const policyIdentity = winter.applicable
     ? { code: winter.config.policyCode, version: winter.config.policyVersion }
     : null;
@@ -610,11 +642,16 @@ async function buildQuoteForResolvedEntity(
     policyIdentity
   );
   if (attached?.ok !== false && winter.applicable) {
-    attached.winterEvidence = evidenceFromPolicy(
-      winter.config,
-      attached.cancellationPolicySnapshot,
-      { policyApplied: true }
-    );
+    try {
+      attached.winterEvidence = evidenceFromPolicy(
+        winter.config,
+        attached.cancellationPolicySnapshot,
+        { policyApplied: true }
+      );
+    } catch (error) {
+      if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+      throw error;
+    }
   }
   return attached;
 }
@@ -1152,18 +1189,29 @@ async function buildFixedPackageQuote(input = {}, deps = {}) {
   };
 
   const winterResolver = deps.resolveWinterContext || resolveWinterContext;
-  const winter = await winterResolver({
-    checkIn: checkInStr,
-    checkOut: checkOutStr,
-    entity,
-    now: deps.now || new Date()
-  });
+  let winter;
+  try {
+    winter = await winterResolver({
+      checkIn: checkInStr,
+      checkOut: checkOutStr,
+      entity,
+      now: deps.now || new Date()
+    });
+  } catch (error) {
+    if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+    throw error;
+  }
   const attached = await attachQuoteCancellationPolicy(result, resolved, deps);
   if (attached?.ok !== false && winter.applicable) {
-    attached.winterEvidence = await buildWinterEvidence(winter.config, {
-      deps,
-      policyApplied: false
-    });
+    try {
+      attached.winterEvidence = await buildWinterEvidence(winter.config, {
+        deps,
+        policyApplied: false
+      });
+    } catch (error) {
+      if (isWinterIntegrityFailure(error)) return winterIntegrityFailure(error);
+      throw error;
+    }
     // Preserve commercial terms; record both contractual documents explicitly.
     attached.winterEvidence.commercialPolicyCode = attached.cancellationPolicy?.code || null;
     attached.winterEvidence.commercialPolicyVersion = attached.cancellationPolicy?.version || null;

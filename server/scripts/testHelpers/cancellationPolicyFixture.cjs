@@ -84,12 +84,21 @@ function policySnapshotFixture(code = 'normal-stay-standard', version = 2) {
   return buildCancellationPolicySnapshot(policyDocument({ code, version }));
 }
 
-async function seedWinterPolicyV3({ status = 'active' } = {}) {
+async function seedWinterPolicyV3({ status = 'active', legalReviewStatus = 'approved' } = {}) {
   const normalized = validateAndNormalizeCancellationPolicy(
     buildWinterPolicyV3Document()
   );
   if (!normalized.ok) throw new Error(normalized.errors.join('; '));
-  return CancellationPolicy.create({ ...normalized.value, status });
+  return CancellationPolicy.create({
+    ...normalized.value,
+    status,
+    legalReviewStatus,
+    legalApprovalMetadata: {
+      reviewedAt: new Date('2026-11-20T00:00:00Z'),
+      reviewedBy: 'legal@driftdwells.test',
+      notes: null
+    }
+  });
 }
 
 async function seedWinterConfig({
@@ -120,6 +129,11 @@ async function seedWinterConfig({
     policyVersion: 3,
     creditRequestsEnabled: false,
     legalReviewStatus: 'approved',
+    legalApprovalMetadata: {
+      reviewedAt: new Date('2026-11-20T00:00:00Z'),
+      reviewedBy: 'legal@driftdwells.test',
+      notes: null
+    },
     ...overrides
   });
 }

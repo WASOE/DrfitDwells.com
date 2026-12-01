@@ -4,16 +4,24 @@
  * Winter configuration activation integrity.
  *
  * Activation is the only path that promotes a draft configuration to `active`.
- * It verifies every precondition, swaps the single active configuration per
- * destination safely (with compensating rollback), and confirms the post-state
- * so a failed replacement always leaves the previous active configuration in
- * place. It never silently substitutes "newest" when data is inconsistent.
+ * It verifies every precondition, then performs a genuinely atomic swap inside a
+ * MongoDB transaction: the partial unique index plus the transaction guarantee
+ * that the destination never has two active configurations and never has zero
+ * active configurations visible to readers. Process interruption aborts the
+ * uncommitted transaction, leaving the previous active configuration untouched.
+ * When the deployment cannot offer transactions, activation refuses rather than
+ * performing a non-atomic swap that would briefly drop winter protection.
  */
 
+const mongoose = require('mongoose');
 const moment = require('moment-timezone');
 const WinterOperationsConfig = require('../../models/WinterOperationsConfig');
 const { CONFIG_KEY } = require('./winterConfigService');
 const { resolveCancellationPolicySnapshot } = require('../cancellationPolicyService');
+const {
+  resolveCancellationPolicyDocumentFromSnapshot
+} = require('../cancellationPolicyDocumentResolver');
+const { canUseMongoTransactions } = require('../../utils/mongoTransactions');
 const { PROPERTY_TIMEZONE } = require('../../utils/dateTime');
 
 const DESTINATION_KEYS = Object.freeze(['cabin', 'valley']);
@@ -152,6 +160,20 @@ async function validatePolicy(config, errors, deps) {
   if (!snapshot.weatherPostponementRule) {
     errors.push('referenced cancellation policy is missing weather postponement rule');
   }
+  // The referenced policy must itself be legally approved, with complete
+  // approval metadata and a valid immutable published document identity.
+  if (snapshot.legalReviewStatus !== 'approved') {
+    errors.push('referenced cancellation policy must have approved legal review');
+  }
+  const policyMeta = snapshot.legalApprovalMetadata || {};
+  if (!policyMeta.reviewedAt || !isNonEmptyString(policyMeta.reviewedBy)) {
+    errors.push('referenced cancellation policy must have complete legal approval metadata');
+  }
+  try {
+    resolveCancellationPolicyDocumentFromSnapshot(snapshot);
+  } catch (error) {
+    errors.push(`referenced cancellation policy has no valid immutable document identity (${error.code || error.message})`);
+  }
 }
 
 async function validateIndexes(Model, errors) {
@@ -215,9 +237,14 @@ async function validateWinterConfigForActivation(config, deps = {}) {
 }
 
 /**
- * Promote a draft configuration to active with a safe, recoverable swap.
- * Preconditions are validated before any mutation; the previous active config
- * is restored if activation fails or the post-state is invalid.
+ * Promote a draft configuration to active with a genuinely atomic swap.
+ *
+ * Preconditions are validated before any mutation. The swap runs inside a
+ * MongoDB transaction so readers only ever observe the pre-swap or post-swap
+ * state (never zero active configurations). Process interruption aborts the
+ * uncommitted transaction. Concurrent activation is serialized by the
+ * transaction and the unique active-per-destination index. When transactions
+ * are unavailable, activation refuses rather than perform a non-atomic swap.
  */
 async function activateWinterConfig({ destinationKey, version }, deps = {}) {
   const Model = deps.Model || WinterOperationsConfig;
@@ -242,43 +269,59 @@ async function activateWinterConfig({ destinationKey, version }, deps = {}) {
     );
   }
 
-  const actives = await Model.find({
+  const canUseTxn = deps.canUseMongoTransactions
+    ? await deps.canUseMongoTransactions()
+    : await canUseMongoTransactions();
+  if (!canUseTxn) {
+    throw new WinterConfigActivationError(
+      'ACTIVATION_REQUIRES_TRANSACTION',
+      'Activation requires a MongoDB deployment with transactions (replica set) so the active configuration can be swapped atomically without dropping winter protection'
+    );
+  }
+
+  let previousVersion = null;
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const actives = await Model.find(
+        { key: CONFIG_KEY, destinationKey, status: 'active' },
+        null,
+        { session }
+      );
+      if (actives.length > 1) {
+        throw new WinterConfigActivationError(
+          'MULTIPLE_ACTIVE_CONFIGS',
+          `Destination ${destinationKey} has multiple active configurations`
+        );
+      }
+      const previous =
+        actives.find((doc) => String(doc._id) !== String(target._id)) || null;
+      previousVersion = previous ? Number(previous.version) : null;
+      if (previous) {
+        previous.status = 'retired';
+        await previous.save({ session });
+      }
+      if (target.status !== 'active') {
+        target.status = 'active';
+        await target.save({ session });
+      }
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  // Never report success unless the post-state is verified. (The transaction
+  // guarantees atomicity; this confirms the committed invariant.)
+  const postActive = await Model.find({
     key: CONFIG_KEY,
     destinationKey,
     status: 'active'
-  });
-  if (actives.length > 1) {
+  }).lean();
+  if (postActive.length !== 1 || String(postActive[0]._id) !== String(target._id)) {
     throw new WinterConfigActivationError(
-      'MULTIPLE_ACTIVE_CONFIGS',
-      `Destination ${destinationKey} has multiple active configurations`
-    );
-  }
-  const previous = actives.find((doc) => String(doc._id) !== String(target._id)) || null;
-
-  if (previous) {
-    previous.status = 'retired';
-    await previous.save();
-  }
-  try {
-    target.status = 'active';
-    await target.save();
-    const postActive = await Model.find({ key: CONFIG_KEY, destinationKey, status: 'active' });
-    if (postActive.length !== 1 || String(postActive[0]._id) !== String(target._id)) {
-      throw new Error('post-activation state does not contain exactly the target configuration');
-    }
-  } catch (error) {
-    if (previous) {
-      try {
-        previous.status = 'active';
-        await previous.save();
-      } catch {
-        // best-effort recovery; surfaced via the thrown error below
-      }
-    }
-    throw new WinterConfigActivationError(
-      'ACTIVATION_FAILED',
-      'Configuration activation failed and was rolled back',
-      { cause: error.message }
+      'ACTIVATION_VERIFY_FAILED',
+      'Activation did not produce exactly the target configuration as the single active configuration',
+      { activeCount: postActive.length }
     );
   }
 
@@ -286,7 +329,7 @@ async function activateWinterConfig({ destinationKey, version }, deps = {}) {
     ok: true,
     destinationKey,
     version: Number(version),
-    previousVersion: previous ? Number(previous.version) : null
+    previousVersion
   };
 }
 

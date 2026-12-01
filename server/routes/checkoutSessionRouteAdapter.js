@@ -466,6 +466,7 @@ async function handleCreatePaymentIntentV2(req, stripeClient) {
       body: {
         success: false,
         message: quoteResult.message,
+        ...(quoteResult.code ? { code: quoteResult.code } : {}),
         errors: quoteResult.errors
       }
     };
