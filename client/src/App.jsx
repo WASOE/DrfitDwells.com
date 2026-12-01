@@ -37,6 +37,8 @@ const Privacy = lazy(() => import('./pages/legal/Privacy'))
 const CommunicationPreferences = lazy(() => import('./pages/CommunicationPreferences'))
 const CabinPriorityUnsubscribe = lazy(() => import('./pages/CabinPriorityUnsubscribe'))
 const BookingContinuation = lazy(() => import('./pages/BookingContinuation'))
+const ReservationCreditRequest = lazy(() => import('./pages/ReservationCreditRequest'))
+const ReservationCreditRequestLookup = lazy(() => import('./pages/ReservationCreditRequestLookup'))
 const CancellationPolicy = lazy(() => import('./pages/legal/CancellationPolicy'))
 const Career = lazy(() => import('./pages/legal/Career'))
 const Press = lazy(() => import('./pages/legal/Press'))
@@ -168,6 +170,10 @@ function App() {
               <Route path="/bg/cabin-priority/unsubscribe/:token" element={<CabinPriorityUnsubscribe />} />
               <Route path="/booking-continuation/:token" element={<BookingContinuation />} />
               <Route path="/bg/booking-continuation/:token" element={<BookingContinuation />} />
+              <Route path="/reservation-credit-request/:token" element={<ReservationCreditRequest />} />
+              <Route path="/bg/reservation-credit-request/:token" element={<ReservationCreditRequest />} />
+              <Route path="/reservation-credit-request/lookup" element={<ReservationCreditRequestLookup />} />
+              <Route path="/bg/reservation-credit-request/lookup" element={<ReservationCreditRequestLookup />} />
               <Route path="/cancellation-policy" element={<CancellationPolicy />} />
               <Route path="/career" element={<Career />} />
               <Route path="/press" element={<Press />} />

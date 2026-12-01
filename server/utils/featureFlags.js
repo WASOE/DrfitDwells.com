@@ -245,6 +245,19 @@ const featureFlags = {
       process.env.SPLIT_PAYMENT_COLLECTION_WORKER_ENABLED,
       false
     );
+  },
+
+  /**
+   * Batch 2: guest-facing reservation credit request system (secure links,
+   * public request/withdrawal APIs, lookup). Default OFF (safe staged rollout).
+   * Enabled: 1|true|on|yes. Disabled/unset: off.
+   * Pair with client exposure; server gate is authoritative.
+   */
+  isReservationCreditRequestsEnabled() {
+    return this._parseBooleanWithDefault(
+      process.env.RESERVATION_CREDIT_REQUESTS_ENABLED,
+      false
+    );
   }
 };
 
