@@ -330,6 +330,7 @@ app.use('/api/public', requireDb, require('./routes/publicLocationAvailabilityRo
 app.use('/api/public', requireDb, require('./routes/publicLocationQuoteRoutes'));
 app.use('/api/public', requireDb, require('./routes/publicLocationCheckoutRoutes'));
 app.use('/api/public', requireDb, require('./routes/publicRecoveryPreferenceRoutes'));
+app.use('/api/public', requireDb, require('./routes/publicReservationCreditRequestRoutes'));
 app.use('/api/public/build-enquiries', requireDb, require('./routes/publicBuildEnquiryRoutes'));
 app.use('/api/public/corporate-gift-leads', requireDb, require('./routes/publicCorporateGiftLeadRoutes'));
 app.use('/api/public/cabin-priority-list', requireDb, require('./routes/publicCabinPriorityListRoutes'));

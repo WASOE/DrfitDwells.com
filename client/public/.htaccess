@@ -28,6 +28,24 @@ RewriteRule ^index\.html$ / [R=301,L,QSA]
   </FilesMatch>
 </IfModule>
 
+# Sensitive token routes (single-use tokens carried in the path): force
+# no-referrer on the SPA document + API responses and mark for access-log
+# suppression. The site CustomLog MUST include 'env=!dontlog' so these lines are
+# omitted from Apache access logs (set in the vhost; see deploy notes).
+<IfModule mod_setenvif.c>
+  SetEnvIf Request_URI "^/(bg/)?(reservation-credit-request|communication-preferences|booking-continuation)/" dd_sensitive_token
+  SetEnvIf Request_URI "^/(bg/)?cabin-priority/unsubscribe/" dd_sensitive_token
+  SetEnvIf Request_URI "^/api/public/(reservation-credit-request|communication-preferences)/" dd_sensitive_token
+  SetEnvIf Request_URI "^/api/creator-portal/verify" dd_sensitive_token
+  SetEnvIf Request_URI "^/(bg/)?(reservation-credit-request|communication-preferences|booking-continuation)/" dontlog
+  SetEnvIf Request_URI "^/(bg/)?cabin-priority/unsubscribe/" dontlog
+  SetEnvIf Request_URI "^/api/public/(reservation-credit-request|communication-preferences)/" dontlog
+  SetEnvIf Request_URI "^/api/creator-portal/verify" dontlog
+</IfModule>
+<IfModule mod_headers.c>
+  Header always set Referrer-Policy "no-referrer" env=dd_sensitive_token
+</IfModule>
+
 # Canonicalize legacy login path before SPA fallback.
 RewriteRule ^admin/login/?$ /login [R=302,L]
 

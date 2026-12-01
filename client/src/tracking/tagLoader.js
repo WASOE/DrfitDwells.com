@@ -1,10 +1,18 @@
+import { isSensitiveTokenPath } from './sensitivePaths';
+
 let gtmLoaded = false;
 let pixelLoaded = false;
 let googleAdsGtagLoaded = false;
 
+function onSensitiveTokenPage() {
+  return typeof window !== 'undefined' && isSensitiveTokenPath(window.location.pathname);
+}
+
 export function loadGtmOnce() {
   const id = import.meta.env.VITE_GTM_ID;
   if (!id || gtmLoaded || typeof document === 'undefined') return;
+  // Never load third-party tags on token-bearing pages (would capture the token).
+  if (onSensitiveTokenPage()) return;
   gtmLoaded = true;
 
   const s = document.createElement('script');
@@ -19,6 +27,7 @@ export function loadGtmOnce() {
 export function loadMetaPixelOnce() {
   const pixelId = import.meta.env.VITE_META_PIXEL_ID;
   if (!pixelId || pixelLoaded || typeof document === 'undefined') return;
+  if (onSensitiveTokenPage()) return;
   pixelLoaded = true;
 
   !(function (f, b, e, v, n, t, s) {
@@ -51,6 +60,7 @@ export function loadMetaPixelOnce() {
 export function loadGoogleAdsGtagOnce() {
   const id = import.meta.env.VITE_GOOGLE_ADS_ID;
   if (!id || googleAdsGtagLoaded || typeof document === 'undefined') return;
+  if (onSensitiveTokenPage()) return;
   googleAdsGtagLoaded = true;
 
   window.dataLayer = window.dataLayer || [];

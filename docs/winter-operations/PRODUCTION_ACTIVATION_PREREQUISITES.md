@@ -42,6 +42,14 @@ winter configuration affects seasonal policy only — it never suspends hosting.
    - Confirm `resolveCancellationPolicyDocument('normal-stay-standard', 3)`
      resolves and the served bytes match the approved documents.
 
+5. **Verified Apache vhost logging configuration**
+   - The `.htaccess` carries `SetEnvIf dontlog` rules for every sensitive
+     token route. The production vhost `CustomLog` line **MUST** include
+     `env=!dontlog` so these requests are suppressed from access logs:
+     `CustomLog /var/log/httpd/... combined env=!dontlog`.
+   - Verify with `grep -rE 'CustomLog.*env=!dontlog'` on the live vhost
+     configuration. Without this, the `.htaccess` `dontlog` setter has no effect.
+
 ## Activation procedure (only after the above)
 
 1. `node server/scripts/configureWinterCancellationPolicy.cjs --apply`
