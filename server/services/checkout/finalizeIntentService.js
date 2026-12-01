@@ -20,12 +20,13 @@ const {
   LEGAL_ACCEPTANCE_TERMS_VERSION,
   LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
   LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
-  LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL,
   LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
   isApprovedCheckbox1TextSnapshot
 } = require('../../config/legalAcceptance');
+const {
+  resolveCancellationPolicyDocument,
+  resolveCancellationPolicyDocumentFromSnapshot
+} = require('../cancellationPolicyDocumentResolver');
 const { hashQuoteSnapshot, stableStringify } = require('./checkoutSessionSnapshot');
 const {
   CheckoutSessionError,
@@ -275,27 +276,27 @@ function buildValidatedFinalizeIntent({ body, requestMeta, capturedAt, quoteSnap
       : String(legal.cancellationPolicyCode);
   const cancellationPolicyVersion =
     legal.cancellationPolicyVersion == null ? 1 : Number(legal.cancellationPolicyVersion);
+  const quotePolicy = quoteSnapshot?.cancellationPolicySnapshot || null;
+  // Canonical identity + immutable document URL. The quote snapshot identity is
+  // authoritative when present; otherwise the accepted legacy identity is used.
+  let expectedPolicy;
+  try {
+    expectedPolicy = quotePolicy
+      ? resolveCancellationPolicyDocumentFromSnapshot(quotePolicy)
+      : resolveCancellationPolicyDocument(cancellationPolicyCode, cancellationPolicyVersion);
+  } catch {
+    throw validationError('legalAcceptance cancellation policy mismatch', {
+      field: 'legalAcceptance.cancellationPolicyVersion'
+    });
+  }
   const cancellationPolicyUrl =
     legal.cancellationPolicyUrl == null
-      ? LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL
+      ? expectedPolicy.url
       : String(legal.cancellationPolicyUrl);
-  const quotePolicy = quoteSnapshot?.cancellationPolicySnapshot || null;
-  const allowedPolicyVersions = quotePolicy
-    ? [Number(quotePolicy.version)]
-    : [1, LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION];
-  const expectedCancellationPolicyUrl = quotePolicy
-    ? quotePolicy.winterConditions?.documentUrl ||
-      (Number(quotePolicy.version) === LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
-        ? LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
-        : LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL)
-    : cancellationPolicyVersion === LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
-      ? LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
-      : LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL;
-  const expectedPolicyCode = quotePolicy?.code || LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE;
   if (
-    cancellationPolicyCode !== expectedPolicyCode ||
-    !allowedPolicyVersions.includes(cancellationPolicyVersion) ||
-    cancellationPolicyUrl !== expectedCancellationPolicyUrl
+    String(cancellationPolicyCode).trim().toLowerCase() !== expectedPolicy.code ||
+    Number(cancellationPolicyVersion) !== expectedPolicy.version ||
+    cancellationPolicyUrl !== expectedPolicy.url
   ) {
     throw validationError('legalAcceptance cancellation policy mismatch', {
       field: 'legalAcceptance.cancellationPolicyVersion'

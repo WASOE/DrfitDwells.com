@@ -1,7 +1,14 @@
 'use strict';
 
+const {
+  resolveCancellationPolicyDocument
+} = require('../cancellationPolicyDocumentResolver');
+
 const WINTER_POLICY_VERSION = '2026-12-01-v3';
-const WINTER_POLICY_DOCUMENT_URL = '/legal/cancellation-policy-2026-12-01-v3.pdf';
+const WINTER_POLICY_DOCUMENT_URL = resolveCancellationPolicyDocument(
+  'normal-stay-standard',
+  3
+).url;
 
 /** Shared contractual rights across both destinations. */
 const SHARED_WINTER_TERMS = Object.freeze({

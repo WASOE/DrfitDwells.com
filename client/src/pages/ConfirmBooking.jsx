@@ -1247,6 +1247,10 @@ const ConfirmBooking = () => {
   const checkoutCancellationPolicyUrl =
     serverQuote?.cancellationPolicy?.url || CONFIRM_CANCELLATION_POLICY_PATH;
   const winterDisclosure = serverQuote?.winterEvidence?.disclosure?.[language] || null;
+  const winterDocumentUrl = serverQuote?.winterEvidence?.documentUrl || null;
+  const showWinterDocumentLink = Boolean(
+    winterDocumentUrl && winterDocumentUrl !== checkoutCancellationPolicyUrl
+  );
 
   const experienceExtras = useMemo(() => {
     const guests = adults + children;
@@ -3149,6 +3153,20 @@ const ConfirmBooking = () => {
           {winterDisclosure && (
             <p className="text-sm leading-relaxed text-stone-700" data-testid="confirm-winter-disclosure">
               {winterDisclosure}
+              {showWinterDocumentLink && (
+                <>
+                  {' '}
+                  <a
+                    href={winterDocumentUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline"
+                    data-testid="confirm-winter-document-link"
+                  >
+                    {t('confirm.winterConditionsLink')}
+                  </a>
+                </>
+              )}
             </p>
           )}
           <label className="flex items-start gap-3 cursor-pointer">

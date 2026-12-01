@@ -773,6 +773,8 @@ router.post('/quote', bookingQuoteLimiter, bookingQuoteBodyValidators, async (re
         stayCreditAppliedCents,
         stayCreditCode,
         splitPaymentPreview,
+        cancellationPolicy: result.cancellationPolicy || null,
+        winterEvidence: result.winterEvidence || null,
         ...(voucherPreviewError ? { voucherMessage: voucherPreviewError } : {}),
         ...(stayCreditPreviewError ? { stayCreditMessage: stayCreditPreviewError } : {})
       }

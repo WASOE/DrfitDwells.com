@@ -612,9 +612,15 @@ function evaluateOrganizerCancellationClaim({
 /**
  * Distinct weather-postponement evaluation. Never reuses organizer service
  * failure semantics and never authorizes an automatic refund.
+ *
+ * Accepts either a full policy snapshot (normal winter stays) or winter
+ * evidence attached to a stay whose commercial policy is different (e.g. fixed
+ * packages), so weather rights can be evaluated without replacing that policy.
  */
-function evaluateWeatherPostponementClaim({ policySnapshot } = {}) {
-  const rule = policySnapshot?.weatherPostponementRule;
+function evaluateWeatherPostponementClaim({ policySnapshot, winterEvidence } = {}) {
+  const rule =
+    winterEvidence?.weatherPostponementRule ||
+    policySnapshot?.weatherPostponementRule;
   if (!rule || rule.enabled !== true) {
     return {
       available: false,

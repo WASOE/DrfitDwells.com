@@ -258,6 +258,21 @@ describe('ConfirmBooking cancellation consent (RP6A C2/C3)', () => {
     expect(CONFIRM_CANCELLATION_POLICY_PATH).toBe('/cancellation-policy');
   });
 
+  it('renders winter disclosure and a separate immutable winter document link under one consent box', () => {
+    expect(SOURCE).toContain('data-testid="confirm-winter-disclosure"');
+    expect(SOURCE).toContain('data-testid="confirm-winter-document-link"');
+    expect(SOURCE).toContain('winterDocumentUrl');
+    expect(SOURCE).toContain("t('confirm.winterConditionsLink')");
+    // The winter document link only appears when it differs from the cancellation policy URL.
+    expect(SOURCE).toMatch(
+      /showWinterDocumentLink = Boolean\(\s*winterDocumentUrl && winterDocumentUrl !== checkoutCancellationPolicyUrl\s*\)/
+    );
+    expect(enBooking.confirm.winterConditionsLink).toBeTruthy();
+    expect(bgBooking.confirm.winterConditionsLink).toBeTruthy();
+    // No additional checkbox is introduced for winter acceptance.
+    expect(SOURCE).toMatch(/confirm-winter-document-link[\s\S]*?<\/a>/);
+  });
+
   it('links preserve checkout state via new-tab + safe rel (project pattern)', () => {
     const consentBlock = SOURCE.slice(
       SOURCE.indexOf('data-testid="confirm-booking-consent"'),

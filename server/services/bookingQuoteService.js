@@ -48,9 +48,11 @@ const {
 } = require('./cancellationPolicyService');
 const {
   LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
+  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
 } = require('../config/legalAcceptance');
+const {
+  resolveCancellationPolicyDocumentFromSnapshot
+} = require('./cancellationPolicyDocumentResolver');
 const {
   resolveWinterContext
 } = require('./winter/winterConfigService');
@@ -88,13 +90,11 @@ async function attachQuoteCancellationPolicy(quote, ratePlan, deps = {}, policyI
     });
     if (attached?.ok !== false && attached?.cancellationPolicySnapshot) {
       const snapshot = attached.cancellationPolicySnapshot;
-      const documentUrl =
-        snapshot.winterConditions?.documentUrl ||
-        LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL;
+      const document = resolveCancellationPolicyDocumentFromSnapshot(snapshot);
       attached.cancellationPolicy = {
-        code: snapshot.code,
-        version: snapshot.version,
-        url: documentUrl
+        code: document.code,
+        version: document.version,
+        url: document.url
       };
     }
     return attached;
@@ -1164,8 +1164,10 @@ async function buildFixedPackageQuote(input = {}, deps = {}) {
       deps,
       policyApplied: false
     });
+    // Preserve commercial terms; record both contractual documents explicitly.
     attached.winterEvidence.commercialPolicyCode = attached.cancellationPolicy?.code || null;
     attached.winterEvidence.commercialPolicyVersion = attached.cancellationPolicy?.version || null;
+    attached.winterEvidence.commercialPolicyUrl = attached.cancellationPolicy?.url || null;
     attached.winterEvidence.commercialPolicyPreserved = true;
   }
   return attached;

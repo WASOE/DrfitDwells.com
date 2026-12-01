@@ -440,6 +440,19 @@ async function refreshCheckoutSessionQuote({
     normalizedInput,
     quote: authoritativeQuote
   });
+  // Contractual evidence is frozen at session creation. A later quote refresh
+  // (e.g. payment preparation) must never rewrite cancellation terms or winter
+  // evidence even if the seasonal configuration was retired or the live policy
+  // changed between checkout and finalization.
+  const storedQuoteSnapshot =
+    session.quoteSnapshot && typeof session.quoteSnapshot === 'object'
+      ? session.quoteSnapshot
+      : {};
+  for (const frozenField of ['cancellationPolicySnapshot', 'cancellationPolicy', 'winterEvidence']) {
+    if (Object.prototype.hasOwnProperty.call(storedQuoteSnapshot, frozenField)) {
+      quoteSnapshot[frozenField] = storedQuoteSnapshot[frozenField];
+    }
+  }
   quoteSnapshot.stayCreditAppliedCents = stayReservation.stayCreditAppliedCents;
   quoteSnapshot.stayCreditCode = stayReservation.stayCreditCode || '';
   quoteSnapshot.stayCreditId = stayReservation.stayCreditId || null;
