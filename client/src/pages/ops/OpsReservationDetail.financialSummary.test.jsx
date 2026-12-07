@@ -45,6 +45,9 @@ function financialSummary(overrides = {}) {
     previouslyRefundedCents: 0,
     maxRefundableCashCents: 50000,
     hasInstallments: false,
+    cashPaidEvidence: 'confirmed',
+    installmentPaidCents: null,
+    refundableCashCappedByPolicy: false,
     ...overrides
   };
 }
@@ -329,5 +332,75 @@ describe('OpsReservationDetail resolve settlement financial summary', () => {
     await waitFor(() => {
       expect(screen.getByLabelText('Refund amount (EUR)').value).toBe('350.00');
     });
+  });
+});
+
+describe('OpsReservationDetail financial summary evidence & policy override', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useOpsSession.mockReturnValue({ actions: [OPS_RESERVATION_ACTIONS.CANCEL] });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('does not prefill and shows Unavailable when payment evidence is missing', async () => {
+    await renderDetail(
+      detailPayload({
+        financialSummary: financialSummary({
+          originalCashPaidCents: 0,
+          maxRefundableCashCents: 0,
+          cashPaidEvidence: 'missing'
+        })
+      })
+    );
+
+    await openCancelAndChoose('Issue stay credit now');
+
+    expect(screen.getByLabelText('Stay credit amount (EUR) *').value).toBe('');
+    const summary = screen.getByTestId('cancel-financial-summary');
+    expect(summary.textContent).toContain('Unavailable');
+    expect(screen.getByTestId('cancel-financial-summary-note').textContent).toContain(
+      'No confirmed payment evidence'
+    );
+    expect(screen.queryByTestId('cancel-paid-amount')).toBeNull();
+  });
+
+  it('does not prefill and flags a discrepancy between installments and card cash', async () => {
+    await renderDetail(
+      detailPayload({
+        financialSummary: financialSummary({
+          originalCashPaidCents: 20000,
+          installmentPaidCents: 30000,
+          maxRefundableCashCents: 20000,
+          cashPaidEvidence: 'discrepant',
+          hasInstallments: true
+        })
+      })
+    );
+
+    await openCancelAndChoose('Cash refund pending');
+
+    expect(screen.getByLabelText('Refund amount (EUR)').value).toBe('');
+    const note = screen.getByTestId('cancel-financial-summary-note');
+    expect(note.textContent).toContain('differ from recorded card cash');
+  });
+
+  it('communicates when the settlement policy caps the refundable cash', async () => {
+    await renderDetail(
+      detailPayload({
+        financialSummary: financialSummary({
+          originalCashPaidCents: 50000,
+          maxRefundableCashCents: 30000,
+          refundableCashCappedByPolicy: true
+        })
+      })
+    );
+
+    await openCancelAndChoose('Cash refund pending');
+
+    const note = screen.getByTestId('cancel-financial-summary-note');
+    expect(note.textContent).toContain('capped by the settlement policy');
   });
 });
