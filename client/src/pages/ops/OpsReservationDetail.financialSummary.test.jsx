@@ -225,7 +225,7 @@ describe('OpsReservationDetail financial summary', () => {
     expect(screen.getByLabelText('Stay credit amount (EUR) *').value).toBe('');
   });
 
-  it('falls back to the split payment paidCents when financialSummary is absent', async () => {
+  it('treats legacy payloads without financialSummary as unverified and never prefills', async () => {
     await renderDetail(
       detailPayload({
         financialSummary: null,
@@ -241,8 +241,11 @@ describe('OpsReservationDetail financial summary', () => {
 
     await openCancelAndChoose('Issue stay credit now');
 
-    const note = await screen.findByTestId('cancel-paid-amount');
-    expect(note.textContent).toContain('Guest paid €240.00 in cash');
+    expect(screen.getByLabelText('Stay credit amount (EUR) *').value).toBe('');
+    expect(screen.queryByTestId('cancel-paid-amount')).toBeNull();
+    expect(screen.getByTestId('cancel-financial-summary-note').textContent).toContain(
+      'Payment evidence unverified'
+    );
   });
 
   it('surfaces the separated financial figures on the settlement facts panel', async () => {
@@ -362,7 +365,7 @@ describe('OpsReservationDetail financial summary evidence & policy override', ()
     const summary = screen.getByTestId('cancel-financial-summary');
     expect(summary.textContent).toContain('Unavailable');
     expect(screen.getByTestId('cancel-financial-summary-note').textContent).toContain(
-      'No confirmed payment evidence'
+      'No recorded payment evidence'
     );
     expect(screen.queryByTestId('cancel-paid-amount')).toBeNull();
   });
@@ -402,5 +405,36 @@ describe('OpsReservationDetail financial summary evidence & policy override', ()
 
     const note = screen.getByTestId('cancel-financial-summary-note');
     expect(note.textContent).toContain('capped by the settlement policy');
+  });
+
+  it('warns about split settlement policy before any settlement cap exists', async () => {
+    await renderDetail(
+      detailPayload({
+        financialSummary: financialSummary({
+          originalCashPaidCents: 30000,
+          maxRefundableCashCents: 30000,
+          hasInstallments: true,
+          isSplitPayment: true,
+          refundableCashCappedByPolicy: false
+        })
+      })
+    );
+
+    await openCancelAndChoose('Cash refund pending');
+
+    const note = screen.getByTestId('cancel-financial-summary-note');
+    expect(note.textContent).toContain('Split-payment booking');
+    expect(note.textContent).toContain('may cap or override');
+  });
+
+  it('does not prefill when cashPaidEvidence is absent from the payload', async () => {
+    const summary = financialSummary({ originalCashPaidCents: 32000 });
+    delete summary.cashPaidEvidence;
+    await renderDetail(detailPayload({ financialSummary: summary }));
+
+    await openCancelAndChoose('Issue stay credit now');
+
+    expect(screen.getByLabelText('Stay credit amount (EUR) *').value).toBe('');
+    expect(screen.queryByTestId('cancel-paid-amount')).toBeNull();
   });
 });

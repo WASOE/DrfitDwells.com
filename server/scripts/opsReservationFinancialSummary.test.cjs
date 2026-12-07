@@ -262,3 +262,39 @@ test('no policy cap when refundable cash matches card balance', async () => {
   assert.equal(fs.maxRefundableCashCents, 50000);
   assert.equal(fs.refundableCashCappedByPolicy, false);
 });
+
+test('isSplitPayment true for a booked split schedule without installments yet', async () => {
+  const booking = await createBooking({
+    totalValueCents: 50000,
+    stripePaidAmountCents: 25000,
+    chosenPaymentScheduleSnapshot: {
+      totalCents: 50000,
+      legs: [{ sequence: 1, amountCents: 25000, dueRule: 'checkout', dueOffsetDays: 0, amountType: 'fixed_cents' }]
+    }
+  });
+  const detail = await getReservationDetailReadModel(String(booking._id));
+  const fs = detail.financialSummary;
+  assert.equal(fs.hasInstallments, false);
+  assert.equal(fs.isSplitPayment, true);
+  assert.equal(fs.cashPaidEvidence, 'confirmed');
+});
+
+test('isSplitPayment true when installments exist', async () => {
+  const booking = await createBooking({
+    totalValueCents: 60000,
+    stripePaidAmountCents: 30000
+  });
+  await createInstallment(booking._id, 1, 30000, 'paid');
+  await createInstallment(booking._id, 2, 30000, 'scheduled');
+  const detail = await getReservationDetailReadModel(String(booking._id));
+  assert.equal(detail.financialSummary.isSplitPayment, true);
+});
+
+test('isSplitPayment false for a full-pay booking', async () => {
+  const booking = await createBooking({
+    totalValueCents: 50000,
+    stripePaidAmountCents: 50000
+  });
+  const detail = await getReservationDetailReadModel(String(booking._id));
+  assert.equal(detail.financialSummary.isSplitPayment, false);
+});

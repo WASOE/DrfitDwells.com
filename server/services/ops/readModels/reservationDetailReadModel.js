@@ -277,6 +277,7 @@ async function getReservationDetailReadModel(reservationId) {
     previouslyRefundedCents,
     maxRefundableCashCents,
     hasInstallments,
+    isSplitPayment: Boolean(booking.chosenPaymentScheduleSnapshot) || hasInstallments,
     cashPaidEvidence,
     installmentPaidCents,
     refundableCashCappedByPolicy

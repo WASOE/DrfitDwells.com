@@ -126,7 +126,9 @@ function getFinancialSummary(data) {
       previouslyRefundedCents: Number(fs.previouslyRefundedCents) || 0,
       maxRefundableCashCents: Number(fs.maxRefundableCashCents) || 0,
       hasInstallments: Boolean(fs.hasInstallments),
-      cashPaidEvidence: fs.cashPaidEvidence || 'confirmed',
+      isSplitPayment: Boolean(fs.isSplitPayment),
+      // Never assume a confirmed payment: absent evidence tier means unverified.
+      cashPaidEvidence: fs.cashPaidEvidence || 'unverified',
       installmentPaidCents:
         fs.installmentPaidCents == null ? null : Number(fs.installmentPaidCents) || 0,
       refundableCashCappedByPolicy: Boolean(fs.refundableCashCappedByPolicy)
@@ -141,7 +143,8 @@ function getFinancialSummary(data) {
     previouslyRefundedCents: 0,
     maxRefundableCashCents: splitPaid,
     hasInstallments: Boolean(data?.splitPayment),
-    cashPaidEvidence: 'confirmed',
+    isSplitPayment: Boolean(data?.splitPayment),
+    cashPaidEvidence: 'unverified',
     installmentPaidCents: null,
     refundableCashCappedByPolicy: false
   };
@@ -254,10 +257,17 @@ function FinancialSummaryFacts({ summary, testid }) {
   const notes = [];
 
   if (evidence === 'missing') {
-    notes.push('No confirmed payment evidence — enter settlement amounts manually.');
+    notes.push('No recorded payment evidence — enter settlement amounts manually.');
+  } else if (evidence === 'unverified') {
+    notes.push('Payment evidence unverified — verify before settling; amounts are not prefilled.');
   } else if (evidence === 'discrepant') {
     notes.push(
       `Paid installments (${formatMoneyFromCents(summary.installmentPaidCents, currency)}) differ from recorded card cash (${formatMoneyFromCents(summary.originalCashPaidCents, currency)}) — verify before settling.`
+    );
+  }
+  if (summary.isSplitPayment) {
+    notes.push(
+      'Split-payment booking — the backend applies the frozen split settlement policy and may cap or override a manual refund or credit selection.'
     );
   }
   if (summary.refundableCashCappedByPolicy) {
