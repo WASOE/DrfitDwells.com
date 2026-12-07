@@ -111,19 +111,40 @@ function eurosToCreditCents(eurosInput) {
   return Math.round(euros * 100);
 }
 
-/** Authoritative paid amount the guest delivered (server-computed), in cents. */
-function getPaidCents(data) {
-  const fromFinancial = Number(data?.financialSummary?.paidCents);
-  if (Number.isFinite(fromFinancial) && fromFinancial >= 0) return fromFinancial;
-  const fromSplit = Number(data?.splitPayment?.paidCents);
-  if (Number.isFinite(fromSplit) && fromSplit >= 0) return fromSplit;
-  return 0;
+/**
+ * Authoritative financial summary from the OPS detail read model.
+ * Falls back to the legacy split-payment panel when `financialSummary` is absent.
+ */
+function getFinancialSummary(data) {
+  const fs = data?.financialSummary;
+  if (fs && typeof fs === 'object') {
+    return {
+      currency: fs.currency || 'EUR',
+      totalCents: Number(fs.totalCents) || 0,
+      originalCashPaidCents: Number(fs.originalCashPaidCents) || 0,
+      nonCashCoverageCents: Number(fs.nonCashCoverageCents) || 0,
+      previouslyRefundedCents: Number(fs.previouslyRefundedCents) || 0,
+      maxRefundableCashCents: Number(fs.maxRefundableCashCents) || 0,
+      hasInstallments: Boolean(fs.hasInstallments)
+    };
+  }
+  const splitPaid = Number(data?.splitPayment?.paidCents) || 0;
+  return {
+    currency: 'EUR',
+    totalCents: Number(data?.splitPayment?.totalCents) || 0,
+    originalCashPaidCents: splitPaid,
+    nonCashCoverageCents: 0,
+    previouslyRefundedCents: 0,
+    maxRefundableCashCents: splitPaid,
+    hasInstallments: Boolean(data?.splitPayment)
+  };
 }
 
-/** Paid amount formatted for a EUR input field ('' when nothing paid). */
-function paidEurosInput(data) {
-  const cents = getPaidCents(data);
-  return cents > 0 ? (cents / 100).toFixed(2) : '';
+/** Cents formatted for a EUR input field ('' when nothing paid). */
+function amountInputFromCents(cents) {
+  const n = Number(cents);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return (n / 100).toFixed(2);
 }
 
 const TEMPLATE_LABELS = {
@@ -200,6 +221,30 @@ function Fact({ label, children, wide = false, numeric = false }) {
       <dt className="ops-rd-fact__label">{label}</dt>
       <dd className={`ops-rd-fact__value${numeric ? ' ops-rd-fact__value--numeric' : ''}`}>{children}</dd>
     </div>
+  );
+}
+
+/**
+ * Separated financial breakdown, rendered identically in the settlement facts
+ * panel and inside both the cancel and resolve modals.
+ */
+function FinancialSummaryFacts({ summary, testid }) {
+  const currency = summary.currency || 'EUR';
+  return (
+    <dl className="ops-rd-facts ops-rd-facts--financial-summary" data-testid={testid}>
+      <Fact label="Original cash paid" numeric>
+        {formatMoneyFromCents(summary.originalCashPaidCents, currency)}
+      </Fact>
+      <Fact label="Non-cash coverage" numeric>
+        {formatMoneyFromCents(summary.nonCashCoverageCents, currency)}
+      </Fact>
+      <Fact label="Previously refunded" numeric>
+        {formatMoneyFromCents(summary.previouslyRefundedCents, currency)}
+      </Fact>
+      <Fact label="Max refundable cash" numeric>
+        {formatMoneyFromCents(summary.maxRefundableCashCents, currency)}
+      </Fact>
+    </dl>
   );
 }
 
@@ -1125,6 +1170,7 @@ export default function OpsReservationDetail() {
   }
 
   const reservation = data.reservation || {};
+  const financial = getFinancialSummary(data);
   const cancellationSettlement = data.cancellationSettlement || null;
   const reservationStatus = reservation.reservationStatus || '';
   const cabinSummary = data.cabinSummary || null;
@@ -1220,13 +1266,12 @@ export default function OpsReservationDetail() {
                 title="Manual cash refund is still required. Mark as refunded once completed."
               />
             ) : null}
+            <FinancialSummaryFacts
+              summary={financial}
+              testid="settlement-financial-summary"
+            />
             <dl className="ops-rd-facts">
               <Fact label="Outcome">{displayedSettlementOutcome}</Fact>
-              {getPaidCents(data) > 0 ? (
-                <Fact label="Guest paid" numeric>
-                  {formatMoneyFromCents(getPaidCents(data), 'EUR')}
-                </Fact>
-              ) : null}
               {cancellationSettlement?.creditAmountCents != null ? (
                 <Fact label="Stay credit amount" numeric>
                   {formatMoneyFromCents(cancellationSettlement.creditAmountCents, 'EUR')}
@@ -2163,6 +2208,10 @@ export default function OpsReservationDetail() {
               onChange={(e) => setCancelForm((prev) => ({ ...prev, reason: e.target.value }))}
               placeholder="Why is this reservation being cancelled?"
             />
+            <FinancialSummaryFacts
+              summary={financial}
+              testid="cancel-financial-summary"
+            />
             <fieldset className="ops-rd-radio-group">
               <legend className="ops-rd-radio-group__legend">Settlement outcome</legend>
               {SETTLEMENT_OUTCOME_OPTIONS.map((option) => (
@@ -2178,13 +2227,16 @@ export default function OpsReservationDetail() {
                         outcome: option.value,
                         creditAmountEuros:
                           option.value === 'credits_issued'
-                            ? (prev.creditAmountEuros || paidEurosInput(data))
+                            ? (prev.creditAmountEuros ||
+                              amountInputFromCents(financial.originalCashPaidCents))
                             : '',
                         cashRefund:
                           option.value === 'cash_refund_pending' || option.value === 'cash_refunded'
                             ? {
                                 ...prev.cashRefund,
-                                amountEuros: prev.cashRefund.amountEuros || paidEurosInput(data)
+                                amountEuros:
+                                  prev.cashRefund.amountEuros ||
+                                  amountInputFromCents(financial.maxRefundableCashCents)
                               }
                             : { ...EMPTY_CASH_REFUND_FORM }
                       }))
@@ -2208,9 +2260,16 @@ export default function OpsReservationDetail() {
                   placeholder="e.g. 120"
                 />
                 <p className="ops-rd-note">Minimum €100. Amount is issued immediately.</p>
-                {getPaidCents(data) > 0 ? (
+                {financial.originalCashPaidCents > 0 ? (
                   <p className="ops-rd-note" data-testid="cancel-paid-amount">
-                    Guest paid {formatMoneyFromCents(getPaidCents(data), 'EUR')} — prefilled above.
+                    Guest paid {formatMoneyFromCents(financial.originalCashPaidCents, 'EUR')}{' '}
+                    in cash — prefilled above.
+                  </p>
+                ) : null}
+                {financial.originalCashPaidCents > 0 &&
+                financial.originalCashPaidCents < MIN_STAY_CREDIT_CENTS ? (
+                  <p className="ops-rd-note" data-testid="cancel-below-min-warning">
+                    Paid amount is below the €100 minimum. Adjust only if you intend to compensate more.
                   </p>
                 ) : null}
               </div>
@@ -2375,6 +2434,10 @@ export default function OpsReservationDetail() {
                   : 'Why is this settlement being resolved?'
               }
             />
+            <FinancialSummaryFacts
+              summary={financial}
+              testid="resolve-financial-summary"
+            />
             {resolveModalMode === 'settlement' ? (
               <fieldset className="ops-rd-radio-group">
                 <legend className="ops-rd-radio-group__legend">Settlement outcome</legend>
@@ -2391,13 +2454,16 @@ export default function OpsReservationDetail() {
                           outcome: option.value,
                           creditAmountEuros:
                             option.value === 'credits_issued'
-                              ? (prev.creditAmountEuros || paidEurosInput(data))
+                              ? (prev.creditAmountEuros ||
+                                amountInputFromCents(financial.originalCashPaidCents))
                               : '',
                           cashRefund:
                             option.value === 'cash_refund_pending' || option.value === 'cash_refunded'
                               ? {
                                   ...prev.cashRefund,
-                                  amountEuros: prev.cashRefund.amountEuros || paidEurosInput(data)
+                                  amountEuros:
+                                    prev.cashRefund.amountEuros ||
+                                    amountInputFromCents(financial.maxRefundableCashCents)
                                 }
                               : { ...EMPTY_CASH_REFUND_FORM }
                         }))
@@ -2422,9 +2488,16 @@ export default function OpsReservationDetail() {
                   placeholder="e.g. 120"
                 />
                 <p className="ops-rd-note">Minimum €100. Amount is issued immediately.</p>
-                {getPaidCents(data) > 0 ? (
+                {financial.originalCashPaidCents > 0 ? (
                   <p className="ops-rd-note" data-testid="resolve-paid-amount">
-                    Guest paid {formatMoneyFromCents(getPaidCents(data), 'EUR')} — prefilled above.
+                    Guest paid {formatMoneyFromCents(financial.originalCashPaidCents, 'EUR')}{' '}
+                    in cash — prefilled above.
+                  </p>
+                ) : null}
+                {financial.originalCashPaidCents > 0 &&
+                financial.originalCashPaidCents < MIN_STAY_CREDIT_CENTS ? (
+                  <p className="ops-rd-note" data-testid="resolve-below-min-warning">
+                    Paid amount is below the €100 minimum. Adjust only if you intend to compensate more.
                   </p>
                 ) : null}
               </div>

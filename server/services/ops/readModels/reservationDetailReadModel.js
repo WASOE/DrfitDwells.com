@@ -21,6 +21,10 @@ const {
   resolvePropertyKindFromCabinTypeDoc
 } = require('../../messaging/propertyKindResolver');
 const { resolveCabinSummary } = require('./reservationsReadModel');
+const {
+  computeMaxCashRefundableCents,
+  computePreviouslyRefundedCents
+} = require('../domain/bookingRefundability');
 
 async function resolveStayPropertyKindForBooking(booking) {
   try {
@@ -217,22 +221,25 @@ async function getReservationDetailReadModel(reservationId) {
   const exportSafety = resolveBookingExportSafety(booking, paidSet);
   const outboundIcsEligible = isBookingEligibleForPublicIcs(booking, paidSet, strictIcs);
 
-  // Authoritative paid amount for OPS (so cancel/refund decisions don't require
-  // manually reconstructing what the guest actually paid).
-  const installmentsPaidCents = (installments || [])
-    .filter((row) => row.status === 'paid')
-    .reduce((sum, row) => sum + (Number(row.amountCents) || 0), 0);
-  const paidCents = (installments && installments.length > 0)
-    ? installmentsPaidCents
-    : (Number(booking.stripePaidAmountCents) || 0);
+  // Authoritative financial summary for OPS settlement decisions. Reuses the
+  // same refundability math the write path enforces (single source of truth),
+  // so what OPS sees is exactly what the backend will accept.
+  const originalCashPaidCents = Math.max(0, Math.trunc(Number(booking.stripePaidAmountCents) || 0));
+  const nonCashCoverageCents =
+    Math.max(0, Math.trunc(Number(booking.giftVoucherAppliedCents) || 0)) +
+    Math.max(0, Math.trunc(Number(booking.stayCreditAppliedCents) || 0));
+  const previouslyRefundedCents = computePreviouslyRefundedCents(booking);
+  const maxRefundableCashCents = computeMaxCashRefundableCents(booking);
   const totalCents =
     Number(booking.totalValueCents) ||
     Math.round(Number(booking.totalPrice || 0) * 100);
   const financialSummary = {
     currency: 'EUR',
     totalCents,
-    paidCents,
-    remainingCents: Math.max(0, totalCents - paidCents),
+    originalCashPaidCents,
+    nonCashCoverageCents,
+    previouslyRefundedCents,
+    maxRefundableCashCents,
     hasInstallments: Boolean(installments && installments.length > 0)
   };
 
