@@ -358,7 +358,7 @@ export const OPS_NAV_ITEMS = [
 export const OPS_MOBILE_TAB_ROUTE_PREFIXES = {
   home: ['/ops'],
   calendar: ['/ops/calendar', '/ops/sync'],
-  guests: ['/ops/reservations', '/ops/messaging', '/ops/communications', '/ops/reviews'],
+  guests: ['/ops/reservations', '/ops/credit-requests', '/ops/messaging', '/ops/communications', '/ops/reviews'],
   finance: [
     '/ops/payments',
     '/ops/promo-codes',
@@ -413,6 +413,7 @@ export const OPS_MORE_GROUPS = [
     label: 'Guests',
     items: [
       { to: '/ops/reservations', label: 'Reservations' },
+      { to: '/ops/credit-requests', label: 'Credit requests' },
       { to: '/ops/messaging', label: 'Messaging' },
       { to: '/ops/communications', label: 'Comms' },
       { to: '/ops/reviews', label: 'Reviews' }

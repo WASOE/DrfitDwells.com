@@ -60,12 +60,26 @@ function buildExecutionUpdate(request, patch) {
     return { ok: false, code: 'NOT_APPROVABLE', status: request.status };
   }
 
-  // Revalidate eligibility at execution time (own-slot aware).
-  const revalidation = await revalidateForApproval({ requestId, now });
-  if (!revalidation.ok) {
-    return { ok: false, code: 'NOT_ELIGIBLE', reasons: revalidation.eligibility?.blockingReasons || [] };
+  // Revalidate eligibility at execution time — but only until the approval
+  // decision is durable. Once the approved breakdown is persisted in
+  // `execution`, recovery continues from recorded progress and must NOT
+  // re-derive eligibility (a completed cancellation would otherwise be
+  // rejected as ineligible on an interrupted run).
+  const hasDurableApproval = Boolean(
+    request.execution &&
+      request.execution.approvedBreakdown &&
+      Number.isFinite(Number(request.execution.approvedBreakdown.newCreditCents))
+  );
+  let breakdown;
+  if (hasDurableApproval) {
+    breakdown = request.execution.approvedBreakdown;
+  } else {
+    const revalidation = await revalidateForApproval({ requestId, now });
+    if (!revalidation.ok) {
+      return { ok: false, code: 'NOT_ELIGIBLE', reasons: revalidation.eligibility?.blockingReasons || [] };
+    }
+    breakdown = revalidation.eligibility.financial.breakdown;
   }
-  const breakdown = revalidation.eligibility.financial.breakdown;
   const newCreditCents = breakdown.newCreditCents;
   const restorationCents = breakdown.restorationCents;
 
