@@ -23,13 +23,14 @@ import {
 
 describe('opsNavConfig', () => {
   it('lists desktop nav items in OpsLayout order', () => {
-    expect(OPS_NAV_ITEMS).toHaveLength(27);
+    expect(OPS_NAV_ITEMS).toHaveLength(28);
     expect(OPS_NAV_ITEMS.map((item) => item.to)).toEqual([
       '/ops',
       '/ops/calendar',
       '/ops/calendar/work-windows',
       '/ops/cleaning',
       '/ops/reservations',
+      '/ops/credit-requests',
       '/ops/payments',
       '/ops/promo-codes',
       '/ops/rate-plans',

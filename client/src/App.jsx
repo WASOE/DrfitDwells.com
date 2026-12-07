@@ -56,6 +56,7 @@ const OpsCalendarIndex = lazy(() => import('./pages/ops/calendar/OpsCalendarInde
 const OpsWorkWindows = lazy(() => import('./pages/ops/calendar/OpsWorkWindows'))
 const OpsCalendarMonth = lazy(() => import('./pages/ops/calendar/OpsCalendarMonth'))
 const OpsReservations = lazy(() => import('./pages/ops/OpsReservations'))
+const OpsCreditRequests = lazy(() => import('./pages/ops/OpsCreditRequests'))
 const OpsReservationDetail = lazy(() => import('./pages/ops/OpsReservationDetail'))
 const OpsPayments = lazy(() => import('./pages/ops/OpsPayments'))
 const OpsSyncCenter = lazy(() => import('./pages/ops/OpsSyncCenter'))
@@ -282,6 +283,7 @@ function App() {
                 <Route path={OPS_CALENDAR_CABIN_PARAM_PATH} element={<OpsCalendarMonth />} />
               </Route>
               <Route path="/ops/reservations" element={<OpsReservations />} />
+              <Route path="/ops/credit-requests" element={<OpsCreditRequests />} />
               <Route path="/ops/reservations/:id" element={<OpsReservationDetail />} />
               <Route path="/ops/payments" element={<OpsPayments />} />
               <Route path="/ops/promo-codes" element={<OpsPromoCodes />} />

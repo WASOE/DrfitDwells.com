@@ -513,10 +513,51 @@ async function settleSplitBookingCancellation({
   };
 }
 
+/**
+ * Void outstanding (non-paid) installments and neutralize their Stripe invoices
+ * for a credit-conversion cancellation. Returns the voided installment ids.
+ * Reuses the canonical invoice neutralizer. Idempotent (voided rows are skipped).
+ */
+async function voidOutstandingInstallmentsForCreditConversion({
+  bookingId,
+  stripe = null,
+  now = new Date(),
+  BookingInstallmentModel = BookingInstallment
+} = {}) {
+  const stripeClient = getStripe(stripe);
+  const installments = await BookingInstallmentModel.find({ bookingId }).sort({ sequence: 1 });
+  const voided = [];
+  for (const inst of installments) {
+    if (inst.status === 'paid') continue;
+    if (['voided', 'cancelled', 'waived'].includes(String(inst.status))) continue;
+    const neut = await neutralizeStripeInvoice({
+      installment: inst,
+      stripe: stripeClient,
+      BookingInstallmentModel
+    });
+    await BookingInstallmentModel.updateOne(
+      { _id: inst._id, status: { $nin: ['paid'] } },
+      {
+        $set: {
+          status: 'voided',
+          nextPaymentAttemptAt: null,
+          graceEndsAt: null,
+          retryExhaustionCandidateObservedAt: null
+        }
+      }
+    );
+    voided.push(String(inst._id));
+    void now;
+    void neut;
+  }
+  return { voidedInstallmentIds: voided };
+}
+
 module.exports = {
   SplitCancellationSettlementError,
   resolveFrozenCancellationPolicy,
   isWithinCancellationWindow,
   neutralizeStripeInvoice,
-  settleSplitBookingCancellation
+  settleSplitBookingCancellation,
+  voidOutstandingInstallmentsForCreditConversion
 };

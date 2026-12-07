@@ -837,6 +837,59 @@ async function buildCreditsIssuedCancellationSettlement({
 }
 
 async function normalizeCancelSettlement({ settlement, reason, actorId, recordedAt, booking, ctx }) {
+  // Internally-authorized credit conversion (Batch 3). Only the server approval
+  // orchestrator sets ctx.internalCreditConversion; it is never client-controlled.
+  if (settlement && settlement.internalCreditConversion === true && ctx && ctx.internalCreditConversion === true) {
+    const {
+      voidOutstandingInstallmentsForCreditConversion
+    } = require('../../splitCancellationSettlementService');
+    const BookingInstallmentModel = require('../../../models/BookingInstallment');
+    const installmentCount = await BookingInstallmentModel.countDocuments({ bookingId: booking._id });
+    let voidedInstallmentIds = [];
+    if (installmentCount > 0) {
+      const voidResult = await voidOutstandingInstallmentsForCreditConversion({
+        bookingId: booking._id,
+        stripe: ctx.stripe || null,
+        now: recordedAt
+      });
+      voidedInstallmentIds = voidResult.voidedInstallmentIds;
+    }
+    const creditAmountCents = Number(settlement.creditAmountCents);
+    if (!Number.isInteger(creditAmountCents) || creditAmountCents < 0) {
+      throw createDomainError('validation', 'Internal credit conversion requires a non-negative integer credit amount', {}, 400);
+    }
+    if (creditAmountCents === 0) {
+      // Fully voucher-funded: no new credit issuance; restoration handled by the orchestrator.
+      const financialSnapshot = buildCancelFinancialSnapshot(booking, recordedAt);
+      return {
+        cancellationSettlement: {
+          outcome: 'credits_issued',
+          reason: normalizeTrimmedReason(reason) || 'management_approved_credit_conversion',
+          settlementRecordedAt: recordedAt,
+          settlementRecordedByActorId: actorId,
+          creditAmountCents: 0,
+          internalCreditConversion: true,
+          voidedInstallmentIds,
+          financialSnapshot
+        },
+        compensationVoucher: null,
+        stayCredits: []
+      };
+    }
+    const built = await buildCreditsIssuedCancellationSettlement({
+      settlement: { ...settlement, creditAmountCents },
+      reason: normalizeTrimmedReason(reason) || 'management_approved_credit_conversion',
+      actorId,
+      recordedAt,
+      booking,
+      ctx,
+      missingReasonMessage: 'reason is required when issuing stay credit on cancel'
+    });
+    built.cancellationSettlement.internalCreditConversion = true;
+    built.cancellationSettlement.voidedInstallmentIds = voidedInstallmentIds;
+    return built;
+  }
+
   // SP7: split bookings use deterministic installment allocation (stay credit / policy / forfeit).
   const BookingInstallment = require('../../../models/BookingInstallment');
   const installmentCount = await BookingInstallment.countDocuments({ bookingId: booking._id });
@@ -1050,7 +1103,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
   booking.markModified('provenance');
   await booking.save({ validateBeforeSave: false });
 
-  if (kind === 'confirm' || kind === 'cancel') {
+  if ((kind === 'confirm' || kind === 'cancel') && !(ctx && ctx.suppressLifecycleEmail === true)) {
     const lifecycleEmailResult = await sendLifecycleStatusEmail({ booking, kind });
     if (!lifecycleEmailResult.success) {
       console.error('[reservation-email] Lifecycle email failed:', {
@@ -1062,7 +1115,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     }
   }
 
-  if (kind === 'cancel' && compensationVoucher) {
+  if (kind === 'cancel' && compensationVoucher && !(ctx && ctx.suppressLifecycleEmail === true)) {
     await sendStayCreditEmailSafely({
       booking,
       compensationVoucher,

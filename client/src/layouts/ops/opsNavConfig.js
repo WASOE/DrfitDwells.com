@@ -13,6 +13,7 @@ const OPS_FRONTEND_MODULE_ROUTES = [
   { prefix: '/ops/cleaning', module: 'cleaning' },
   { prefix: '/ops/users', module: 'users' },
   { prefix: '/ops/reservations', module: 'reservations' },
+  { prefix: '/ops/credit-requests', module: 'reservations' },
   { prefix: '/ops/gift-vouchers', module: 'finance' },
   { prefix: '/ops/conversion', module: 'finance' },
   { prefix: '/ops/build-enquiries', module: 'finance' },
@@ -114,6 +115,17 @@ export const OPS_NAV_ITEMS = [
     module: 'reservations',
     desktopGroup: 'guests',
     sidebarOrder: 1,
+    mobileTab: 'guests',
+    moreGroupId: 'guests',
+    match: 'prefix'
+  },
+  {
+    to: '/ops/credit-requests',
+    label: 'Credit requests',
+    module: 'reservations',
+    action: 'ops.reservation.credit_request.read',
+    desktopGroup: 'guests',
+    sidebarOrder: 2,
     mobileTab: 'guests',
     moreGroupId: 'guests',
     match: 'prefix'

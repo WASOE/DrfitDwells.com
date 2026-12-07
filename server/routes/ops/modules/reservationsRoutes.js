@@ -2,6 +2,14 @@ const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { validateId } = require('../../../middleware/validateId');
 const Booking = require('../../../models/Booking');
+const ReservationCreditRequest = require('../../../models/ReservationCreditRequest');
+const featureFlags = require('../../../utils/featureFlags');
+const {
+  approveReservationCreditRequest,
+  denyReservationCreditRequest,
+  ReservationCreditApprovalError
+} = require('../../../services/creditRequests/reservationCreditApprovalService');
+const { revalidateForApproval } = require('../../../services/creditRequests/reservationCreditRequestService');
 const {
   getReservationsWorkspaceReadModel,
   getReservationsExportRows,
@@ -659,4 +667,139 @@ router.post('/:id/actions/add-note', async (req, res) => {
   }
 });
 
+/* ------------------------------------------------------------------ *
+ * Reservation credit requests (Batch 3): OPS approval + denial.
+ * Gated by RESERVATION_CREDIT_APPROVAL_ENABLED (default off).
+ * ------------------------------------------------------------------ */
+
+function creditApprovalEnabled() {
+  return featureFlags.isReservationCreditApprovalEnabled();
+}
+
+router.get('/credit-requests', async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
+    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    const status = typeof req.query.status === 'string' ? req.query.status : 'pending';
+    const filter = status === 'all' ? {} : { status };
+    const [items, pendingCount] = await Promise.all([
+      ReservationCreditRequest.find(filter).sort({ requestedAt: -1 }).limit(200).lean(),
+      ReservationCreditRequest.countDocuments({ status: { $in: ['pending', 'needs_review'] } })
+    ]);
+    return res.json({
+      success: true,
+      data: {
+        pendingCount,
+        items: items.map((r) => ({
+          id: String(r._id),
+          bookingId: String(r.bookingId),
+          destinationKey: r.destinationKey,
+          status: r.status,
+          requestedAt: r.requestedAt,
+          reasonCode: r.reasonCode
+        }))
+      }
+    });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
+    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    const request = await ReservationCreditRequest.findById(req.params.id).lean();
+    if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
+    const booking = await Booking.findById(request.bookingId)
+      .select('checkIn checkOut status guestInfo totalPrice stripePaidAmountCents cabinId cabinTypeId')
+      .lean();
+    const reval = booking ? await revalidateForApproval({ requestId: request._id }) : { ok: false };
+    const financial = reval?.eligibility?.financial || null;
+    return res.json({
+      success: true,
+      data: {
+        id: String(request._id),
+        status: request.status,
+        destinationKey: request.destinationKey,
+        reasonCode: request.reasonCode,
+        reasonNote: request.reasonNote,
+        requestedAt: request.requestedAt,
+        booking: booking
+          ? {
+              id: String(booking._id),
+              checkIn: booking.checkIn,
+              checkOut: booking.checkOut,
+              status: booking.status,
+              guestName: `${booking.guestInfo?.firstName || ''} ${booking.guestInfo?.lastName || ''}`.trim(),
+              guestEmail: booking.guestInfo?.email || null
+            }
+          : null,
+        eligibility: reval?.eligibility
+          ? { eligible: reval.ok, reasons: reval.eligibility.blockingReasons || [] }
+          : { eligible: false, reasons: ['RESERVATION_NOT_FOUND'] },
+        recoverable: financial
+          ? {
+              newCreditCents: financial.newCreditCents || 0,
+              restorationCents: financial.restorationCents || 0,
+              totalRecoverableCents: financial.totalRecoverableCents || 0
+            }
+          : { newCreditCents: 0, restorationCents: 0, totalRecoverableCents: 0 }
+      }
+    });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+router.post('/credit-requests/:id/approve', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    const result = await approveReservationCreditRequest({
+      requestId: req.params.id,
+      ctx: {
+        actorId: req.user?.id || req.user?.email || 'ops',
+        user: req.user,
+        req,
+        reason: req.body?.reason || null
+      }
+    });
+    if (!result.ok) {
+      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : result.code === 'NOT_ELIGIBLE' ? 409 : 409;
+      return res.status(status).json({ success: false, code: result.code, reasons: result.reasons || [] });
+    }
+    return res.json({ success: true, data: { status: result.request?.status || 'approved' } });
+  } catch (error) {
+    if (error instanceof ReservationCreditApprovalError) {
+      return res.status(500).json({ success: false, code: error.code, message: error.message });
+    }
+    return handleDomainError(res, error);
+  }
+});
+
+router.post('/credit-requests/:id/deny', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    const result = await denyReservationCreditRequest({
+      requestId: req.params.id,
+      ctx: {
+        actorId: req.user?.id || req.user?.email || 'ops',
+        user: req.user,
+        req,
+        reason: req.body?.reason || null
+      }
+    });
+    if (!result.ok) {
+      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : 409;
+      return res.status(status).json({ success: false, code: result.code });
+    }
+    return res.json({ success: true, data: { status: result.request?.status || 'denied' } });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
 module.exports = router;
+
