@@ -10,6 +10,7 @@ const { buildIdempotencyKey, getRememberedResult, rememberResult } = require('..
 const { normalizeExclusiveDateRange, formatSofiaDateOnly } = require('../../../utils/dateTime');
 const { evaluateCabinConflicts, evaluateTargetConflicts } = require('./conflictService');
 const { createDomainError } = require('./errors');
+const { computeMaxCashRefundableCents } = require('./bookingRefundability');
 const { isFixtureCabinName } = require('../../../utils/fixtureExclusion');
 const {
   countBlockingBlocksForSingleCabin,
@@ -476,53 +477,6 @@ function parseResolveTargetOutcome(settlement) {
 
 function bookingHasRecordedCashPayment(booking) {
   return Number.isFinite(booking?.stripePaidAmountCents) && Number(booking.stripePaidAmountCents) > 0;
-}
-
-/**
- * SP7B: authoritative max cash refundable from card cash only.
- * StayCredit / accommodation voucher / other non-cash credits are never cash-convertible.
- * Prefer reject over silent clamp when amount exceeds the cap.
- */
-function computeMaxCashRefundableCents(booking) {
-  const cardPaid = Math.max(0, Math.trunc(Number(booking?.stripePaidAmountCents) || 0));
-  // Explicit non-cash provenance (must never inflate cash refundability).
-  const stayCreditApplied = Math.max(0, Math.trunc(Number(booking?.stayCreditAppliedCents) || 0));
-  const voucherApplied = Math.max(0, Math.trunc(Number(booking?.giftVoucherAppliedCents) || 0));
-  void stayCreditApplied;
-  void voucherApplied;
-
-  let alreadyRefunded = 0;
-  const cs = booking?.cancellationSettlement;
-  if (cs && typeof cs === 'object') {
-    if (String(cs.outcome) === 'cash_refunded') {
-      alreadyRefunded = Math.max(
-        0,
-        Math.trunc(
-          Number(cs.cashRefundEvidence?.amountCents ?? cs.cashRefundAmountCents) || 0
-        )
-      );
-    }
-  }
-
-  let maxFromCard = Math.max(0, cardPaid - alreadyRefunded);
-
-  // Respect frozen split entitlement when present (lower bound of card cash and policy cash).
-  if (cs?.splitSettlement && Number.isFinite(cs.splitSettlement.cashRefundCents)) {
-    const entitled = Math.max(0, Math.trunc(Number(cs.splitSettlement.cashRefundCents)));
-    const priorEvidence =
-      String(cs.outcome) === 'cash_refunded'
-        ? alreadyRefunded
-        : 0;
-    maxFromCard = Math.min(maxFromCard, Math.max(0, entitled - priorEvidence));
-  } else if (
-    cs &&
-    String(cs.outcome) === 'cash_refund_pending' &&
-    Number.isFinite(cs.cashRefundAmountCents)
-  ) {
-    maxFromCard = Math.min(maxFromCard, Math.max(0, Math.trunc(Number(cs.cashRefundAmountCents))));
-  }
-
-  return maxFromCard;
 }
 
 function assertCashRefundWithinAuthoritativeCap(amountCents, booking, { field = 'cashRefundAmountCents' } = {}) {
