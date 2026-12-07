@@ -16,12 +16,24 @@ function recipientFor(booking) {
   return booking?.guestInfo?.email ? String(booking.guestInfo.email).trim() : null;
 }
 
-async function sendCreditApprovalNotification({ booking, newCreditCents = 0, restorationCents = 0, compensationVoucherId = null } = {}) {
+async function sendCreditApprovalNotification({
+  booking,
+  newCreditCents = 0,
+  restorationCents = 0,
+  compensationVoucherCode = null,
+  restoredStayCreditCodes = [],
+  restoredVoucherCodes = []
+} = {}) {
   const to = recipientFor(booking);
   if (!to) return { success: false, reason: 'missing_recipient' };
   const lines = [];
-  if (newCreditCents > 0) lines.push(`New stay credit: €${euro(newCreditCents)}`);
+  if (newCreditCents > 0) {
+    lines.push(`New stay credit: €${euro(newCreditCents)}`);
+    if (compensationVoucherCode) lines.push(`Your credit code: ${String(compensationVoucherCode).toUpperCase()}`);
+  }
   if (restorationCents > 0) lines.push(`Restored credit: €${euro(restorationCents)}`);
+  for (const code of restoredStayCreditCodes || []) lines.push(`Restored stay credit code: ${String(code).toUpperCase()}`);
+  for (const code of restoredVoucherCodes || []) lines.push(`Restored gift voucher code: ${String(code).toUpperCase()}`);
   const total = Number(newCreditCents) + Number(restorationCents);
   const subject = 'Your stay has been converted into credit';
   const text = [
@@ -30,9 +42,9 @@ async function sendCreditApprovalNotification({ booking, newCreditCents = 0, res
     'Your reservation has been converted into credit as requested.',
     ...lines,
     `Total credit: €${euro(total)}`,
-    compensationVoucherId ? `Reference: ${String(compensationVoucherId)}` : null,
     '',
     'Any outstanding future payments on this reservation have been cancelled.',
+    'Use your credit code(s) above when booking your next stay.',
     'We look forward to welcoming you on a future stay.'
   ].filter(Boolean).join('\n');
   const html = `<div>${text.split('\n').map((l) => (l ? `<p>${l}</p>` : '')).join('')}</div>`;

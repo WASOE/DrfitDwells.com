@@ -88,7 +88,18 @@ const cancellationSettlementSchema = new mongoose.Schema(
     splitSettlement: {
       type: mongoose.Schema.Types.Mixed,
       default: undefined
-    }
+    },
+
+    /**
+     * Batch 3 durable evidence: this cancellation was executed by the
+     * management-approved credit-conversion flow (never client-controlled).
+     * Recovery requires this marker plus the exact approved amount before
+     * treating an existing cancellation as this execution's work.
+     */
+    internalCreditConversion: { type: Boolean, default: null },
+
+    /** Batch 3: outstanding installments voided by the conversion. */
+    voidedInstallmentIds: { type: [String], default: [] }
   },
   { _id: false }
 );

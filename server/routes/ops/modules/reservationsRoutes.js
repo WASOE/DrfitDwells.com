@@ -10,6 +10,7 @@ const {
   ReservationCreditApprovalError
 } = require('../../../services/creditRequests/reservationCreditApprovalService');
 const { revalidateForApproval } = require('../../../services/creditRequests/reservationCreditRequestService');
+const { recoverExpiredProcessing } = require('../../../services/creditRequests/reservationCreditRequestService');
 const {
   getReservationsWorkspaceReadModel,
   getReservationsExportRows,
@@ -676,28 +677,61 @@ function creditApprovalEnabled() {
   return featureFlags.isReservationCreditApprovalEnabled();
 }
 
+function mapCreditRequestListItem(r) {
+  const execution = r.execution && typeof r.execution === 'object' ? r.execution : null;
+  return {
+    id: String(r._id),
+    bookingId: String(r.bookingId),
+    destinationKey: r.destinationKey,
+    status: r.status,
+    requestedAt: r.requestedAt,
+    reasonCode: r.reasonCode,
+    reasonNote: r.reasonNote,
+    decidedAt: r.decidedAt || null,
+    decisionReason: r.decisionReason || null,
+    // Persisted approval amounts + execution state (recovery visibility).
+    approvedAmounts: execution?.approvedBreakdown
+      ? {
+          newCreditCents: Number(execution.approvedBreakdown.newCreditCents) || 0,
+          restorationCents: Number(execution.approvedBreakdown.restorationCents) || 0,
+          totalRecoverableCents: Number(execution.approvedBreakdown.totalRecoverableCents) || 0
+        }
+      : null,
+    executionPhase: execution?.phase || null,
+    blockedCode: execution?.blockedCode || null,
+    processing: {
+      owner: r.processingOwner || null,
+      claimedAt: r.processingClaimedAt || null,
+      leaseExpiresAt: r.processingLeaseExpiresAt || null,
+      fence: Number.isFinite(Number(r.processingFence)) ? Number(r.processingFence) : null
+    }
+  };
+}
+
 router.get('/credit-requests', async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
     if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
-    const status = typeof req.query.status === 'string' ? req.query.status : 'pending';
-    const filter = status === 'all' ? {} : { status };
-    const [items, pendingCount] = await Promise.all([
+    const status = typeof req.query.status === 'string' ? req.query.status : 'actionable';
+    const filter =
+      status === 'all'
+        ? {}
+        : status === 'actionable'
+          ? { status: { $in: ['pending', 'processing', 'needs_review'] } }
+          : { status };
+    const [items, pendingCount, processingCount, needsReviewCount] = await Promise.all([
       ReservationCreditRequest.find(filter).sort({ requestedAt: -1 }).limit(200).lean(),
-      ReservationCreditRequest.countDocuments({ status: { $in: ['pending', 'needs_review'] } })
+      ReservationCreditRequest.countDocuments({ status: 'pending' }),
+      ReservationCreditRequest.countDocuments({ status: 'processing' }),
+      ReservationCreditRequest.countDocuments({ status: 'needs_review' })
     ]);
     return res.json({
       success: true,
       data: {
         pendingCount,
-        items: items.map((r) => ({
-          id: String(r._id),
-          bookingId: String(r.bookingId),
-          destinationKey: r.destinationKey,
-          status: r.status,
-          requestedAt: r.requestedAt,
-          reasonCode: r.reasonCode
-        }))
+        processingCount,
+        needsReviewCount,
+        items: items.map(mapCreditRequestListItem)
       }
     });
   } catch (error) {
@@ -716,6 +750,7 @@ router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
       .lean();
     const reval = booking ? await revalidateForApproval({ requestId: request._id }) : { ok: false };
     const financial = reval?.eligibility?.financial || null;
+    const execution = request.execution && typeof request.execution === 'object' ? request.execution : null;
     return res.json({
       success: true,
       data: {
@@ -744,9 +779,66 @@ router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
               restorationCents: financial.restorationCents || 0,
               totalRecoverableCents: financial.totalRecoverableCents || 0
             }
-          : { newCreditCents: 0, restorationCents: 0, totalRecoverableCents: 0 }
+          : { newCreditCents: 0, restorationCents: 0, totalRecoverableCents: 0 },
+        // Persisted approval decision + durable execution state.
+        approvedAmounts: execution?.approvedBreakdown
+          ? {
+              newCreditCents: Number(execution.approvedBreakdown.newCreditCents) || 0,
+              restorationCents: Number(execution.approvedBreakdown.restorationCents) || 0,
+              totalRecoverableCents: Number(execution.approvedBreakdown.totalRecoverableCents) || 0
+            }
+          : null,
+        execution: execution
+          ? {
+              phase: execution.phase || null,
+              blockedCode: execution.blockedCode || null,
+              blockedAt: execution.blockedAt || null,
+              cancelledAt: execution.cancelledAt || null,
+              settlementOutcome: execution.settlementOutcome || null,
+              compensationVoucherCode: execution.compensationVoucherCode || null,
+              voidedInstallmentIds: execution.voidedInstallmentIds || [],
+              restoration: execution.restoration || null,
+              notification: execution.notification
+                ? {
+                    status: execution.notification.status || null,
+                    sentAt: execution.notification.sentAt || null
+                  }
+                : null
+            }
+          : null,
+        processing: {
+          owner: request.processingOwner || null,
+          claimedAt: request.processingClaimedAt || null,
+          leaseExpiresAt: request.processingLeaseExpiresAt || null,
+          fence: Number.isFinite(Number(request.processingFence)) ? Number(request.processingFence) : null
+        }
       }
     });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+router.post('/credit-requests/:id/recover', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    // Explicit recovery action for a processing request whose worker crashed:
+    // only an EXPIRED lease can be taken over, with a fresh fence.
+    const recovered = await recoverExpiredProcessing({
+      requestId: req.params.id,
+      owner: req.user?.id || req.user?.email || 'ops',
+      now: new Date()
+    });
+    const entry = recovered.find((item) => String(item.requestId) === req.params.id);
+    if (!entry) {
+      return res.status(409).json({
+        success: false,
+        code: 'LEASE_ACTIVE',
+        message: 'Processing lease is still active; wait for it to expire before recovering.'
+      });
+    }
+    return res.json({ success: true, data: { status: 'processing', fence: entry.fence } });
   } catch (error) {
     return handleDomainError(res, error);
   }
@@ -766,13 +858,13 @@ router.post('/credit-requests/:id/approve', validateId('id'), async (req, res) =
       }
     });
     if (!result.ok) {
-      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : result.code === 'NOT_ELIGIBLE' ? 409 : 409;
+      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : 409;
       return res.status(status).json({ success: false, code: result.code, reasons: result.reasons || [] });
     }
     return res.json({ success: true, data: { status: result.request?.status || 'approved' } });
   } catch (error) {
     if (error instanceof ReservationCreditApprovalError) {
-      return res.status(500).json({ success: false, code: error.code, message: error.message });
+      return res.status(409).json({ success: false, code: error.code, message: error.message });
     }
     return handleDomainError(res, error);
   }

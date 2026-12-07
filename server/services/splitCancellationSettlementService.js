@@ -527,15 +527,68 @@ async function voidOutstandingInstallmentsForCreditConversion({
   const stripeClient = getStripe(stripe);
   const installments = await BookingInstallmentModel.find({ bookingId }).sort({ sequence: 1 });
   const voided = [];
+
+  const reconcileConcurrentPayment = async (installment, invoiceStatus = null) => {
+    // An installment was paid concurrently with the conversion. Record the
+    // payment evidence on the installment (Stripe is the authority), reconcile
+    // the booking's settled-cash figure from the installment records so a
+    // retry sees the updated financial state, then fail closed for
+    // re-evaluation.
+    await BookingInstallmentModel.updateOne(
+      { _id: installment._id, status: { $nin: ['paid'] } },
+      { $set: { status: 'paid', ...(invoiceStatus ? { stripeInvoiceStatus: invoiceStatus } : {}) } }
+    );
+    const { recomputeBookingSettlementFromInstallments } = require('./bookingInstallmentSettlementService');
+    await recomputeBookingSettlementFromInstallments({ bookingId });
+    throw new SplitCancellationSettlementError(
+      'CONCURRENT_INSTALLMENT_PAYMENT',
+      `Installment ${installment.sequence} was paid concurrently; conversion must be re-evaluated`,
+      { bookingId: String(bookingId), installmentId: String(installment._id), sequence: installment.sequence }
+    );
+  };
+
   for (const inst of installments) {
     if (inst.status === 'paid') continue;
     if (['voided', 'cancelled', 'waived'].includes(String(inst.status))) continue;
-    const neut = await neutralizeStripeInvoice({
-      installment: inst,
-      stripe: stripeClient,
-      BookingInstallmentModel
-    });
-    await BookingInstallmentModel.updateOne(
+
+    // An installment with a real Stripe invoice requires a working client and
+    // a successful neutralization; without an invoice there is nothing to void.
+    const hasInvoice = Boolean(inst.stripeInvoiceId);
+    if (hasInvoice && !stripeClient?.invoices) {
+      throw new SplitCancellationSettlementError(
+        'INVOICE_NEUTRALIZATION_FAILED',
+        `Installment ${inst.sequence} has a Stripe invoice but no Stripe client is available`,
+        { bookingId: String(bookingId), installmentId: String(inst._id), sequence: inst.sequence, reason: 'stripe_client_unavailable' }
+      );
+    }
+    const neut = hasInvoice
+      ? await neutralizeStripeInvoice({
+          installment: inst,
+          stripe: stripeClient,
+          BookingInstallmentModel
+        })
+      : { neutralized: true, reason: 'no_invoice' };
+
+    if (neut?.neutralized !== true && neut?.reason !== 'no_invoice') {
+      if (neut?.reason === 'paid_untouched') {
+        // Concurrent payment on the Stripe invoice: reconcile and fail closed.
+        await reconcileConcurrentPayment(inst, 'paid');
+      }
+      // Unsuccessful neutralization fails closed. The installment is NOT
+      // marked voided locally and the conversion must not complete.
+      throw new SplitCancellationSettlementError(
+        'INVOICE_NEUTRALIZATION_FAILED',
+        `Stripe invoice for installment ${inst.sequence} could not be neutralized (${neut?.reason || 'unknown'})`,
+        {
+          bookingId: String(bookingId),
+          installmentId: String(inst._id),
+          sequence: inst.sequence,
+          reason: neut?.reason || 'unknown'
+        }
+      );
+    }
+
+    const marked = await BookingInstallmentModel.updateOne(
       { _id: inst._id, status: { $nin: ['paid'] } },
       {
         $set: {
@@ -546,9 +599,12 @@ async function voidOutstandingInstallmentsForCreditConversion({
         }
       }
     );
+    if (marked.matchedCount === 0) {
+      // The installment became paid concurrently with the local void.
+      await reconcileConcurrentPayment(inst);
+    }
     voided.push(String(inst._id));
     void now;
-    void neut;
   }
   return { voidedInstallmentIds: voided };
 }
