@@ -217,10 +217,30 @@ async function getReservationDetailReadModel(reservationId) {
   const exportSafety = resolveBookingExportSafety(booking, paidSet);
   const outboundIcsEligible = isBookingEligibleForPublicIcs(booking, paidSet, strictIcs);
 
+  // Authoritative paid amount for OPS (so cancel/refund decisions don't require
+  // manually reconstructing what the guest actually paid).
+  const installmentsPaidCents = (installments || [])
+    .filter((row) => row.status === 'paid')
+    .reduce((sum, row) => sum + (Number(row.amountCents) || 0), 0);
+  const paidCents = (installments && installments.length > 0)
+    ? installmentsPaidCents
+    : (Number(booking.stripePaidAmountCents) || 0);
+  const totalCents =
+    Number(booking.totalValueCents) ||
+    Math.round(Number(booking.totalPrice || 0) * 100);
+  const financialSummary = {
+    currency: 'EUR',
+    totalCents,
+    paidCents,
+    remainingCents: Math.max(0, totalCents - paidCents),
+    hasInstallments: Boolean(installments && installments.length > 0)
+  };
+
   return {
     reservation: mapped,
     cabinSummary,
     stayPropertyKind,
+    financialSummary,
     cleaningNotes: booking.cleaningNotes || null,
     cancellationSettlement: mapCancellationSettlementForOps(booking),
     splitPayment: mapSplitPaymentPanel(booking, installments, stayCredits),

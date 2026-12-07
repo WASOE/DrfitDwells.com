@@ -111,6 +111,21 @@ function eurosToCreditCents(eurosInput) {
   return Math.round(euros * 100);
 }
 
+/** Authoritative paid amount the guest delivered (server-computed), in cents. */
+function getPaidCents(data) {
+  const fromFinancial = Number(data?.financialSummary?.paidCents);
+  if (Number.isFinite(fromFinancial) && fromFinancial >= 0) return fromFinancial;
+  const fromSplit = Number(data?.splitPayment?.paidCents);
+  if (Number.isFinite(fromSplit) && fromSplit >= 0) return fromSplit;
+  return 0;
+}
+
+/** Paid amount formatted for a EUR input field ('' when nothing paid). */
+function paidEurosInput(data) {
+  const cents = getPaidCents(data);
+  return cents > 0 ? (cents / 100).toFixed(2) : '';
+}
+
 const TEMPLATE_LABELS = {
   booking_received: 'Booking received email',
   booking_confirmed: 'Booking confirmation email',
@@ -1207,6 +1222,11 @@ export default function OpsReservationDetail() {
             ) : null}
             <dl className="ops-rd-facts">
               <Fact label="Outcome">{displayedSettlementOutcome}</Fact>
+              {getPaidCents(data) > 0 ? (
+                <Fact label="Guest paid" numeric>
+                  {formatMoneyFromCents(getPaidCents(data), 'EUR')}
+                </Fact>
+              ) : null}
               {cancellationSettlement?.creditAmountCents != null ? (
                 <Fact label="Stay credit amount" numeric>
                   {formatMoneyFromCents(cancellationSettlement.creditAmountCents, 'EUR')}
@@ -2157,10 +2177,15 @@ export default function OpsReservationDetail() {
                         ...prev,
                         outcome: option.value,
                         creditAmountEuros:
-                          option.value === 'credits_issued' ? prev.creditAmountEuros : '',
+                          option.value === 'credits_issued'
+                            ? (prev.creditAmountEuros || paidEurosInput(data))
+                            : '',
                         cashRefund:
                           option.value === 'cash_refund_pending' || option.value === 'cash_refunded'
-                            ? prev.cashRefund
+                            ? {
+                                ...prev.cashRefund,
+                                amountEuros: prev.cashRefund.amountEuros || paidEurosInput(data)
+                              }
                             : { ...EMPTY_CASH_REFUND_FORM }
                       }))
                     }
@@ -2183,6 +2208,11 @@ export default function OpsReservationDetail() {
                   placeholder="e.g. 120"
                 />
                 <p className="ops-rd-note">Minimum €100. Amount is issued immediately.</p>
+                {getPaidCents(data) > 0 ? (
+                  <p className="ops-rd-note" data-testid="cancel-paid-amount">
+                    Guest paid {formatMoneyFromCents(getPaidCents(data), 'EUR')} — prefilled above.
+                  </p>
+                ) : null}
               </div>
             ) : null}
             {cancelForm.outcome === 'cash_refund_pending' ? (
@@ -2360,10 +2390,15 @@ export default function OpsReservationDetail() {
                           ...prev,
                           outcome: option.value,
                           creditAmountEuros:
-                            option.value === 'credits_issued' ? prev.creditAmountEuros : '',
+                            option.value === 'credits_issued'
+                              ? (prev.creditAmountEuros || paidEurosInput(data))
+                              : '',
                           cashRefund:
                             option.value === 'cash_refund_pending' || option.value === 'cash_refunded'
-                              ? prev.cashRefund
+                              ? {
+                                  ...prev.cashRefund,
+                                  amountEuros: prev.cashRefund.amountEuros || paidEurosInput(data)
+                                }
                               : { ...EMPTY_CASH_REFUND_FORM }
                         }))
                       }
@@ -2387,6 +2422,11 @@ export default function OpsReservationDetail() {
                   placeholder="e.g. 120"
                 />
                 <p className="ops-rd-note">Minimum €100. Amount is issued immediately.</p>
+                {getPaidCents(data) > 0 ? (
+                  <p className="ops-rd-note" data-testid="resolve-paid-amount">
+                    Guest paid {formatMoneyFromCents(getPaidCents(data), 'EUR')} — prefilled above.
+                  </p>
+                ) : null}
               </div>
             ) : null}
             {resolveModalMode === 'settlement' && resolveForm.outcome === 'cash_refund_pending' ? (
