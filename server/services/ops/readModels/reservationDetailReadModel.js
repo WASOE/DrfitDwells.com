@@ -21,6 +21,10 @@ const {
   resolvePropertyKindFromCabinTypeDoc
 } = require('../../messaging/propertyKindResolver');
 const { resolveCabinSummary } = require('./reservationsReadModel');
+const {
+  computeMaxCashRefundableCents,
+  computePreviouslyRefundedCents
+} = require('../domain/bookingRefundability');
 
 async function resolveStayPropertyKindForBooking(booking) {
   try {
@@ -217,10 +221,73 @@ async function getReservationDetailReadModel(reservationId) {
   const exportSafety = resolveBookingExportSafety(booking, paidSet);
   const outboundIcsEligible = isBookingEligibleForPublicIcs(booking, paidSet, strictIcs);
 
+  // Authoritative financial summary for OPS settlement decisions. Reuses the
+  // same refundability math the write path enforces (single source of truth),
+  // so what OPS sees is exactly what the backend will accept.
+  //
+  // Evidence tiers:
+  //  - "missing"     -> no recorded card payment figure at all (null/undefined)
+  //  - "zero"        -> a card figure exists and is exactly 0
+  //  - "confirmed"   -> a positive card figure, consistent across records
+  //  - "discrepant"  -> split paid-installment sum disagrees with stripePaidAmountCents
+  const hasInstallments = Boolean(installments && installments.length > 0);
+  const stripePaidRaw = booking.stripePaidAmountCents;
+  const stripeMissing = stripePaidRaw === null || stripePaidRaw === undefined;
+  const stripePaidCents = Math.max(0, Math.trunc(Number(stripePaidRaw) || 0));
+  const installmentPaidCents = hasInstallments
+    ? (installments || [])
+        .filter((row) => String(row.status) === 'paid')
+        .reduce((sum, row) => sum + Math.trunc(Number(row.amountCents) || 0), 0)
+    : null;
+
+  let cashPaidEvidence;
+  if (hasInstallments) {
+    cashPaidEvidence =
+      installmentPaidCents !== stripePaidCents
+        ? 'discrepant'
+        : installmentPaidCents === 0
+          ? 'zero'
+          : 'confirmed';
+  } else if (stripeMissing) {
+    cashPaidEvidence = 'missing';
+  } else {
+    cashPaidEvidence = stripePaidCents === 0 ? 'zero' : 'confirmed';
+  }
+
+  const originalCashPaidCents = stripePaidCents;
+  const nonCashCoverageCents =
+    Math.max(0, Math.trunc(Number(booking.giftVoucherAppliedCents) || 0)) +
+    Math.max(0, Math.trunc(Number(booking.stayCreditAppliedCents) || 0));
+  const previouslyRefundedCents = computePreviouslyRefundedCents(booking);
+  const maxRefundableCashCents = computeMaxCashRefundableCents(booking);
+  const totalCents =
+    Number(booking.totalValueCents) ||
+    Math.round(Number(booking.totalPrice || 0) * 100);
+
+  // True when the backend caps refundable cash below the remaining card balance
+  // (split entitlement or an already-recorded pending refund overrides a manual entry).
+  const unCappedRefundableCents = Math.max(0, originalCashPaidCents - previouslyRefundedCents);
+  const refundableCashCappedByPolicy = maxRefundableCashCents < unCappedRefundableCents;
+
+  const financialSummary = {
+    currency: 'EUR',
+    totalCents,
+    originalCashPaidCents,
+    nonCashCoverageCents,
+    previouslyRefundedCents,
+    maxRefundableCashCents,
+    hasInstallments,
+    isSplitPayment: Boolean(booking.chosenPaymentScheduleSnapshot) || hasInstallments,
+    cashPaidEvidence,
+    installmentPaidCents,
+    refundableCashCappedByPolicy
+  };
+
   return {
     reservation: mapped,
     cabinSummary,
     stayPropertyKind,
+    financialSummary,
     cleaningNotes: booking.cleaningNotes || null,
     cancellationSettlement: mapCancellationSettlementForOps(booking),
     splitPayment: mapSplitPaymentPanel(booking, installments, stayCredits),
