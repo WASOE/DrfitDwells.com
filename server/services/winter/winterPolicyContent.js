@@ -16,7 +16,7 @@ const SHARED_WINTER_TERMS = Object.freeze({
   nonQualifying: 'Disclosed winter conditions form part of the winter accommodation experience and do not, in themselves, constitute grounds for additional refunds or compensation where the agreed accommodation remains deliverable.',
   weather: 'Drift & Dwells reserves the right to postpone or reschedule reservations when weather, accessibility or environmental conditions make hosting or travelling unsuitable or unsafe.',
   weatherResolution: 'Where postponement is necessary, alternative dates or stay credit representing eligible settled payments will be offered without an administration fee.',
-  credit: 'Guests who prefer not to proceed with their winter stay may request conversion of their reservation into stay credit before scheduled check-in. Requests are subject to approval by Drift & Dwells. An approved conversion represents eligible settled payments without an administration fee. Submitting a request does not cancel the reservation or modify existing payment obligations.',
+  credit: 'Guests who prefer not to proceed with their winter stay may request conversion of their reservation into stay credit before scheduled check-in. Requests are subject to approval by Drift & Dwells. An approved conversion represents 100% of eligible settled payments without an administration fee. Submitting a request does not cancel the reservation or modify existing payment obligations.',
   rights: 'Mandatory consumer rights and applicable booking-platform conditions remain unaffected.',
   creditUse: 'Stay credit may be used towards a future Drift & Dwells reservation, subject to availability.'
 });
@@ -125,14 +125,16 @@ function buildWinterPolicyV3Document() {
     version: 3,
     status: 'draft',
     policyType: 'normal_stay',
-    correctionWindowHours: 48,
-    correctionWindowMinDaysBeforeArrival: 14,
+    // V3 retains the ordinary v2 cancellation mechanics. The sole voluntary
+    // cancellation exception is the winter stay-credit rule below.
+    correctionWindowHours: 0,
+    correctionWindowMinDaysBeforeArrival: 0,
     refundTiers: [
       { minDaysBeforeArrival: 30, maxDaysBeforeArrival: null, refundPercent: 100 },
       { minDaysBeforeArrival: 14, maxDaysBeforeArrival: 29, refundPercent: 50 },
       { minDaysBeforeArrival: 0, maxDaysBeforeArrival: 13, refundPercent: 0 }
     ],
-    cashRefundAdminFeeCents: 0,
+    cashRefundAdminFeeCents: 1500,
     bookingCreditRules: {
       enabled: true,
       minDaysBeforeArrival: 0,
@@ -143,18 +145,18 @@ function buildWinterPolicyV3Document() {
     noShowRefundPercent: 0,
     earlyDepartureRefundPercent: 0,
     dateTransferRules: {
-      enabled: true,
-      maxTransfers: 1,
-      minDaysBeforeArrival: 14,
+      enabled: false,
+      maxTransfers: 0,
+      minDaysBeforeArrival: null,
       compatibleRatePlanCodes: [],
       subjectToAvailability: true,
       higherPriceDifferencePayable: true,
       replacementBecomesNonRefundable: true
     },
     nameTransferRules: {
-      enabled: true,
-      maxTransfers: 1,
-      minDaysBeforeArrival: 14,
+      enabled: false,
+      maxTransfers: 0,
+      minDaysBeforeArrival: null,
       free: true,
       identityOnly: true
     },

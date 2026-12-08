@@ -1,8 +1,8 @@
 # Winter Operations — Production Activation Prerequisites
 
-Batch 1B is merged (`ae4e6fb`) but **winter operations are inactive and must not
-be activated or deployed** until every prerequisite below is satisfied and
-independently signed off.
+Winter operations remain inactive until every prerequisite below is satisfied.
+The policy content and destination disclosures received business approval on
+8 December 2026; production activation remains a separate guarded operation.
 
 Winter is disabled by default (`WINTER_OPERATIONS_ENABLED` unset/`0`). The winter
 configuration (`WinterOperationsConfig`) and cancellation policy
@@ -20,15 +20,17 @@ winter configuration affects seasonal policy only — it never suspends hosting.
    - Verify `canUseMongoTransactions()` returns `true` in the target environment.
 
 2. **Final EN/BG policy documents without draft notices**
-   - Replace the current drafts at
+   - Publish the approved documents at
      `/legal/cancellation-policy-2026-12-01-v3.pdf` and
-     `/legal/cancellation-policy-2026-12-01-v3.bg.pdf` with final, legally
-     reviewed versions that **remove the "Draft pending legal approval"** (EN) /
-     "Чернова, очакваща правно одобрение" (BG) wording.
+     `/legal/cancellation-policy-2026-12-01-v3.bg.pdf`. They must not contain
+     "Draft pending legal approval" (EN) or "Чернова, очакваща правно
+     одобрение" (BG).
    - The published document URL for version 3 must not change
      (`services/cancellationPolicyDocumentResolver.js`).
 
 3. **Explicit legal approval**
+   - The approved scope and exact authorization are recorded in
+     `BUSINESS_APPROVAL_2026-12-08.md`.
    - Set the winter policy `normal-stay-standard@3` to `legalReviewStatus:
      "approved"` with complete `legalApprovalMetadata` (`reviewedAt`,
      `reviewedBy`).

@@ -66,7 +66,9 @@ resolves URLs through it. Published URLs never change for a given version.
 
 `normal-stay-standard@3` is the winter policy (shared winter terms + a distinct
 weather-postponement rule that is **not** organizer service-failure semantics).
-It remains a **draft** pending legal approval.
+Its content and EN/BG documents were approved on 8 December 2026. Database
+records are still created as drafts and require explicit approval metadata plus
+the guarded production activation procedure.
 
 ## Configuration activation integrity
 
@@ -151,7 +153,8 @@ later configuration or feature-flag changes between checkout and finalization.
 
 - `WINTER_OPERATIONS_ENABLED` defaults **off**.
 - Configs and policy v3 are created as **drafts** by scripts (dry-run by
-  default; `--apply` required; activation requires `legalReviewStatus: approved`).
+  default; `--apply` required; activation requires the recorded 8 December 2026
+  approval metadata and `legalReviewStatus: approved`).
 - No production mutation, deployment or policy activation occurs in this batch.
 - Production activation prerequisites (transactions, final EN/BG documents,
   explicit legal approval, verified document accessibility) are recorded in
