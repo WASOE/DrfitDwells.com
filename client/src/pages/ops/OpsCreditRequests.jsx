@@ -218,7 +218,11 @@ export default function OpsCreditRequests() {
               <p className="mt-1 text-sm text-stone-900">
                 {selected.execution.notification.status === 'sent'
                   ? `Sent ${fmtDate(selected.execution.notification.sentAt)}`
-                  : 'Pending (recoverable)'}
+                  : selected.execution.notification.status === 'ambiguous'
+                    ? 'Ambiguous delivery — manual review required (not auto-resent)'
+                    : selected.execution.notification.status === 'sending'
+                      ? 'Sending…'
+                      : 'Pending (recoverable)'}
               </p>
             </div>
           )}

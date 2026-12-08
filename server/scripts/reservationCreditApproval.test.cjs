@@ -420,28 +420,23 @@ test('crash after restoration (before cancellation): cumulative restoration is p
   assert.equal(cancelled.status, 'cancelled');
 });
 
-test('crash after cancellation (before finalize): durable evidence completes the run', async () => {
+test('crash after cancellation (before finalize): real execution evidence completes the run', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const booking = await makeBooking({ cabinId: cabin._id });
   const request = await createPendingRequest(booking);
-  // The crashed run already executed THIS exact execution's canonical
-  // cancellation: marker + amount + the exact executionId on the settlement.
-  const executionId = ReservationCreditRequest.generateExecutionId(request._id);
-  await Booking.updateOne(
-    { _id: booking._id },
-    {
-      $set: {
-        status: 'cancelled',
-        cancellationSettlement: {
-          outcome: 'credits_issued',
-          internalCreditConversion: true,
-          executionId,
-          creditAmountCents: 20000,
-          compensationVoucherCode: 'DDC-SETTLED-1'
-        }
-      }
-    }
-  );
+
+  // Execute the REAL canonical cancellation via the orchestrator. The booking
+  // now carries a real settlement with a real executionId and credit code.
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+  const settled = await Booking.findById(booking._id).lean();
+  assert.equal(settled.status, 'cancelled');
+  const executionId = settled.cancellationSettlement?.executionId;
+  assert.ok(executionId);
+
+  // Simulate a crash BEFORE finalize: rewind only the REQUEST's processing
+  // state (expired lease) while keeping the real financial execution intact.
+  const emailsBeforeRetry = sentEmails.length;
   await simulateCrashedWorker(request._id, {
     phase: 'settled',
     approvedBreakdown: {
@@ -455,24 +450,25 @@ test('crash after cancellation (before finalize): durable evidence completes the
         confirmedRefundCents: 0,
         priorIssuanceCents: 0
       }
-    },
-    settlementOutcome: 'credits_issued'
+    }
   });
 
-  const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
-  assert.equal(result.ok, true, JSON.stringify(result.code));
+  const second = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(second.ok, true, JSON.stringify(second.code));
 
   const refreshed = await ReservationCreditRequest.findById(request._id).lean();
   assert.equal(refreshed.status, 'approved');
   const bookingAfter = await Booking.findById(booking._id).lean();
-  assert.equal(bookingAfter.status, 'cancelled');
   assert.equal(bookingAfter.cancellationSettlement?.creditAmountCents, 20000);
   assert.equal(String(bookingAfter.cancellationSettlement?.executionId), String(executionId));
 
-  // The usable credit code was recovered from durable settlement evidence.
-  const emails = sentEmails.filter((m) => m.trigger === 'reservation_credit_approved');
-  assert.equal(emails.length, 1);
-  assert.ok((emails[0].text || '').includes('DDC-SETTLED-1'));
+  // No second voucher was issued, and the code recovered from the real
+  // settlement evidence is exactly what the guest receives.
+  const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issued.length, 1);
+  const recoveredEmails = sentEmails.slice(emailsBeforeRetry).filter((m) => m.trigger === 'reservation_credit_approved');
+  assert.equal(recoveredEmails.length, 1);
+  assert.ok((recoveredEmails[0].text || '').includes(String(issued[0].code).toUpperCase()));
 });
 
 test('a cancellation from ANOTHER flow is never claimed as this execution (fails closed)', async () => {
@@ -768,52 +764,40 @@ test('credit below the €100 minimum is parked for review before any mutation',
 // Durable notification + audit recovery (correction 6)
 // ---------------------------------------------------------------------------
 
-test('crash after finalize (before notification): recovery sends the email once with the code', async () => {
+test('crash after finalize (before notification): real settlement evidence recovers the code once', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const booking = await makeBooking({ cabinId: cabin._id });
-  // The prior run finalized approval but crashed before the notification.
-  await Booking.updateOne(
-    { _id: booking._id },
-    {
-      $set: {
-        status: 'cancelled',
-        cancellationSettlement: {
-          outcome: 'credits_issued',
-          internalCreditConversion: true,
-          creditAmountCents: 20000
-        }
-      }
-    }
+  const request = await createPendingRequest(booking);
+
+  // Real approval: real cancellation, real issued code, notification sent.
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+  const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issued.length, 1);
+
+  // Simulate a crash AFTER finalize but BEFORE the send was recorded: rewind
+  // only the durable notification marker to pending.
+  await ReservationCreditRequest.updateOne(
+    { _id: request._id },
+    { $set: { 'execution.notification.status': 'pending' } }
   );
-  const request = await createPendingRequest(booking, {
-    status: 'approved',
-    decidedAt: new Date(),
-    openSlot: null
-  });
-  request.execution = {
-    executionId: ReservationCreditRequest.generateExecutionId(request._id),
-    phase: 'settled',
-    approvedBreakdown: { newCreditCents: 20000, restorationCents: 0, totalRecoverableCents: 20000 },
-    compensationVoucherCode: 'DDC-RECOVER-1',
-    notification: { status: 'pending', attemptAt: new Date() }
-  };
-  request.markModified('execution');
-  await request.save();
+  const emailsBefore = sentEmails.length;
 
-  const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
-  assert.equal(result.ok, true);
-  assert.equal(result.alreadyApproved, true);
+  const second = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(second.ok, true);
+  assert.equal(second.alreadyApproved, true);
 
-  // The durable notification was recovered exactly once, with the usable code.
-  const emails = sentEmails.filter((m) => m.trigger === 'reservation_credit_approved');
-  assert.equal(emails.length, 1);
-  assert.ok((emails[0].text || '').includes('DDC-RECOVER-1'));
+  // Exactly one new email, containing the REAL code recovered from the real
+  // settlement evidence (not a hard-coded test value).
+  const recovered = sentEmails.slice(emailsBefore).filter((m) => m.trigger === 'reservation_credit_approved');
+  assert.equal(recovered.length, 1);
+  assert.ok((recovered[0].text || '').includes(String(issued[0].code).toUpperCase()));
   const refreshed = await ReservationCreditRequest.findById(request._id).lean();
   assert.equal(refreshed.execution.notification.status, 'sent');
 
   // A further retry neither resends nor re-projects.
   await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
-  assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 1);
+  assert.equal(sentEmails.length, emailsBefore + 1);
 });
 
 test('audit projection is idempotent across reruns and recovers on the approved path', async () => {
@@ -931,52 +915,40 @@ test('concurrent payment after the decision: recovery reconciles forward, never 
   assert.equal(refreshed.execution.approvedBreakdown.newCreditCents, 30000);
 });
 
-test('stale approved amounts fail closed when the settlement was already executed', async () => {
+test('own executed work is never invalidated or re-executed by an EXTERNAL payment (real execution)', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
-  const booking = await makeBooking({ cabinId: cabin._id, stripePaidAmountCents: 30000 });
+  const booking = await makeBooking({ cabinId: cabin._id });
   const request = await createPendingRequest(booking);
-  const executionId = ReservationCreditRequest.generateExecutionId(request._id);
-  // This execution already cancelled with €200, but €300 is settled now.
-  await Booking.updateOne(
-    { _id: booking._id },
-    {
-      $set: {
-        status: 'cancelled',
-        cancellationSettlement: {
-          outcome: 'credits_issued',
-          internalCreditConversion: true,
-          executionId,
-          creditAmountCents: 20000
-        }
-      }
-    }
-  );
-  await simulateCrashedWorker(request._id, {
-    phase: 'settled',
-    approvedBreakdown: {
-      newCreditCents: 20000,
-      restorationCents: 0,
-      totalRecoverableCents: 20000,
-      financialFingerprint: {
-        settledCashCents: 20000,
-        redeemedVoucherCents: 0,
-        redeemedStayCreditCents: 0,
-        confirmedRefundCents: 0,
-        priorIssuanceCents: 0
-      }
-    }
-  });
 
-  const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, 'STALE_APPROVAL_AMOUNT_CHANGED');
-  assert.equal(result.status, 'needs_review');
-  const refreshed = await ReservationCreditRequest.findById(request._id).lean();
-  assert.equal(refreshed.status, 'needs_review');
-  assert.equal(refreshed.execution.blockedCode, 'STALE_APPROVAL_AMOUNT_CHANGED');
-  // No new credit issued on top of the stale decision.
-  const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
-  assert.equal(issued.length, 0);
+  // Execute the REAL conversion: real canonical cancellation, real settlement
+  // with a real executionId, real issued credit code.
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+  const settled = await Booking.findById(booking._id).lean();
+  assert.equal(settled.status, 'cancelled');
+  const executionId = settled.cancellationSettlement?.executionId;
+  assert.ok(executionId, 'real settlement carries a real executionId');
+  const issuedBefore = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issuedBefore.length, 1);
+
+  // An EXTERNAL financial change happens AFTER the conversion (not this
+  // execution's own effect): the guest pays more.
+  await Booking.updateOne({ _id: booking._id }, { $set: { stripePaidAmountCents: 45000 } });
+
+  // Recovery distinguishes my own executed effects from the external change:
+  // it completes idempotently instead of failing closed or re-executing.
+  const second = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(second.ok, true, JSON.stringify(second.code));
+  assert.equal(second.alreadyApproved, true);
+
+  // No second cancellation and no second voucher was issued.
+  const issuedAfter = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issuedAfter.length, 1);
+  const bookingAfter = await Booking.findById(booking._id).lean();
+  assert.equal(bookingAfter.cancellationSettlement?.creditAmountCents, 20000);
+  assert.equal(String(bookingAfter.cancellationSettlement?.executionId), String(executionId));
+  // Exactly one notification across both runs.
+  assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 1);
 });
 
 test('restored vouchers are left REDEEMABLE (status + positive balance)', async () => {
@@ -1180,46 +1152,33 @@ test('sendEmail returning success:false is never marked SENT and recovers later'
 test('notification delivery is deduplicated across concurrent recovery runs', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const booking = await makeBooking({ cabinId: cabin._id });
-  await Booking.updateOne(
-    { _id: booking._id },
-    {
-      $set: {
-        status: 'cancelled',
-        cancellationSettlement: {
-          outcome: 'credits_issued',
-          internalCreditConversion: true,
-          creditAmountCents: 20000,
-          compensationVoucherCode: 'DDC-DEDUPE-1'
-        }
-      }
-    }
-  );
-  const request = await createPendingRequest(booking, {
-    status: 'approved',
-    decidedAt: new Date(),
-    openSlot: null
-  });
-  request.execution = {
-    executionId: ReservationCreditRequest.generateExecutionId(request._id),
-    phase: 'settled',
-    approvedBreakdown: { newCreditCents: 20000, restorationCents: 0, totalRecoverableCents: 20000 },
-    compensationVoucherCode: 'DDC-DEDUPE-1',
-    notification: { status: 'pending', attemptAt: new Date() }
-  };
-  request.markModified('execution');
-  await request.save();
+  const request = await createPendingRequest(booking);
 
-  // Two recovery runs race for the same unsent notification.
+  // Real approval produces a real settlement with a real credit code.
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+  const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issued.length, 1);
+
+  // Rewind the durable notification marker to pending (unsent), then race two
+  // recovery runs for the same notification.
+  await ReservationCreditRequest.updateOne(
+    { _id: request._id },
+    { $set: { 'execution.notification.status': 'pending' } }
+  );
+  const emailsBefore = sentEmails.length;
+
   await Promise.allSettled([
     approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-a' } }),
     approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-b' } })
   ]);
 
   // The atomic send-claim lets exactly one run deliver.
-  assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 1);
+  const newEmails = sentEmails.slice(emailsBefore).filter((m) => m.trigger === 'reservation_credit_approved');
+  assert.equal(newEmails.length, 1);
   const refreshed = await ReservationCreditRequest.findById(request._id).lean();
   assert.equal(refreshed.execution.notification.status, 'sent');
-  assert.ok((sentEmails[0].text || '').includes('DDC-DEDUPE-1'));
+  assert.ok((newEmails[0].text || '').includes(String(issued[0].code).toUpperCase()));
 });
 
 test('the OPS recovery endpoint EXECUTES recovery (not merely lease acquisition)', async () => {
@@ -1258,4 +1217,172 @@ test('the OPS recovery endpoint EXECUTES recovery (not merely lease acquisition)
   const refreshed = await ReservationCreditRequest.findById(creditRequest._id).lean();
   assert.equal(refreshed.status, 'approved');
   assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Architectural guarantees (PR #90 third review)
+// ---------------------------------------------------------------------------
+
+test('a FAILED conversion never leaves restored value spendable on an active reservation', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  // The guest has a redeemed voucher with a €80 balance obligation.
+  const booking = await makeBooking({ cabinId: cabin._id, stripePaidAmountCents: 10000, giftVoucherAppliedCents: 8000 });
+  const voucher = await GiftVoucher.create({
+    code: 'GV-NOT-SPENDABLE-1',
+    recipientEmail: booking.guestInfo.email,
+    amountOriginalCents: 8000,
+    balanceRemainingCents: 0,
+    status: 'redeemed'
+  });
+  await GiftVoucherRedemption.create({
+    giftVoucherId: voucher._id,
+    bookingId: booking._id,
+    amountAppliedCents: 8000,
+    status: 'confirmed'
+  });
+  // Add a real outstanding Stripe invoice whose neutralization will fail.
+  await BookingInstallment.create({
+    bookingId: booking._id,
+    sequence: 2,
+    amountCents: 10000,
+    currency: 'EUR',
+    amountType: 'fixed_cents',
+    dueRule: 'days_before_arrival',
+    dueOffsetDays: 7,
+    dueAtDateOnly: '2026-01-08',
+    cancellationTreatment: 'standard_policy',
+    status: 'scheduled',
+    stripeInvoiceId: 'in_fail_1',
+    stripeInvoiceStatus: 'open'
+  });
+
+  const request = await createPendingRequest(booking);
+  const stripe = makeStripeInvoiceClient(null, { retrieveError: true });
+  const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' }, stripe });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'INVOICE_NEUTRALIZATION_FAILED');
+
+  // The reservation is STILL active, and critically: NO value was restored.
+  // The guest must not end up with both the stay AND spendable credit.
+  const bookingAfter = await Booking.findById(booking._id).lean();
+  assert.equal(bookingAfter.status, 'confirmed');
+  const voucherAfter = await GiftVoucher.findById(voucher._id).lean();
+  assert.equal(voucherAfter.balanceRemainingCents, 0);
+  assert.equal(voucherAfter.status, 'redeemed');
+  assert.deepEqual(voucherAfter.restoredForCreditRequestIds || [], []);
+  assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 0);
+});
+
+test('a restoration mismatch is pre-verified with NOTHING executed and nothing spendable', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id, stripePaidAmountCents: 12000, giftVoucherAppliedCents: 8000 });
+  const voucher = await GiftVoucher.create({
+    code: 'GV-PREVERIFY-1',
+    recipientEmail: booking.guestInfo.email,
+    amountOriginalCents: 8000,
+    balanceRemainingCents: 3000,
+    status: 'partially_redeemed'
+  });
+  await GiftVoucherRedemption.create({
+    giftVoucherId: voucher._id,
+    bookingId: booking._id,
+    amountAppliedCents: 8000,
+    status: 'confirmed'
+  });
+
+  const request = await createPendingRequest(booking);
+  const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'RESTORATION_TOTAL_MISMATCH');
+
+  // Booking is untouched AND no value was restored.
+  const bookingAfter = await Booking.findById(booking._id).lean();
+  assert.equal(bookingAfter.status, 'confirmed');
+  const voucherAfter = await GiftVoucher.findById(voucher._id).lean();
+  assert.equal(voucherAfter.balanceRemainingCents, 3000);
+  assert.deepEqual(voucherAfter.restoredForCreditRequestIds || [], []);
+});
+
+test('concurrent restoration on real instruments applies the top-up exactly once', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const voucher = await GiftVoucher.create({
+    code: 'GV-RACE-1',
+    recipientEmail: booking.guestInfo.email,
+    amountOriginalCents: 9000,
+    balanceRemainingCents: 0,
+    status: 'redeemed'
+  });
+  await GiftVoucherRedemption.create({
+    giftVoucherId: voucher._id,
+    bookingId: booking._id,
+    amountAppliedCents: 9000,
+    status: 'confirmed'
+  });
+
+  // Two actors race the same restoration. The conditional instrument update is
+  // the atomic guard: only one applies it.
+  await Promise.allSettled([
+    restoreRedeemedValue({ bookingId: booking._id, requestId: booking._id }),
+    restoreRedeemedValue({ bookingId: booking._id, requestId: booking._id })
+  ]);
+
+  const after = await GiftVoucher.findById(voucher._id).lean();
+  assert.equal(after.balanceRemainingCents, 9000);
+  const evidence = (after.restoredForCreditRequests || []).filter(
+    (entry) => String(entry.requestId) === String(booking._id)
+  );
+  assert.equal(evidence.length, 1, 'exactly one restoration evidence entry');
+});
+
+test('an ambiguous sendEmail outcome is never auto-resent (no duplicate guest email)', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const request = await createPendingRequest(booking);
+
+  // The provider throws: the delivery outcome is UNKNOWN (may have been sent).
+  emailService.sendEmail = async () => {
+    throw new Error('timeout after provider accept');
+  };
+
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+
+  const afterFirst = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(afterFirst.execution.notification.status, 'ambiguous');
+
+  // A recovery run must NOT resend on an ambiguous outcome.
+  const second = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(second.ok, true);
+  assert.equal(second.recovery.requiresManualReview, true);
+  const afterSecond = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(afterSecond.execution.notification.status, 'ambiguous');
+  // No new email was produced by the recovery.
+  assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 0);
+});
+
+test('a crashed in-flight send is treated as ambiguous, not resent blindly', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const request = await createPendingRequest(booking);
+
+  // Real approval, then simulate a crash that left the attempt in 'sending'.
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+  await ReservationCreditRequest.updateOne(
+    { _id: request._id },
+    {
+      $set: {
+        'execution.notification.status': 'sending',
+        'execution.notification.attemptAt': new Date(Date.now() - 120000)
+      }
+    }
+  );
+  const emailsBefore = sentEmails.length;
+
+  const second = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(second.ok, true);
+  const refreshed = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(refreshed.execution.notification.status, 'ambiguous');
+  assert.equal(sentEmails.length, emailsBefore, 'no blind resend after a crashed attempt');
 });

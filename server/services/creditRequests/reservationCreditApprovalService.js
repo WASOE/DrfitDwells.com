@@ -74,13 +74,6 @@ function financialFingerprint(breakdown) {
   };
 }
 
-function fingerprintsMatch(a, b) {
-  if (!a || !b) return false;
-  return Object.keys(financialFingerprint(a)).every(
-    (key) => Number(a[key]) === Number(b[key])
-  );
-}
-
 /**
  * Fenced execution-progress write. Only the worker that still owns `fence`
  * can persist progress; a lost fence aborts the run instead of clobbering.
@@ -193,26 +186,44 @@ async function recoverVoucherCode({ booking, execution, now }) {
 }
 
 /**
- * Deduplicated, durable approval notification. Claims the send atomically
- * (so concurrent/recovery runs never both send) and only marks SENT after a
- * confirmed successful sendEmail result. Returns the delivery outcome.
+ * Deduplicated, durable approval notification with explicit delivery semantics:
+ *
+ *  - pending  : not delivered, safe to (re)attempt
+ *  - sending  : claimed by an attempt (short lease, reclaimed only as ambiguous)
+ *  - sent     : a confirmed successful sendEmail result
+ *  - ambiguous: the send threw or crashed mid-attempt. Delivery is UNKNOWN, so
+ *               it is NEVER automatically resent (prevents duplicate guest
+ *               emails). Requires operator review.
+ *  - failed   : a definite pre-send failure; safe to retry (alias of pending).
+ *
+ * Only a confirmed successful result marks SENT. Concurrent/recovery runs can
+ * never both send: the claim is atomic.
  */
 async function deliverApprovalNotification({ requestId, booking, newCreditCents, restorationCents, voucherCode, execution, now }) {
+  const existing = execution?.notification;
+  if (existing?.status === 'sent') return { delivered: false, alreadySent: true };
+  if (existing?.status === 'ambiguous') {
+    return { delivered: false, requiresManualReview: true, reason: 'ambiguous_delivery' };
+  }
+
   const attemptId = crypto.randomUUID();
   const staleBefore = new Date(now.getTime() - NOTIFICATION_SEND_LEASE_MS);
+
+  // A crashed 'sending' attempt has an UNKNOWN delivery outcome: mark it
+  // ambiguous and do not resend automatically.
+  if (existing?.status === 'sending' && existing.attemptAt && new Date(existing.attemptAt) < staleBefore) {
+    await ReservationCreditRequest.updateOne(
+      { _id: requestId, status: 'approved' },
+      { $set: { 'execution.notification.status': 'ambiguous', 'execution.notification.ambiguousAt': now } }
+    );
+    return { delivered: false, requiresManualReview: true, reason: 'stale_attempt_ambiguous' };
+  }
 
   const claim = await ReservationCreditRequest.updateOne(
     {
       _id: requestId,
       status: 'approved',
-      $or: [
-        { 'execution.notification.status': { $nin: ['sent', 'sending'] } },
-        { 'execution.notification.status': { $exists: false } },
-        {
-          'execution.notification.status': 'sending',
-          'execution.notification.attemptAt': { $lt: staleBefore }
-        }
-      ]
+      'execution.notification.status': { $nin: ['sent', 'sending', 'ambiguous'] }
     },
     {
       $set: {
@@ -220,13 +231,13 @@ async function deliverApprovalNotification({ requestId, booking, newCreditCents,
           status: 'sending',
           attemptId,
           attemptAt: now,
+          attemptCount: (existing?.attemptCount || 0) + 1,
           compensationVoucherCode: voucherCode || null
         }
       }
     }
   );
   if (claim.modifiedCount === 0) {
-    // Another run already sent or is sending within the lease window.
     return { delivered: false, deduplicated: true };
   }
 
@@ -241,10 +252,21 @@ async function deliverApprovalNotification({ requestId, booking, newCreditCents,
       restoredVoucherCodes: execution?.restoration?.giftVoucherCodes || []
     });
   } catch (error) {
-    result = { success: false, error: error?.message || String(error) };
+    // Ambiguous delivery: the provider may have accepted the message. Never
+    // auto-resend; surface for operator review instead.
+    await ReservationCreditRequest.updateOne(
+      { _id: requestId, status: 'approved' },
+      {
+        $set: {
+          'execution.notification.status': 'ambiguous',
+          'execution.notification.ambiguousAt': now,
+          'execution.notification.lastError': error?.message || String(error)
+        }
+      }
+    );
+    return { delivered: false, requiresManualReview: true, reason: 'send_threw_ambiguous' };
   }
 
-  // Only a CONFIRMED successful send marks the notification delivered.
   if (result && result.success === true) {
     await ReservationCreditRequest.updateOne(
       { _id: requestId, status: 'approved' },
@@ -253,7 +275,7 @@ async function deliverApprovalNotification({ requestId, booking, newCreditCents,
     return { delivered: true };
   }
 
-  // Not delivered: leave a retryable pending marker. Never claim delivery.
+  // Definite pre-send failure (e.g. transport unavailable): retryable.
   await ReservationCreditRequest.updateOne(
     { _id: requestId, status: 'approved' },
     {
@@ -295,6 +317,7 @@ async function completeApprovedRecovery({ request, now = new Date() }) {
   });
   recovered.notificationSent = outcome.delivered === true;
   recovered.deduplicated = outcome.deduplicated === true;
+  recovered.requiresManualReview = outcome.requiresManualReview === true;
   return recovered;
 }
 
@@ -375,33 +398,20 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
     }
     breakdown = revalidation.eligibility.financial.breakdown;
   } else {
-    // Recovery: NEVER reuse stale approved amounts after concurrent payments.
-    // Re-derive the current financial state and compare the durable fingerprint.
-    const current = await computeConvertibleValueBreakdown({ booking, now });
-    if (!current || current.ok !== true) {
-      return { ok: false, code: 'FINANCIAL_EVIDENCE_UNVERIFIED', reasons: current?.reasons || [] };
-    }
-    if (fingerprintsMatch(durable.financialFingerprint, financialFingerprint(current))) {
+    // Recovery distinguishes THIS execution's own durable financial effects from
+    // EXTERNAL financial changes. My own executed cancellation (exact
+    // executionId on the settlement) is complete and is never re-executed or
+    // invalidated by someone else's payment/redemption. When nothing of mine
+    // has executed, the CURRENT financial state (which may include concurrent
+    // external payments) is used, never the stale approved amounts.
+    const ownEvidence = conversionCancellationEvidence(booking, durable, executionId);
+    if (ownEvidence) {
       breakdown = durable;
-    } else if (conversionCancellationEvidence(booking, durable, executionId)) {
-      // The settlement was already executed with the OLD amount while the
-      // financial state changed concurrently. Fail closed for human
-      // reconciliation instead of approving on stale amounts.
-      const owned = await acquireOwnership({ request, ctx, now });
-      if (!owned.ok) return owned;
-      await tryPersistExecutionProgress(requestId, owned.fence, {
-        phase: 'blocked_stale_approval',
-        blockedCode: 'STALE_APPROVAL_AMOUNT_CHANGED',
-        blockedAt: now,
-        approvedBreakdown: durable,
-        currentBreakdown: current
-      });
-      const parked = await parkToNeedsReview(requestId, owned.fence, 'STALE_APPROVAL_AMOUNT_CHANGED', now);
-      if (!parked) return { ok: false, code: 'PARK_CONFLICT', status: 'processing' };
-      return { ok: false, code: 'STALE_APPROVAL_AMOUNT_CHANGED', status: 'needs_review' };
     } else {
-      // Nothing executed yet: reconcile forward with the CURRENT financial
-      // state (e.g. the concurrent installment payment that was reconciled).
+      const current = await computeConvertibleValueBreakdown({ booking, now });
+      if (!current || current.ok !== true) {
+        return { ok: false, code: 'FINANCIAL_EVIDENCE_UNVERIFIED', reasons: current?.reasons || [] };
+      }
       breakdown = current;
     }
   }
@@ -456,39 +466,18 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
       startedAt: now
     });
 
-    // Restore previously redeemed value via original instruments (idempotent,
-    // actual amounts). Ownership is re-verified BEFORE the financial mutation.
-    const priorRestoration =
-      request.execution && request.execution.restoration ? request.execution.restoration : null;
-    await assertOwnedFence(requestId, fence, owner);
-    const restoration = await restoreRedeemedValue({ bookingId: request.bookingId, requestId });
-    await persistExecutionProgress(requestId, fence, {
-      phase: 'restored',
-      restoration: {
-        restoredCents: restoration.cumulativeRestoredCents,
-        stayCreditIds: Array.from(
-          new Set([...(priorRestoration?.stayCreditIds || []), ...restoration.stayCreditIds])
-        ),
-        giftVoucherIds: Array.from(
-          new Set([...(priorRestoration?.giftVoucherIds || []), ...restoration.giftVoucherIds])
-        ),
-        stayCreditCodes: Array.from(
-          new Set([...(priorRestoration?.stayCreditCodes || []), ...restoration.stayCreditCodes])
-        ),
-        giftVoucherCodes: Array.from(
-          new Set([...(priorRestoration?.giftVoucherCodes || []), ...restoration.giftVoucherCodes])
-        )
-      }
-    });
-
-    // Verify restoration totals against the approved amount BEFORE approving.
-    if (Number(restoration.cumulativeRestoredCents) !== restorationCents) {
+    // Pre-verify restoration totals BEFORE any financial mutation. A mismatch
+    // parks the request with NOTHING executed (no cancellation, no restored
+    // value spendable on a still-active reservation).
+    const { computeRestorationPlan } = require('./reservationCreditRestorationService');
+    const plan = await computeRestorationPlan({ bookingId: request.bookingId, requestId });
+    if (Number(plan.totalExpectedRestoredCents) !== restorationCents) {
       await tryPersistExecutionProgress(requestId, fence, {
         phase: 'blocked_restoration_mismatch',
         blockedCode: 'RESTORATION_TOTAL_MISMATCH',
         blockedAt: now,
         expectedRestorationCents: restorationCents,
-        actualRestoredCents: restoration.cumulativeRestoredCents
+        actualRestoredCents: plan.totalExpectedRestoredCents
       });
       const parked = await parkToNeedsReview(requestId, fence, 'RESTORATION_TOTAL_MISMATCH', now);
       if (!parked) return { ok: false, code: 'PARK_CONFLICT', status: 'processing' };
@@ -497,7 +486,7 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
         code: 'RESTORATION_TOTAL_MISMATCH',
         status: 'needs_review',
         expectedRestorationCents: restorationCents,
-        actualRestoredCents: restoration.cumulativeRestoredCents
+        actualRestoredCents: plan.totalExpectedRestoredCents
       };
     }
 
@@ -528,25 +517,47 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
 
       // Re-verify exclusive ownership BEFORE the canonical financial mutation.
       await assertOwnedFence(requestId, fence, owner);
-      settlementResult = await transitionReservation({
-        bookingId: request.bookingId,
-        kind: 'cancel',
-        reason: ctx.reason || 'management_approved_credit_conversion',
-        settlement: {
-          internalCreditConversion: true,
-          creditAmountCents: newCreditCents
-        },
-        ctx: {
-          user: ctx.user || { id: ctx.actorId || 'ops', role: 'admin' },
-          req: ctx.req || null,
-          actorId: ctx.actorId || 'ops',
-          stripe,
-          executionId,
-          internalCreditConversion: true,
-          suppressLifecycleEmail: true,
-          idempotencyKey: `reservation-credit-approval:${requestId}`
+      try {
+        settlementResult = await transitionReservation({
+          bookingId: request.bookingId,
+          kind: 'cancel',
+          reason: ctx.reason || 'management_approved_credit_conversion',
+          settlement: {
+            internalCreditConversion: true,
+            creditAmountCents: newCreditCents
+          },
+          ctx: {
+            user: ctx.user || { id: ctx.actorId || 'ops', role: 'admin' },
+            req: ctx.req || null,
+            actorId: ctx.actorId || 'ops',
+            stripe,
+            executionId,
+            internalCreditConversion: true,
+            suppressLifecycleEmail: true,
+            idempotencyKey: `reservation-credit-approval:${requestId}`
+          }
+        });
+      } catch (cancelError) {
+        // A concurrent execution may have cancelled in the meantime. Re-read and
+        // require exact, execution-specific evidence before treating the
+        // existing cancellation as THIS execution's work.
+        const racedBooking = await Booking.findById(request.bookingId);
+        const racedEvidence = conversionCancellationEvidence(racedBooking, breakdown, executionId);
+        if (!racedEvidence) {
+          if (racedBooking.status === 'cancelled' || racedBooking.status === 'completed') {
+            await tryPersistExecutionProgress(requestId, fence, {
+              phase: 'blocked_external_cancellation',
+              blockedCode: 'CANCELLED_BY_OTHER_FLOW',
+              blockedAt: now
+            });
+            const parked = await parkToNeedsReview(requestId, fence, 'CANCELLED_BY_OTHER_FLOW', now);
+            if (!parked) return { ok: false, code: 'PARK_CONFLICT', status: 'processing' };
+            return { ok: false, code: 'CANCELLED_BY_OTHER_FLOW', status: 'needs_review' };
+          }
+          throw cancelError;
         }
-      });
+        settlementResult = racedBooking.cancellationSettlement;
+      }
       booking = await Booking.findById(request.bookingId);
       await persistExecutionProgress(requestId, fence, {
         phase: 'settled',
@@ -560,6 +571,53 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
         voidedInstallmentIds: settlementResult?.cancellationSettlement?.voidedInstallmentIds || []
       });
     }
+
+    // Restore previously redeemed value ONLY after the canonical cancellation
+    // has durably succeeded. If the conversion failed above, no value was ever
+    // restored, so nothing becomes spendable on a still-active reservation.
+    const priorRestoration =
+      request.execution && request.execution.restoration ? request.execution.restoration : null;
+    await assertOwnedFence(requestId, fence, owner);
+    const restoration = await restoreRedeemedValue({ bookingId: request.bookingId, requestId });
+    if (Number(restoration.cumulativeRestoredCents) !== restorationCents) {
+      await tryPersistExecutionProgress(requestId, fence, {
+        phase: 'blocked_restoration_apply_mismatch',
+        blockedCode: 'RESTORATION_APPLY_TOTAL_MISMATCH',
+        blockedAt: now,
+        expectedRestorationCents: restorationCents,
+        actualRestoredCents: restoration.cumulativeRestoredCents
+      });
+      const parked = await parkToNeedsReview(requestId, fence, 'RESTORATION_APPLY_TOTAL_MISMATCH', now);
+      if (!parked) return { ok: false, code: 'PARK_CONFLICT', status: 'processing' };
+      return {
+        ok: false,
+        code: 'RESTORATION_APPLY_TOTAL_MISMATCH',
+        status: 'needs_review',
+        expectedRestorationCents: restorationCents,
+        actualRestoredCents: restoration.cumulativeRestoredCents
+      };
+    }
+    await persistExecutionProgress(requestId, fence, {
+      // Financial execution is complete once cancellation and restoration are
+      // both durable. The final phase is 'settled'; the restoration evidence
+      // is recorded alongside it.
+      phase: 'settled',
+      restoration: {
+        restoredCents: restoration.cumulativeRestoredCents,
+        stayCreditIds: Array.from(
+          new Set([...(priorRestoration?.stayCreditIds || []), ...restoration.stayCreditIds])
+        ),
+        giftVoucherIds: Array.from(
+          new Set([...(priorRestoration?.giftVoucherIds || []), ...restoration.giftVoucherIds])
+        ),
+        stayCreditCodes: Array.from(
+          new Set([...(priorRestoration?.stayCreditCodes || []), ...restoration.stayCreditCodes])
+        ),
+        giftVoucherCodes: Array.from(
+          new Set([...(priorRestoration?.giftVoucherCodes || []), ...restoration.giftVoucherCodes])
+        )
+      }
+    });
 
     // Finalize the request only once all required operations are complete.
     const finalizedRequest = await ReservationCreditRequest.findById(requestId);

@@ -242,8 +242,74 @@ async function restoreRedeemedValue({ bookingId, requestId }) {
   };
 }
 
+/**
+ * Compute the restoration plan for a booking WITHOUT mutating anything.
+ * Returns the ACTUAL deltas that would be applied now, the amount already
+ * restored for this request (from durable evidence), and the total expected
+ * restoration. Used to pre-verify restoration totals BEFORE the canonical
+ * cancellation, so a mismatch never produces a cancelled-but-unrestored
+ * booking or spendable value on a still-active reservation.
+ *
+ * On a retry where restoration already happened, `pendingRestoredCents` is 0
+ * and the total still equals the full restoration amount.
+ */
+async function computeRestorationPlan({ bookingId, requestId }) {
+  const [credits, redemptions] = await Promise.all([
+    StayCredit.find({ 'redemptions.bookingId': bookingId }).lean(),
+    GiftVoucherRedemption.find({ bookingId, status: 'confirmed' }).lean()
+  ]);
+  const vouchers = await GiftVoucher.find({
+    _id: { $in: redemptions.map((r) => r.giftVoucherId) }
+  }).lean();
+
+  let pendingStayCents = 0;
+  for (const credit of credits) {
+    if ((credit.restoredForCreditRequestIds || []).includes(String(requestId))) continue;
+    const nominal = (credit.redemptions || [])
+      .filter((r) => String(r.bookingId) === String(bookingId))
+      .reduce((sum, r) => sum + toIntCents(r.amountCents), 0);
+    if (nominal <= 0) continue;
+    pendingStayCents += actualDelta({
+      amount: nominal,
+      cap: toIntCents(credit.issuedCents),
+      balance: toIntCents(credit.remainingCents)
+    });
+  }
+
+  let pendingVoucherCents = 0;
+  for (const redemption of redemptions) {
+    const nominal = toIntCents(redemption.amountAppliedCents);
+    if (nominal <= 0) continue;
+    const voucher = vouchers.find((v) => String(v._id) === String(redemption.giftVoucherId));
+    if (!voucher) continue;
+    if ((voucher.restoredForCreditRequestIds || []).includes(String(requestId))) continue;
+    pendingVoucherCents += actualDelta({
+      amount: nominal,
+      cap: toIntCents(voucher.amountOriginalCents),
+      balance: toIntCents(voucher.balanceRemainingCents)
+    });
+  }
+
+  const [markedCredits, markedVouchers] = await Promise.all([
+    StayCredit.find({ restoredForCreditRequestIds: String(requestId) }).lean(),
+    GiftVoucher.find({ restoredForCreditRequestIds: String(requestId) }).lean()
+  ]);
+  const alreadyStayCents = restoredEvidenceAmounts(markedCredits, requestId);
+  const alreadyVoucherCents = restoredEvidenceAmounts(markedVouchers, requestId);
+
+  return {
+    pendingRestoredStayCreditCents: pendingStayCents,
+    pendingRestoredVoucherCents: pendingVoucherCents,
+    alreadyRestoredCents: alreadyStayCents + alreadyVoucherCents,
+    pendingRestoredCents: pendingStayCents + pendingVoucherCents,
+    totalExpectedRestoredCents:
+      alreadyStayCents + alreadyVoucherCents + pendingStayCents + pendingVoucherCents
+  };
+}
+
 module.exports = {
   restoreRedeemedStayCredit,
   restoreRedeemedVouchers,
-  restoreRedeemedValue
+  restoreRedeemedValue,
+  computeRestorationPlan
 };
