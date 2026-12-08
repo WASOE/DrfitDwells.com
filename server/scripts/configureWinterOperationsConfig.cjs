@@ -43,7 +43,7 @@ function draftDocument(destinationKey) {
     conditions: content.conditions,
     policyCode: 'normal-stay-standard',
     policyVersion: 3,
-    creditRequestsEnabled: false,
+    creditRequestsEnabled: true,
     legalReviewStatus: 'pending'
   };
 }
@@ -153,8 +153,16 @@ async function main() {
   await mongoose.disconnect();
 }
 
-main().catch(async (error) => {
-  console.error(error?.message || error);
-  try { await mongoose.disconnect(); } catch {}
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch(async (error) => {
+    console.error(error?.message || error);
+    try { await mongoose.disconnect(); } catch {}
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  DESTINATIONS,
+  draftDocument,
+  contentSignature
+};
