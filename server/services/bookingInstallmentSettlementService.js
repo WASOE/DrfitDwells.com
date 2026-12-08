@@ -10,13 +10,14 @@ const BookingInstallment = require('../models/BookingInstallment');
 async function recomputeBookingSettlementFromInstallments({
   bookingId,
   BookingModel = Booking,
-  BookingInstallmentModel = BookingInstallment
+  BookingInstallmentModel = BookingInstallment,
+  session = null
 } = {}) {
   if (!bookingId) {
     throw new Error('bookingId is required to recompute settlement');
   }
 
-  const booking = await BookingModel.findById(bookingId);
+  const booking = await BookingModel.findById(bookingId).session(session);
   if (!booking) {
     throw new Error(`Booking ${bookingId} not found for settlement recompute`);
   }
@@ -30,7 +31,7 @@ async function recomputeBookingSettlementFromInstallments({
     };
   }
 
-  const rows = await BookingInstallmentModel.find({ bookingId: booking._id }).lean();
+  const rows = await BookingInstallmentModel.find({ bookingId: booking._id }).session(session).lean();
   if (!rows.length) {
     return {
       booking,
@@ -62,7 +63,8 @@ async function recomputeBookingSettlementFromInstallments({
           stripePaidAmountCents: paidCents,
           paymentSettlementStatus: settlementStatus
         }
-      }
+      },
+      session ? { session } : {}
     );
     booking.stripePaidAmountCents = paidCents;
     booking.paymentSettlementStatus = settlementStatus;

@@ -50,7 +50,8 @@ async function issueStayCreditForPaidInstallment({
   booking,
   installment,
   StayCreditModel = StayCredit,
-  now = new Date()
+  now = new Date(),
+  session = null
 } = {}) {
   if (!booking?._id || !installment?._id) {
     throw new StayCreditError('ORIGIN_REQUIRED', 'Booking and installment are required');
@@ -71,7 +72,7 @@ async function issueStayCreditForPaidInstallment({
   }
 
   const key = buildIssuanceIdempotencyKey(booking._id, installment._id);
-  const existing = await StayCreditModel.findOne({ issuanceIdempotencyKey: key });
+  const existing = await StayCreditModel.findOne({ issuanceIdempotencyKey: key }).session(session);
   if (existing) {
     if (existing.issuedCents !== issuedCents) {
       throw new StayCreditError(
@@ -86,7 +87,7 @@ async function issueStayCreditForPaidInstallment({
   const byOrigin = await StayCreditModel.findOne({
     originBookingId: booking._id,
     originInstallmentId: installment._id
-  });
+  }).session(session);
   if (byOrigin) {
     return { stayCredit: byOrigin, idempotentReplay: true };
   }
@@ -94,7 +95,7 @@ async function issueStayCreditForPaidInstallment({
   let code = StayCreditModel.generateCode();
   for (let i = 0; i < 5; i += 1) {
     try {
-      const doc = await StayCreditModel.create({
+      const payload = {
         code,
         originBookingId: booking._id,
         originInstallmentId: installment._id,
@@ -109,11 +110,14 @@ async function issueStayCreditForPaidInstallment({
         issuanceIdempotencyKey: key,
         cashConvertible: false,
         redemptions: []
-      });
+      };
+      const doc = session
+        ? (await StayCreditModel.create([payload], { session }))[0]
+        : await StayCreditModel.create(payload);
       return { stayCredit: doc, idempotentReplay: false };
     } catch (err) {
       if (err && err.code === 11000) {
-        const raced = await StayCreditModel.findOne({ issuanceIdempotencyKey: key });
+        const raced = await StayCreditModel.findOne({ issuanceIdempotencyKey: key }).session(session);
         if (raced) return { stayCredit: raced, idempotentReplay: true };
         code = StayCreditModel.generateCode();
         continue;

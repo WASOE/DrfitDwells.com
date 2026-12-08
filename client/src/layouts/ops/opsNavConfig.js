@@ -13,6 +13,7 @@ const OPS_FRONTEND_MODULE_ROUTES = [
   { prefix: '/ops/cleaning', module: 'cleaning' },
   { prefix: '/ops/users', module: 'users' },
   { prefix: '/ops/reservations', module: 'reservations' },
+  { prefix: '/ops/credit-requests', module: 'reservations' },
   { prefix: '/ops/gift-vouchers', module: 'finance' },
   { prefix: '/ops/conversion', module: 'finance' },
   { prefix: '/ops/build-enquiries', module: 'finance' },
@@ -114,6 +115,17 @@ export const OPS_NAV_ITEMS = [
     module: 'reservations',
     desktopGroup: 'guests',
     sidebarOrder: 1,
+    mobileTab: 'guests',
+    moreGroupId: 'guests',
+    match: 'prefix'
+  },
+  {
+    to: '/ops/credit-requests',
+    label: 'Credit requests',
+    module: 'reservations',
+    action: 'ops.reservation.credit_request.read',
+    desktopGroup: 'guests',
+    sidebarOrder: 2,
     mobileTab: 'guests',
     moreGroupId: 'guests',
     match: 'prefix'
@@ -346,7 +358,7 @@ export const OPS_NAV_ITEMS = [
 export const OPS_MOBILE_TAB_ROUTE_PREFIXES = {
   home: ['/ops'],
   calendar: ['/ops/calendar', '/ops/sync'],
-  guests: ['/ops/reservations', '/ops/messaging', '/ops/communications', '/ops/reviews'],
+  guests: ['/ops/reservations', '/ops/credit-requests', '/ops/messaging', '/ops/communications', '/ops/reviews'],
   finance: [
     '/ops/payments',
     '/ops/promo-codes',
@@ -401,6 +413,7 @@ export const OPS_MORE_GROUPS = [
     label: 'Guests',
     items: [
       { to: '/ops/reservations', label: 'Reservations' },
+      { to: '/ops/credit-requests', label: 'Credit requests' },
       { to: '/ops/messaging', label: 'Messaging' },
       { to: '/ops/communications', label: 'Comms' },
       { to: '/ops/reviews', label: 'Reviews' }

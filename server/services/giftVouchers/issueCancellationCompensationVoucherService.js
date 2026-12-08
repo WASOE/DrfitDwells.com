@@ -66,12 +66,12 @@ function normalizeIdempotencyKey(idempotencyKey) {
   return value ? value.slice(0, 120) : null;
 }
 
-async function findExistingCompensationVoucher(sourceReservationId) {
+async function findExistingCompensationVoucher(sourceReservationId, session = null) {
   return GiftVoucher.findOne({
     sourceReservationId,
     issuanceSource: ISSUANCE_SOURCE_CANCELLATION_COMPENSATION,
     status: { $ne: 'voided' }
-  }).lean();
+  }).session(session).lean();
 }
 
 function formatSuccess(voucher, idempotentReplay) {
@@ -105,7 +105,8 @@ async function issueCancellationCompensationVoucher({
   actor,
   reason,
   expiresAt,
-  idempotencyKey
+  idempotencyKey,
+  session = null
 } = {}) {
   const sourceReservationId = normalizeObjectId(reservationId, 'reservationId');
   validateCreditAmountCents(creditAmountCents);
@@ -136,13 +137,13 @@ async function issueCancellationCompensationVoucher({
   const expiresAtDate = parseExpiresAt(expiresAt);
   const normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
 
-  const existing = await findExistingCompensationVoucher(sourceReservationId);
+  const existing = await findExistingCompensationVoucher(sourceReservationId, session);
   if (existing) {
     assertExistingAmountMatches(existing, creditAmountCents);
     return formatSuccess(existing, true);
   }
 
-  const { code } = await generateUniqueVoucherCode();
+  const { code } = await generateUniqueVoucherCode({ session });
   const { tokenHash } = issueCardAccessToken();
   const now = new Date();
 
@@ -173,7 +174,9 @@ async function issueCancellationCompensationVoucher({
   }
 
   try {
-    const created = await GiftVoucher.create(voucherPayload);
+    // Mongoose requires the ARRAY form of Model.create() when options (e.g. a
+    // session) are passed; a bare object would be misread as another document.
+    const [created] = await GiftVoucher.create([voucherPayload], { session });
 
     const metadata = {
       issuanceSource: ISSUANCE_SOURCE_CANCELLATION_COMPENSATION,
@@ -189,13 +192,14 @@ async function issueCancellationCompensationVoucher({
       type: COMPENSATION_EVENT_TYPE,
       actor: normalizedActor,
       note: normalizedReason,
-      metadata
+      metadata,
+      session
     });
 
     return formatSuccess(created.toObject(), false);
   } catch (err) {
     if (isDuplicateKeyError(err)) {
-      const replay = await findExistingCompensationVoucher(sourceReservationId);
+      const replay = await findExistingCompensationVoucher(sourceReservationId, session);
       if (replay) {
         assertExistingAmountMatches(replay, creditAmountCents);
         return formatSuccess(replay, true);

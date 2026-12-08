@@ -33,7 +33,8 @@ async function appendVoucherEvent({
   newBalanceCents = null,
   deltaCents = null,
   metadata = {},
-  createdAt = null
+  createdAt = null,
+  session = null
 }) {
   const normalizedActor = normalizeActor(actor);
   if (!normalizedActor) {
@@ -53,7 +54,7 @@ async function appendVoucherEvent({
   if (newBalanceCents != null) assertIntegerCents(newBalanceCents, 'newBalanceCents');
   if (deltaCents != null) assertIntegerCents(deltaCents, 'deltaCents');
 
-  return GiftVoucherEvent.create({
+  const payload = {
     ...(eventId ? { _id: eventId } : {}),
     giftVoucherId,
     type,
@@ -64,7 +65,12 @@ async function appendVoucherEvent({
     deltaCents,
     metadata: metadata || {},
     ...(createdAt ? { createdAt } : {})
-  });
+  };
+  if (session) {
+    const [event] = await GiftVoucherEvent.create([payload], { session });
+    return event;
+  }
+  return GiftVoucherEvent.create(payload);
 }
 
 async function appendFinancialVoucherEvent({

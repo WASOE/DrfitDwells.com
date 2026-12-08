@@ -2,6 +2,15 @@ const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { validateId } = require('../../../middleware/validateId');
 const Booking = require('../../../models/Booking');
+const ReservationCreditRequest = require('../../../models/ReservationCreditRequest');
+const featureFlags = require('../../../utils/featureFlags');
+const { canUseMongoTransactions } = require('../../../utils/mongoTransactions');
+const {
+  approveReservationCreditRequest,
+  denyReservationCreditRequest,
+  ReservationCreditApprovalError
+} = require('../../../services/creditRequests/reservationCreditApprovalService');
+const { revalidateForApproval } = require('../../../services/creditRequests/reservationCreditRequestService');
 const {
   getReservationsWorkspaceReadModel,
   getReservationsExportRows,
@@ -654,6 +663,266 @@ router.post('/:id/actions/add-note', async (req, res) => {
       ctx: { req, user: req.user, route: 'POST /api/ops/reservations/:id/actions/add-note' }
     });
     return res.json({ success: true, data });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * Reservation credit requests (Batch 3): OPS approval + denial.
+ * Gated by RESERVATION_CREDIT_APPROVAL_ENABLED (default off) and fail-closed
+ * unless the active MongoDB deployment supports transactions.
+ * ------------------------------------------------------------------ */
+
+async function requireCreditApprovalActivation(res) {
+  if (!featureFlags.isReservationCreditApprovalEnabled()) {
+    res.status(404).json({ success: false, message: 'Not found' });
+    return false;
+  }
+  if (!(await canUseMongoTransactions())) {
+    res.status(503).json({
+      success: false,
+      code: 'CREDIT_APPROVAL_REQUIRES_TRANSACTIONS',
+      message: 'Reservation credit approval is unavailable because MongoDB transactions are not supported.'
+    });
+    return false;
+  }
+  return true;
+}
+
+function mapCreditRequestListItem(r) {
+  const execution = r.execution && typeof r.execution === 'object' ? r.execution : null;
+  return {
+    id: String(r._id),
+    bookingId: String(r.bookingId),
+    destinationKey: r.destinationKey,
+    status: r.status,
+    requestedAt: r.requestedAt,
+    reasonCode: r.reasonCode,
+    reasonNote: r.reasonNote,
+    decidedAt: r.decidedAt || null,
+    decisionReason: r.decisionReason || null,
+    // Persisted approval amounts + execution state (recovery visibility).
+    approvedAmounts: execution?.approvedBreakdown
+      ? {
+          newCreditCents: Number(execution.approvedBreakdown.newCreditCents) || 0,
+          restorationCents: Number(execution.approvedBreakdown.restorationCents) || 0,
+          totalRecoverableCents: Number(execution.approvedBreakdown.totalRecoverableCents) || 0
+        }
+      : null,
+    executionPhase: execution?.phase || null,
+    blockedCode: execution?.blockedCode || null,
+    processing: {
+      owner: r.processingOwner || null,
+      claimedAt: r.processingClaimedAt || null,
+      leaseExpiresAt: r.processingLeaseExpiresAt || null,
+      fence: Number.isFinite(Number(r.processingFence)) ? Number(r.processingFence) : null
+    }
+  };
+}
+
+router.get('/credit-requests', async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
+    if (!(await requireCreditApprovalActivation(res))) return;
+    const status = typeof req.query.status === 'string' ? req.query.status : 'actionable';
+    const filter =
+      status === 'all'
+        ? {}
+        : status === 'actionable'
+          ? { status: { $in: ['pending', 'processing', 'needs_review'] } }
+          : { status };
+    const [items, pendingCount, processingCount, needsReviewCount] = await Promise.all([
+      ReservationCreditRequest.find(filter).sort({ requestedAt: -1 }).limit(200).lean(),
+      ReservationCreditRequest.countDocuments({ status: 'pending' }),
+      ReservationCreditRequest.countDocuments({ status: 'processing' }),
+      ReservationCreditRequest.countDocuments({ status: 'needs_review' })
+    ]);
+    return res.json({
+      success: true,
+      data: {
+        pendingCount,
+        processingCount,
+        needsReviewCount,
+        items: items.map(mapCreditRequestListItem)
+      }
+    });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
+    if (!(await requireCreditApprovalActivation(res))) return;
+    const request = await ReservationCreditRequest.findById(req.params.id).lean();
+    if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
+    const booking = await Booking.findById(request.bookingId)
+      .select('checkIn checkOut status guestInfo totalPrice stripePaidAmountCents cabinId cabinTypeId')
+      .lean();
+    const reval = booking ? await revalidateForApproval({ requestId: request._id }) : { ok: false };
+    const financial = reval?.eligibility?.financial || null;
+    const execution = request.execution && typeof request.execution === 'object' ? request.execution : null;
+    return res.json({
+      success: true,
+      data: {
+        id: String(request._id),
+        status: request.status,
+        destinationKey: request.destinationKey,
+        reasonCode: request.reasonCode,
+        reasonNote: request.reasonNote,
+        requestedAt: request.requestedAt,
+        booking: booking
+          ? {
+              id: String(booking._id),
+              checkIn: booking.checkIn,
+              checkOut: booking.checkOut,
+              status: booking.status,
+              guestName: `${booking.guestInfo?.firstName || ''} ${booking.guestInfo?.lastName || ''}`.trim(),
+              guestEmail: booking.guestInfo?.email || null
+            }
+          : null,
+        eligibility: reval?.eligibility
+          ? { eligible: reval.ok, reasons: reval.eligibility.blockingReasons || [] }
+          : { eligible: false, reasons: ['RESERVATION_NOT_FOUND'] },
+        recoverable: financial
+          ? {
+              newCreditCents: financial.newCreditCents || 0,
+              restorationCents: financial.restorationCents || 0,
+              totalRecoverableCents: financial.totalRecoverableCents || 0
+            }
+          : { newCreditCents: 0, restorationCents: 0, totalRecoverableCents: 0 },
+        // Persisted approval decision + durable execution state.
+        approvedAmounts: execution?.approvedBreakdown
+          ? {
+              newCreditCents: Number(execution.approvedBreakdown.newCreditCents) || 0,
+              restorationCents: Number(execution.approvedBreakdown.restorationCents) || 0,
+              totalRecoverableCents: Number(execution.approvedBreakdown.totalRecoverableCents) || 0
+            }
+          : null,
+        execution: execution
+          ? {
+              phase: execution.phase || null,
+              blockedCode: execution.blockedCode || null,
+              blockedAt: execution.blockedAt || null,
+              cancelledAt: execution.cancelledAt || null,
+              settlementOutcome: execution.settlementOutcome || null,
+              compensationVoucherCode: execution.compensationVoucherCode || null,
+              voidedInstallmentIds: execution.voidedInstallmentIds || [],
+              restoration: execution.restoration || null,
+              notification: execution.notification
+                ? {
+                    status: execution.notification.status || null,
+                    sentAt: execution.notification.sentAt || null
+                  }
+                : null
+            }
+          : null,
+        processing: {
+          owner: request.processingOwner || null,
+          claimedAt: request.processingClaimedAt || null,
+          leaseExpiresAt: request.processingLeaseExpiresAt || null,
+          fence: Number.isFinite(Number(request.processingFence)) ? Number(request.processingFence) : null
+        }
+      }
+    });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+router.post('/credit-requests/:id/recover', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    if (!(await requireCreditApprovalActivation(res))) return;
+    const request = await ReservationCreditRequest.findById(req.params.id).lean();
+    if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
+    if (request.status !== 'processing') {
+      return res.status(409).json({
+        success: false,
+        code: 'NOT_RECOVERABLE',
+        status: request.status,
+        message: 'Only a processing request with durable execution progress can be recovered.'
+      });
+    }
+    // Execute the recovery: acquire the expired lease with a fresh fence AND
+    // resume the interrupted conversion (restoration / cancellation /
+    // finalization / notification), not merely take over the lease.
+    const result = await approveReservationCreditRequest({
+      requestId: req.params.id,
+      ctx: {
+        actorId: req.user?.id || req.user?.email || 'ops',
+        user: req.user,
+        req,
+        reason: req.body?.reason || null
+      }
+    });
+    if (!result.ok) {
+      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : 409;
+      return res.status(status).json({
+        success: false,
+        code: result.code,
+        reasons: result.reasons || [],
+        status: result.status || null
+      });
+    }
+    return res.json({
+      success: true,
+      data: {
+        status: result.request?.status || 'approved',
+        recovered: true
+      }
+    });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+router.post('/credit-requests/:id/approve', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    if (!(await requireCreditApprovalActivation(res))) return;
+    const result = await approveReservationCreditRequest({
+      requestId: req.params.id,
+      ctx: {
+        actorId: req.user?.id || req.user?.email || 'ops',
+        user: req.user,
+        req,
+        reason: req.body?.reason || null
+      }
+    });
+    if (!result.ok) {
+      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : 409;
+      return res.status(status).json({ success: false, code: result.code, reasons: result.reasons || [] });
+    }
+    return res.json({ success: true, data: { status: result.request?.status || 'approved' } });
+  } catch (error) {
+    if (error instanceof ReservationCreditApprovalError) {
+      return res.status(409).json({ success: false, code: error.code, message: error.message });
+    }
+    return handleDomainError(res, error);
+  }
+});
+
+router.post('/credit-requests/:id/deny', validateId('id'), async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    if (!(await requireCreditApprovalActivation(res))) return;
+    const result = await denyReservationCreditRequest({
+      requestId: req.params.id,
+      ctx: {
+        actorId: req.user?.id || req.user?.email || 'ops',
+        user: req.user,
+        req,
+        reason: req.body?.reason || null
+      }
+    });
+    if (!result.ok) {
+      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : 409;
+      return res.status(status).json({ success: false, code: result.code });
+    }
+    return res.json({ success: true, data: { status: result.request?.status || 'denied' } });
   } catch (error) {
     return handleDomainError(res, error);
   }

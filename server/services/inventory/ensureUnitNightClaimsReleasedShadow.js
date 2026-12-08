@@ -62,7 +62,8 @@ async function recordReleaseFailureMri({
   errorCode,
   errorSummary,
   details = {},
-  openManualReviewItemFn
+  openManualReviewItemFn,
+  session = null
 }) {
   try {
     const sourceReference = bookingId ? `${String(bookingId)}:release` : null;
@@ -83,7 +84,8 @@ async function recordReleaseFailureMri({
         bookingId,
         errorCode: errorCode || null,
         ...details
-      }
+      },
+      session
     });
     return mri?._id ? String(mri._id) : null;
   } catch {
@@ -100,7 +102,8 @@ async function ensureUnitNightClaimsReleasedShadow({
   bookingId = null,
   lifecycleSource,
   releaseUnitNightsFn = releaseUnitNights,
-  openManualReviewItemFn = openManualReviewItem
+  openManualReviewItemFn = openManualReviewItem,
+  session = null
 } = {}) {
   const id =
     bookingId != null && String(bookingId).trim()
@@ -120,7 +123,7 @@ async function ensureUnitNightClaimsReleasedShadow({
   }
 
   try {
-    const released = await releaseUnitNightsFn({ bookingId: id });
+    const released = await releaseUnitNightsFn({ bookingId: id, session });
     const deletedCount = Number(released.deletedCount || 0);
     return outcomeBase({
       ok: true,
@@ -139,7 +142,8 @@ async function ensureUnitNightClaimsReleasedShadow({
       details: {
         conflicts: err?.details?.conflicts || null
       },
-      openManualReviewItemFn
+      openManualReviewItemFn,
+      session
     });
     return outcomeBase({
       outcome: RELEASE_OUTCOMES.WRITE_FAILURE,

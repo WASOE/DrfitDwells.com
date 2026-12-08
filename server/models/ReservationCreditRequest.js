@@ -101,6 +101,9 @@ const schema = new mongoose.Schema(
     /** Financial execution references persisted by Batch 3 (null in Batch 2). */
     execution: { type: mongoose.Schema.Types.Mixed, default: null },
 
+    /** Audit projection idempotency: embedded event ids already written to AuditEvent. */
+    projectedEventIds: { type: [String], default: [] },
+
     /**
      * Open-slot sentinel: equals the bookingId string while status is open
      * (pending/processing/needs_review), and is removed when closed. A unique

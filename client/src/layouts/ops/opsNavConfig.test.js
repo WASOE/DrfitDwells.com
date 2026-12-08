@@ -23,13 +23,14 @@ import {
 
 describe('opsNavConfig', () => {
   it('lists desktop nav items in OpsLayout order', () => {
-    expect(OPS_NAV_ITEMS).toHaveLength(27);
+    expect(OPS_NAV_ITEMS).toHaveLength(28);
     expect(OPS_NAV_ITEMS.map((item) => item.to)).toEqual([
       '/ops',
       '/ops/calendar',
       '/ops/calendar/work-windows',
       '/ops/cleaning',
       '/ops/reservations',
+      '/ops/credit-requests',
       '/ops/payments',
       '/ops/promo-codes',
       '/ops/rate-plans',
@@ -321,8 +322,8 @@ describe('opsNavConfig', () => {
 
     it('places every nav destination in exactly one desktop group', () => {
       const groupedTos = getOpsSidebarGroups().flatMap((group) => group.items.map((item) => item.to));
-      expect(groupedTos).toHaveLength(27);
-      expect(new Set(groupedTos).size).toBe(27);
+      expect(groupedTos).toHaveLength(28);
+      expect(new Set(groupedTos).size).toBe(28);
       expect(new Set(groupedTos)).toEqual(new Set(OPS_NAV_ITEMS.map((item) => item.to)));
       expect(OPS_NAV_ITEMS.every((item) => Boolean(item.desktopGroup))).toBe(true);
       expect(OPS_NAV_ITEMS.some((item) => item.to === '/ops/design-system')).toBe(false);
@@ -342,6 +343,7 @@ describe('opsNavConfig', () => {
       ]);
       expect(groupChildren('guests')).toEqual([
         '/ops/reservations',
+        '/ops/credit-requests',
         '/ops/messaging',
         '/ops/communications',
         '/ops/reviews'
@@ -553,7 +555,7 @@ describe('opsNavConfig', () => {
       expect(OPS_MOBILE_TAB_ROUTE_PREFIXES).toEqual({
         home: ['/ops'],
         calendar: ['/ops/calendar', '/ops/sync'],
-        guests: ['/ops/reservations', '/ops/messaging', '/ops/communications', '/ops/reviews'],
+        guests: ['/ops/reservations', '/ops/credit-requests', '/ops/messaging', '/ops/communications', '/ops/reviews'],
         finance: [
           '/ops/payments',
           '/ops/promo-codes',
@@ -606,7 +608,7 @@ describe('opsNavConfig', () => {
       expect(OPS_MORE_GROUPS.map((group) => group.items.map((item) => item.to))).toEqual([
         ['/ops'],
         ['/ops/calendar', '/ops/calendar/work-windows', '/ops/sync'],
-        ['/ops/reservations', '/ops/messaging', '/ops/communications', '/ops/reviews'],
+        ['/ops/reservations', '/ops/credit-requests', '/ops/messaging', '/ops/communications', '/ops/reviews'],
         [
           '/ops/payments',
           '/ops/promo-codes',

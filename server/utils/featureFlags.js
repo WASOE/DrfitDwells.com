@@ -258,6 +258,17 @@ const featureFlags = {
       process.env.RESERVATION_CREDIT_REQUESTS_ENABLED,
       false
     );
+  },
+
+  /**
+   * Batch 3: OPS approval + canonical credit-conversion execution. Default OFF.
+   * Requires RESERVATION_CREDIT_REQUESTS_ENABLED for guest requests.
+   */
+  isReservationCreditApprovalEnabled() {
+    return this._parseBooleanWithDefault(
+      process.env.RESERVATION_CREDIT_APPROVAL_ENABLED,
+      false
+    );
   }
 };
 

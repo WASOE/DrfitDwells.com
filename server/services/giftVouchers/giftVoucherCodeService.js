@@ -35,12 +35,12 @@ function isVoucherCodeFormatValid(code) {
   return /^DD-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/.test(normalized);
 }
 
-async function generateUniqueVoucherCode({ maxAttempts = 20 } = {}) {
+async function generateUniqueVoucherCode({ maxAttempts = 20, session = null } = {}) {
   const safeMax = Math.max(1, Number(maxAttempts) || 20);
   for (let attempt = 1; attempt <= safeMax; attempt += 1) {
     const code = generateVoucherCode();
     // eslint-disable-next-line no-await-in-loop
-    const existing = await GiftVoucher.exists({ code });
+    const existing = await GiftVoucher.exists({ code }).session(session);
     if (!existing) {
       return { code, attempts: attempt };
     }

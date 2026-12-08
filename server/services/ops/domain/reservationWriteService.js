@@ -139,6 +139,29 @@ function scheduleOpsPushSafely(method, args) {
   }
 }
 
+/**
+ * Non-database effects are published only after a surrounding transaction has
+ * committed. Callers without a session publish inline after their durable save.
+ */
+function publishReservationStatusTransition({
+  bookingId,
+  previousStatus,
+  nextStatus,
+  transitionKind
+}) {
+  notifyMessageOrchestratorSafely('notifyBookingStatusChange', {
+    bookingId,
+    previousStatus,
+    nextStatus,
+    transitionKind
+  });
+  scheduleOpsPushSafely('notifyOpsPushBookingStatusChange', {
+    bookingId,
+    previousStatus,
+    nextStatus
+  });
+}
+
 const ALLOWED_TRANSITIONS = {
   confirm: { from: ['pending'], to: 'confirmed', action: ACTIONS.OPS_RESERVATION_CONFIRM },
   checkIn: { from: ['confirmed'], to: 'in_house', action: ACTIONS.OPS_RESERVATION_CHECK_IN },
@@ -164,8 +187,8 @@ function getIdempotencyFromContext(ctx, action, bookingId) {
   });
 }
 
-async function loadBookingOrFail(bookingId) {
-  const booking = await Booking.findById(bookingId);
+async function loadBookingOrFail(bookingId, session = null) {
+  const booking = await Booking.findById(bookingId).session(session);
   if (!booking) {
     throw createDomainError('validation', 'Reservation not found', { bookingId }, 404);
   }
@@ -479,6 +502,118 @@ function bookingHasRecordedCashPayment(booking) {
   return Number.isFinite(booking?.stripePaidAmountCents) && Number(booking.stripePaidAmountCents) > 0;
 }
 
+/**
+ * Complete deferred compensation issuance for an internal credit conversion.
+ *
+ * Runs AFTER the canonical cancellation has been committed (durable). Issues
+ * the compensation voucher via issueCancellationCompensationVoucherService and
+ * persists its evidence (id + code) on the settlement, clearing
+ * creditIssuancePending. Idempotent: if the voucher already exists, its
+ * evidence is persisted without re-issuing.
+ *
+ * A booking whose cancellation was only saved inside an uncommitted
+ * transaction is NOT treated as durably cancelled here; callers invoke this
+ * after the commit point.
+ */
+async function completeDeferredCreditIssuance({
+  bookingId,
+  actorId = 'ops',
+  reason = null,
+  idempotencyKey = null,
+  session = null
+} = {}) {
+  const booking = await loadBookingOrFail(bookingId, session);
+  const settlement = booking.cancellationSettlement;
+  if (!settlement || settlement.internalCreditConversion !== true) {
+    return { booking, compensationVoucher: null };
+  }
+  if (booking.status !== 'cancelled') {
+    throw createDomainError(
+      'conflict',
+      'Compensation credit cannot be issued before durable cancellation',
+      { bookingId: String(booking._id), status: booking.status },
+      409
+    );
+  }
+
+  const creditAmountCents = Number(settlement.creditAmountCents) || 0;
+  if (creditAmountCents <= 0) {
+    return { booking, compensationVoucher: null };
+  }
+
+  // Already issued with durable evidence: nothing to do.
+  let voucher = null;
+  if (settlement.compensationGiftVoucherId) {
+    const GiftVoucher = require('../../../models/GiftVoucher');
+    voucher = await GiftVoucher.findById(settlement.compensationGiftVoucherId).session(session).lean();
+    if (voucher) {
+      const {
+        ISSUANCE_SOURCE_CANCELLATION_COMPENSATION
+      } = require('../../giftVouchers/giftVoucherIssuance');
+      const matchesSettlement =
+        String(voucher.sourceReservationId || '') === String(booking._id) &&
+        voucher.issuanceSource === ISSUANCE_SOURCE_CANCELLATION_COMPENSATION &&
+        voucher.status === 'active' &&
+        Number(voucher.amountOriginalCents) === creditAmountCents &&
+        Number(voucher.balanceRemainingCents) === creditAmountCents &&
+        Boolean(voucher.code);
+      if (!matchesSettlement) {
+        throw createDomainError(
+          'conflict',
+          'Existing compensation voucher does not match the pending settlement',
+          { bookingId: String(booking._id), giftVoucherId: String(voucher._id) },
+          409
+        );
+      }
+
+      // Recover any crash that persisted the voucher reference before clearing
+      // the pending marker or recording the code.
+      if (
+        settlement.creditIssuancePending === true ||
+        settlement.compensationVoucherCode !== voucher.code
+      ) {
+        booking.cancellationSettlement.compensationVoucherCode = voucher.code;
+        booking.cancellationSettlement.creditIssuancePending = false;
+        booking.markModified('cancellationSettlement');
+        await booking.save({ validateBeforeSave: false, session });
+      }
+    }
+  }
+
+  if (!voucher) {
+    const {
+      issueCancellationCompensationVoucher
+    } = require('../../giftVouchers/issueCancellationCompensationVoucherService');
+    const issued = await issueCancellationCompensationVoucher({
+      reservationId: booking._id,
+      creditAmountCents,
+      recipientEmail: deriveCancelRecipientEmail(null, booking),
+      recipientName: deriveCancelRecipientName(null, booking),
+      actor: actorId,
+      reason: normalizeTrimmedReason(reason) || 'management_approved_credit_conversion',
+      idempotencyKey,
+      session
+    });
+
+    // Persist the issuance evidence on the settlement and clear the marker.
+    booking.cancellationSettlement.compensationGiftVoucherId = issued.giftVoucherId;
+    booking.cancellationSettlement.compensationVoucherCode = issued.code || null;
+    booking.cancellationSettlement.creditIssuancePending = false;
+    booking.markModified('cancellationSettlement');
+    await booking.save({ validateBeforeSave: false, session });
+    voucher = issued;
+  }
+
+  return {
+    booking,
+    compensationVoucher: {
+      giftVoucherId: String(voucher.giftVoucherId || voucher._id),
+      code: voucher.code || null,
+      idempotentReplay: voucher.idempotentReplay === true
+    }
+  };
+}
+
 function assertCashRefundWithinAuthoritativeCap(amountCents, booking, { field = 'cashRefundAmountCents' } = {}) {
   const max = computeMaxCashRefundableCents(booking);
   const amount = Math.trunc(Number(amountCents));
@@ -710,7 +845,8 @@ async function buildCreditsIssuedCancellationSettlement({
   recordedAt,
   booking,
   ctx,
-  missingReasonMessage
+  missingReasonMessage,
+  deferVoucherIssuance = false
 }) {
   const normalizedReason = normalizeTrimmedReason(reason);
   if (!normalizedReason) {
@@ -752,19 +888,22 @@ async function buildCreditsIssuedCancellationSettlement({
 
   const idempotencyKey = ctx?.idempotencyKey || ctx?.req?.headers?.['x-idempotency-key'] || null;
 
-  let voucherResult;
-  try {
-    voucherResult = await issueCancellationCompensationVoucher({
-      reservationId: booking._id,
-      creditAmountCents: creditRaw,
-      recipientEmail,
-      recipientName: deriveCancelRecipientName(settlement, booking),
-      actor: actorId,
-      reason: normalizedReason,
-      idempotencyKey
-    });
-  } catch (err) {
-    mapIssuerError(err);
+  let voucherResult = null;
+  if (!deferVoucherIssuance) {
+    try {
+      voucherResult = await issueCancellationCompensationVoucher({
+        reservationId: booking._id,
+        creditAmountCents: creditRaw,
+        recipientEmail,
+        recipientName: deriveCancelRecipientName(settlement, booking),
+        actor: actorId,
+        reason: normalizedReason,
+        idempotencyKey,
+        session: ctx?.session || null
+      });
+    } catch (err) {
+      mapIssuerError(err);
+    }
   }
 
   const financialSnapshot = buildCancelFinancialSnapshot(booking, recordedAt);
@@ -774,26 +913,104 @@ async function buildCreditsIssuedCancellationSettlement({
     settlementRecordedAt: recordedAt,
     settlementRecordedByActorId: actorId,
     creditAmountCents: creditRaw,
-    compensationGiftVoucherId: voucherResult.giftVoucherId,
+    compensationGiftVoucherId: voucherResult?.giftVoucherId || null,
+    // Deferral marker: the compensation voucher is only issued AFTER the
+    // cancellation is durably persisted, never before it.
+    ...(deferVoucherIssuance ? { creditIssuancePending: true } : {}),
     financialSnapshot
   };
 
   return {
     cancellationSettlement,
-    compensationVoucher: {
-      giftVoucherId: voucherResult.giftVoucherId,
-      code: voucherResult.code,
-      idempotentReplay: voucherResult.idempotentReplay,
-      issuanceSource: voucherResult.issuanceSource,
-      sourceReservationId: voucherResult.sourceReservationId
-    }
+    compensationVoucher: voucherResult
+      ? {
+          giftVoucherId: voucherResult.giftVoucherId,
+          code: voucherResult.code,
+          idempotentReplay: voucherResult.idempotentReplay,
+          issuanceSource: voucherResult.issuanceSource,
+          sourceReservationId: voucherResult.sourceReservationId
+        }
+      : null,
+    pendingIssuance: deferVoucherIssuance
+      ? {
+          recipientEmail,
+          recipientName: deriveCancelRecipientName(settlement, booking),
+          idempotencyKey,
+          creditAmountCents: creditRaw
+        }
+      : null
   };
 }
 
 async function normalizeCancelSettlement({ settlement, reason, actorId, recordedAt, booking, ctx }) {
+  // Internally-authorized credit conversion (Batch 3). Only the server approval
+  // orchestrator sets ctx.internalCreditConversion; it is never client-controlled.
+  if (settlement && settlement.internalCreditConversion === true && ctx && ctx.internalCreditConversion === true) {
+    const {
+      voidOutstandingInstallmentsForCreditConversion
+    } = require('../../splitCancellationSettlementService');
+    const BookingInstallmentModel = require('../../../models/BookingInstallment');
+    const installmentCount = await BookingInstallmentModel.countDocuments({
+      bookingId: booking._id
+    }).session(ctx.session || null);
+    let voidedInstallmentIds = [];
+    if (installmentCount > 0) {
+      const voidResult = await voidOutstandingInstallmentsForCreditConversion({
+        bookingId: booking._id,
+        stripe: ctx.stripe || null,
+        now: recordedAt,
+        session: ctx.session || null
+      });
+      voidedInstallmentIds = voidResult.voidedInstallmentIds;
+    }
+    const creditAmountCents = Number(settlement.creditAmountCents);
+    if (!Number.isInteger(creditAmountCents) || creditAmountCents < 0) {
+      throw createDomainError('validation', 'Internal credit conversion requires a non-negative integer credit amount', {}, 400);
+    }
+    if (creditAmountCents === 0) {
+      // Fully voucher-funded: no new credit issuance; restoration handled by the orchestrator.
+      const financialSnapshot = buildCancelFinancialSnapshot(booking, recordedAt);
+      return {
+        cancellationSettlement: {
+          outcome: 'credits_issued',
+          reason: normalizeTrimmedReason(reason) || 'management_approved_credit_conversion',
+          settlementRecordedAt: recordedAt,
+          settlementRecordedByActorId: actorId,
+          creditAmountCents: 0,
+          internalCreditConversion: true,
+          executionId: ctx.executionId || null,
+          compensationVoucherCode: null,
+          voidedInstallmentIds,
+          financialSnapshot
+        },
+        compensationVoucher: null,
+        stayCredits: []
+      };
+    }
+    const built = await buildCreditsIssuedCancellationSettlement({
+      settlement: { ...settlement, creditAmountCents },
+      reason: normalizeTrimmedReason(reason) || 'management_approved_credit_conversion',
+      actorId,
+      recordedAt,
+      booking,
+      ctx,
+      missingReasonMessage: 'reason is required when issuing stay credit on cancel',
+      // Compensation vouchers are issued only AFTER the durable cancellation.
+      deferVoucherIssuance: true
+    });
+    built.cancellationSettlement.internalCreditConversion = true;
+    built.cancellationSettlement.executionId = ctx.executionId || null;
+    built.cancellationSettlement.compensationVoucherCode =
+      built.compensationVoucher?.code || null;
+    built.cancellationSettlement.voidedInstallmentIds = voidedInstallmentIds;
+    return built;
+  }
+
   // SP7: split bookings use deterministic installment allocation (stay credit / policy / forfeit).
   const BookingInstallment = require('../../../models/BookingInstallment');
-  const installmentCount = await BookingInstallment.countDocuments({ bookingId: booking._id });
+  const installmentCount = await BookingInstallment.countDocuments({
+    bookingId: booking._id
+  }).session(ctx?.session || null);
   if (installmentCount > 0) {
     const {
       settleSplitBookingCancellation
@@ -810,7 +1027,8 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
       now: recordedAt,
       stripe,
       legacyPolicySnapshot: evidence.snapshot,
-      policyEvidenceSource: evidence.source
+      policyEvidenceSource: evidence.source,
+      session: ctx?.session || null
     });
     if (split.skipped) {
       // fall through to manual settlement
@@ -933,7 +1151,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     return remembered;
   }
 
-  const booking = await loadBookingOrFail(bookingId);
+  const booking = await loadBookingOrFail(bookingId, ctx.session || null);
   if (!config.from.includes(booking.status)) {
     throw createDomainError(
       'invalid_transition',
@@ -988,7 +1206,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
         namespace: 'ops'
       }
     },
-    { req: ctx.req }
+    { req: ctx.req, session: ctx.session || null }
   );
 
   booking.status = nextStatus;
@@ -1002,9 +1220,17 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
   booking.provenance.lastTransitionAt = settlementRecordedAt;
   booking.provenance.lastTransition = kind;
   booking.markModified('provenance');
-  await booking.save({ validateBeforeSave: false });
+  // The canonical cancellation is saved here. It is durable only once the
+  // surrounding transaction (when used) COMMITS. Compensation voucher issuance
+  // is deferred to completeDeferredCreditIssuance, which runs AFTER that commit
+  // — never inside the same uncommitted transaction.
+  await booking.save({ validateBeforeSave: false, session: ctx.session || null });
 
-  if (kind === 'confirm' || kind === 'cancel') {
+  if (
+    (kind === 'confirm' || kind === 'cancel') &&
+    !(ctx && ctx.suppressLifecycleEmail === true) &&
+    !ctx.session
+  ) {
     const lifecycleEmailResult = await sendLifecycleStatusEmail({ booking, kind });
     if (!lifecycleEmailResult.success) {
       console.error('[reservation-email] Lifecycle email failed:', {
@@ -1016,7 +1242,12 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     }
   }
 
-  if (kind === 'cancel' && compensationVoucher) {
+  if (
+    kind === 'cancel' &&
+    compensationVoucher &&
+    !(ctx && ctx.suppressLifecycleEmail === true) &&
+    !ctx.session
+  ) {
     await sendStayCreditEmailSafely({
       booking,
       compensationVoucher,
@@ -1045,7 +1276,8 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
             tombstonedAt: new Date(),
             tombstoneReason: nextStatus === 'cancelled' ? 'reservation_cancelled' : 'reservation_completed'
           }
-        }
+        },
+        ctx.session ? { session: ctx.session } : {}
       );
     } catch (err) {
       tombstoneError = err;
@@ -1055,7 +1287,8 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
       booking,
       bookingId: booking._id,
       lifecycleSource:
-        nextStatus === 'cancelled' ? LIFECYCLE_SOURCES.CANCEL : LIFECYCLE_SOURCES.COMPLETE
+        nextStatus === 'cancelled' ? LIFECYCLE_SOURCES.CANCEL : LIFECYCLE_SOURCES.COMPLETE,
+      session: ctx.session || null
     });
 
     // S1.7 §24.44.14: Booking already ceased blocking; release never reopens it.
@@ -1064,7 +1297,8 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
       bookingId: booking._id,
       lifecycleSource:
         nextStatus === 'cancelled' ? LIFECYCLE_SOURCES.CANCEL : LIFECYCLE_SOURCES.COMPLETE,
-      openManualReviewItemFn: openManualReviewItem
+      openManualReviewItemFn: openManualReviewItem,
+      session: ctx.session || null
     });
 
     if (tombstoneError) {
@@ -1072,18 +1306,14 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     }
   }
 
-  notifyMessageOrchestratorSafely('notifyBookingStatusChange', {
-    bookingId: booking._id,
-    previousStatus: before.status,
-    nextStatus,
-    transitionKind: kind
-  });
-
-  scheduleOpsPushSafely('notifyOpsPushBookingStatusChange', {
-    bookingId: booking._id,
-    previousStatus: before.status,
-    nextStatus
-  });
+  if (!ctx.session) {
+    publishReservationStatusTransition({
+      bookingId: booking._id,
+      previousStatus: before.status,
+      nextStatus,
+      transitionKind: kind
+    });
+  }
 
   const result = {
     reservationId: String(booking._id),
@@ -1093,7 +1323,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
       : {}),
     ...(compensationVoucher ? { compensationVoucher } : {})
   };
-  rememberResult(idemKey, result);
+  if (!ctx.session) rememberResult(idemKey, result);
   return result;
 }
 
@@ -2671,5 +2901,7 @@ module.exports = {
   DATE_EDIT_CANONICAL_MRI_CATEGORY,
   DATE_EDIT_ALLOWED_STATUSES,
   computeMaxCashRefundableCents,
-  assertCashRefundWithinAuthoritativeCap
+  assertCashRefundWithinAuthoritativeCap,
+  completeDeferredCreditIssuance,
+  publishReservationStatusTransition
 };

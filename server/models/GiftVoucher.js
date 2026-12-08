@@ -182,6 +182,17 @@ const giftVoucherSchema = new mongoose.Schema(
         message: 'balanceRemainingCents must be an integer'
       }
     },
+    /** Idempotency guard for credit-request restoration top-ups (one per request). */
+    restoredForCreditRequestIds: { type: [String], default: [] },
+    /** Durable evidence of ACTUAL restored amounts applied per credit request. */
+    restoredForCreditRequests: {
+      type: [{
+        requestId: { type: String, required: true },
+        amountCents: { type: Number, required: true, min: 0 },
+        restoredAt: { type: Date, default: Date.now }
+      }],
+      default: []
+    },
     physicalCardFeeCents: {
       type: Number,
       default: 0,
