@@ -61,3 +61,23 @@ test('the OPS credit-approval surface returns 503 on standalone MongoDB', async 
   assert.equal(response.body.success, false);
   assert.equal(response.body.code, 'CREDIT_APPROVAL_REQUIRES_TRANSACTIONS');
 });
+
+test('the OPS credit-request list is routed before the generic reservation detail route', async () => {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/ops/reservations', (req, res, next) => {
+    req.user = { id: 'ops-test', role: 'admin', email: 'ops@test.local' };
+    next();
+  });
+  app.use('/api/ops/reservations', require('../routes/ops/modules/reservationsRoutes'));
+
+  process.env.RESERVATION_CREDIT_APPROVAL_ENABLED = '0';
+  const disabled = await request(app).get('/api/ops/reservations/credit-requests');
+  assert.equal(disabled.status, 404, JSON.stringify(disabled.body));
+  assert.equal(disabled.body.success, false);
+
+  process.env.RESERVATION_CREDIT_APPROVAL_ENABLED = '1';
+  const standalone = await request(app).get('/api/ops/reservations/credit-requests');
+  assert.equal(standalone.status, 503, JSON.stringify(standalone.body));
+  assert.equal(standalone.body.code, 'CREDIT_APPROVAL_REQUIRES_TRANSACTIONS');
+});
