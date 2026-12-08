@@ -19,6 +19,7 @@ const Cabin = require('../models/Cabin');
 const Booking = require('../models/Booking');
 const BookingInstallment = require('../models/BookingInstallment');
 const GiftVoucher = require('../models/GiftVoucher');
+const GiftVoucherEvent = require('../models/GiftVoucherEvent');
 const ReservationCreditRequest = require('../models/ReservationCreditRequest');
 const CancellationPolicy = require('../models/CancellationPolicy');
 const { formatSofiaDateOnly } = require('../utils/dateTime');
@@ -88,6 +89,7 @@ test.before(async () => {
     Booking.syncIndexes(),
     BookingInstallment.syncIndexes(),
     GiftVoucher.syncIndexes(),
+    GiftVoucherEvent.syncIndexes(),
     ReservationCreditRequest.syncIndexes()
   ]);
   await seedDefaultCancellationPolicies();
@@ -111,6 +113,7 @@ test.beforeEach(async () => {
     Booking.deleteMany({}),
     BookingInstallment.deleteMany({}),
     GiftVoucher.deleteMany({}),
+    GiftVoucherEvent.collection.deleteMany({}),
     ReservationCreditRequest.deleteMany({})
   ]);
   emailService.sendEmail = async () => ({ success: true, method: 'test-stub' });
@@ -249,4 +252,101 @@ test('a FAILED cancellation never issues a compensation voucher', async () => {
   assert.equal(bookingAfter.status, 'confirmed');
   const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
   assert.equal(issued.length, 0, 'no voucher may exist after a failed cancellation');
+});
+
+test('a transaction failure AFTER voucher creation rolls issuance back and recovery succeeds once', async (t) => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const request = await createPendingRequest(booking);
+
+  // Fail the settlement-evidence save after the real voucher AND event inserts.
+  // All three writes use the issuance transaction, so the failure must roll the
+  // voucher and event back while leaving the earlier cancellation committed.
+  const realBookingSave = Booking.prototype.save;
+  let failEvidenceSave = true;
+  Booking.prototype.save = async function patchedSave(...args) {
+    if (failEvidenceSave && this.cancellationSettlement?.compensationGiftVoucherId) {
+      throw new Error('forced transaction failure after voucher creation');
+    }
+    return realBookingSave.apply(this, args);
+  };
+  t.after(() => {
+    Booking.prototype.save = realBookingSave;
+  });
+
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, false);
+  assert.equal(first.code, 'CREDIT_ISSUANCE_FAILED');
+
+  const afterFailure = await Booking.findById(booking._id).lean();
+  assert.equal(afterFailure.status, 'cancelled');
+  assert.equal(afterFailure.cancellationSettlement?.creditIssuancePending, true);
+  assert.equal(await GiftVoucher.countDocuments({ sourceReservationId: booking._id }), 0);
+  assert.equal(await GiftVoucherEvent.countDocuments({ type: 'compensation_issued' }), 0);
+
+  failEvidenceSave = false;
+  const second = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(second.ok, true, JSON.stringify(second.code));
+
+  const bookingAfter = await Booking.findById(booking._id).lean();
+  assert.equal(bookingAfter.status, 'cancelled');
+  assert.equal(bookingAfter.cancellationSettlement?.creditIssuancePending, false);
+  assert.ok(bookingAfter.cancellationSettlement?.compensationVoucherCode);
+  const issuedAfter = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issuedAfter.length, 1);
+  assert.equal(
+    await GiftVoucherEvent.countDocuments({
+      giftVoucherId: issuedAfter[0]._id,
+      type: 'compensation_issued'
+    }),
+    1
+  );
+});
+
+test('a crash AFTER cancellation but BEFORE issuance: creditIssuancePending is recovered', async (t) => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const request = await createPendingRequest(booking);
+
+  // The compensation issuance fails on the FIRST attempt (after the canonical
+  // cancellation has already committed).
+  const voucherService = require('../services/giftVouchers/issueCancellationCompensationVoucherService');
+  const realIssue = voucherService.issueCancellationCompensationVoucher;
+  let failNext = true;
+  voucherService.issueCancellationCompensationVoucher = async (...args) => {
+    if (failNext) throw new Error('issuance failed after durable cancellation');
+    return realIssue(...args);
+  };
+  t.after(() => {
+    voucherService.issueCancellationCompensationVoucher = realIssue;
+  });
+
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, false);
+  assert.equal(first.code, 'CREDIT_ISSUANCE_FAILED');
+
+  // The cancellation IS durable, but NO voucher exists and the deferral marker
+  // is still pending.
+  const afterFailure = await Booking.findById(booking._id).lean();
+  assert.equal(afterFailure.status, 'cancelled');
+  assert.equal(afterFailure.cancellationSettlement?.creditIssuancePending, true);
+  const issuedAfterFailure = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issuedAfterFailure.length, 0);
+
+  // Recovery with a working issuer: complete the deferred issuance, persist
+  // evidence, and only THEN finalize approval.
+  failNext = false;
+  const second = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(second.ok, true, JSON.stringify(second.code));
+
+  const afterRecovery = await Booking.findById(booking._id).lean();
+  assert.equal(afterRecovery.cancellationSettlement?.creditIssuancePending, false);
+  assert.ok(afterRecovery.cancellationSettlement?.compensationVoucherCode);
+  const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issued.length, 1);
+  assert.equal(issued[0].status, 'active');
+  assert.equal(issued[0].balanceRemainingCents, 20000);
+
+  const requestAfter = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(requestAfter.status, 'approved');
 });

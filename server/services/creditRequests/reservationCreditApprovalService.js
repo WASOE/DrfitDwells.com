@@ -48,8 +48,14 @@ const {
   sendCreditApprovalNotification,
   sendCreditDeniedNotification
 } = require('./reservationCreditNotificationService');
-const { transitionReservation } = require('../ops/domain/reservationWriteService');
+const {
+  transitionReservation,
+  completeDeferredCreditIssuance
+} = require('../ops/domain/reservationWriteService');
 const { canUseMongoTransactions } = require('../../utils/mongoTransactions');
+const {
+  ISSUANCE_SOURCE_CANCELLATION_COMPENSATION
+} = require('../giftVouchers/giftVoucherIssuance');
 
 /** Server-side stay-credit issuance minimum (€100), shared with the settlement engine. */
 const MIN_CREDIT_AMOUNT_CENTS = 10000;
@@ -197,6 +203,48 @@ function conversionCancellationEvidence(booking, approvedBreakdown, executionId)
     executionId: String(settlement.executionId),
     compensationVoucherCode: settlement.compensationVoucherCode || null
   };
+}
+
+/**
+ * Verify that the compensation voucher actually EXISTS and its issuance
+ * evidence is persisted BEFORE an approval is finalized. For an internal
+ * credit conversion with a positive credit amount, the settlement must carry
+ * the voucher id AND code, and the actual instrument must be active with the
+ * exact approved amount. Anything else fails closed.
+ */
+async function verifyCreditIssuanceEvidence(booking) {
+  const settlement = booking?.cancellationSettlement;
+  if (!settlement || settlement.internalCreditConversion !== true) return { ok: true };
+  const creditAmountCents = Number(settlement.creditAmountCents) || 0;
+  if (creditAmountCents <= 0) return { ok: true };
+
+  if (settlement.creditIssuancePending === true) {
+    return { ok: false, code: 'CREDIT_ISSUANCE_PENDING' };
+  }
+  if (!settlement.compensationGiftVoucherId || !settlement.compensationVoucherCode) {
+    return { ok: false, code: 'CREDIT_ISSUANCE_EVIDENCE_MISSING' };
+  }
+  const voucher = await GiftVoucher.findById(settlement.compensationGiftVoucherId).lean();
+  if (!voucher) return { ok: false, code: 'CREDIT_ISSUANCE_VOUCHER_MISSING' };
+  if (String(voucher.code || '') !== String(settlement.compensationVoucherCode)) {
+    return { ok: false, code: 'CREDIT_ISSUANCE_CODE_MISMATCH' };
+  }
+  if (String(voucher.sourceReservationId || '') !== String(booking._id)) {
+    return { ok: false, code: 'CREDIT_ISSUANCE_SOURCE_MISMATCH' };
+  }
+  if (voucher.issuanceSource !== ISSUANCE_SOURCE_CANCELLATION_COMPENSATION) {
+    return { ok: false, code: 'CREDIT_ISSUANCE_SOURCE_MISMATCH' };
+  }
+  if (String(voucher.status) !== 'active') {
+    return { ok: false, code: 'CREDIT_ISSUANCE_VOUCHER_NOT_ACTIVE' };
+  }
+  if (Number(voucher.amountOriginalCents) !== creditAmountCents) {
+    return { ok: false, code: 'CREDIT_ISSUANCE_AMOUNT_MISMATCH' };
+  }
+  if (Number(voucher.balanceRemainingCents) !== creditAmountCents) {
+    return { ok: false, code: 'CREDIT_ISSUANCE_AMOUNT_MISMATCH' };
+  }
+  return { ok: true };
 }
 
 /** Recover the issued voucher code from DURABLE settlement evidence. */
@@ -668,6 +716,53 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
         )
       }
     });
+
+    // Complete deferred compensation issuance. The canonical cancellation is
+    // durable by now (committed), so issuing here can never leave a voucher
+    // spendable on an active reservation. A failure parks for review and is
+    // recoverable on the next run (creditIssuancePending stays true).
+    booking = await Booking.findById(request.bookingId);
+    if (booking?.cancellationSettlement?.creditIssuancePending === true) {
+      try {
+        await withExecutionFence(requestId, fence, owner, async (session) =>
+          completeDeferredCreditIssuance({
+            bookingId: request.bookingId,
+            actorId: ctx.actorId || 'ops',
+            reason: ctx.reason || 'management_approved_credit_conversion',
+            idempotencyKey: `reservation-credit-approval:${requestId}`,
+            session
+          })
+        );
+      } catch (issuanceError) {
+        await tryPersistExecutionProgress(requestId, fence, {
+          phase: 'blocked_issuance_failed',
+          blockedCode: 'CREDIT_ISSUANCE_FAILED',
+          blockedAt: now,
+          blockedDetails: { message: issuanceError?.message || String(issuanceError) }
+        });
+        const parked = await parkToNeedsReview(requestId, fence, 'CREDIT_ISSUANCE_FAILED', now);
+        if (!parked) return { ok: false, code: 'PARK_CONFLICT', status: 'processing' };
+        return { ok: false, code: 'CREDIT_ISSUANCE_FAILED', status: 'needs_review' };
+      }
+      booking = await Booking.findById(request.bookingId);
+      await persistExecutionProgress(requestId, fence, {
+        compensationVoucherCode: booking.cancellationSettlement?.compensationVoucherCode || null
+      });
+    }
+
+    // NEVER finalize approval until the actual compensation voucher exists and
+    // its issuance evidence is persisted on the settlement.
+    const issuanceCheck = await verifyCreditIssuanceEvidence(booking);
+    if (!issuanceCheck.ok) {
+      await tryPersistExecutionProgress(requestId, fence, {
+        phase: 'blocked_issuance_incomplete',
+        blockedCode: issuanceCheck.code,
+        blockedAt: now
+      });
+      const parked = await parkToNeedsReview(requestId, fence, issuanceCheck.code, now);
+      if (!parked) return { ok: false, code: 'PARK_CONFLICT', status: 'processing' };
+      return { ok: false, code: issuanceCheck.code, status: 'needs_review' };
+    }
 
     // Finalize the request only once all required operations are complete.
     const finalizedRequest = await ReservationCreditRequest.findById(requestId);
