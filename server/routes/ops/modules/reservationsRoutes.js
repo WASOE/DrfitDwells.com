@@ -4,6 +4,7 @@ const { validateId } = require('../../../middleware/validateId');
 const Booking = require('../../../models/Booking');
 const ReservationCreditRequest = require('../../../models/ReservationCreditRequest');
 const featureFlags = require('../../../utils/featureFlags');
+const { canUseMongoTransactions } = require('../../../utils/mongoTransactions');
 const {
   approveReservationCreditRequest,
   denyReservationCreditRequest,
@@ -669,11 +670,24 @@ router.post('/:id/actions/add-note', async (req, res) => {
 
 /* ------------------------------------------------------------------ *
  * Reservation credit requests (Batch 3): OPS approval + denial.
- * Gated by RESERVATION_CREDIT_APPROVAL_ENABLED (default off).
+ * Gated by RESERVATION_CREDIT_APPROVAL_ENABLED (default off) and fail-closed
+ * unless the active MongoDB deployment supports transactions.
  * ------------------------------------------------------------------ */
 
-function creditApprovalEnabled() {
-  return featureFlags.isReservationCreditApprovalEnabled();
+async function requireCreditApprovalActivation(res) {
+  if (!featureFlags.isReservationCreditApprovalEnabled()) {
+    res.status(404).json({ success: false, message: 'Not found' });
+    return false;
+  }
+  if (!(await canUseMongoTransactions())) {
+    res.status(503).json({
+      success: false,
+      code: 'CREDIT_APPROVAL_REQUIRES_TRANSACTIONS',
+      message: 'Reservation credit approval is unavailable because MongoDB transactions are not supported.'
+    });
+    return false;
+  }
+  return true;
 }
 
 function mapCreditRequestListItem(r) {
@@ -710,7 +724,7 @@ function mapCreditRequestListItem(r) {
 router.get('/credit-requests', async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
-    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    if (!(await requireCreditApprovalActivation(res))) return;
     const status = typeof req.query.status === 'string' ? req.query.status : 'actionable';
     const filter =
       status === 'all'
@@ -741,7 +755,7 @@ router.get('/credit-requests', async (req, res) => {
 router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
-    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    if (!(await requireCreditApprovalActivation(res))) return;
     const request = await ReservationCreditRequest.findById(req.params.id).lean();
     if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
     const booking = await Booking.findById(request.bookingId)
@@ -821,7 +835,7 @@ router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
 router.post('/credit-requests/:id/recover', validateId('id'), async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
-    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    if (!(await requireCreditApprovalActivation(res))) return;
     const request = await ReservationCreditRequest.findById(req.params.id).lean();
     if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
     if (request.status !== 'processing') {
@@ -868,7 +882,7 @@ router.post('/credit-requests/:id/recover', validateId('id'), async (req, res) =
 router.post('/credit-requests/:id/approve', validateId('id'), async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
-    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    if (!(await requireCreditApprovalActivation(res))) return;
     const result = await approveReservationCreditRequest({
       requestId: req.params.id,
       ctx: {
@@ -894,7 +908,7 @@ router.post('/credit-requests/:id/approve', validateId('id'), async (req, res) =
 router.post('/credit-requests/:id/deny', validateId('id'), async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
-    if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
+    if (!(await requireCreditApprovalActivation(res))) return;
     const result = await denyReservationCreditRequest({
       requestId: req.params.id,
       ctx: {
@@ -915,4 +929,3 @@ router.post('/credit-requests/:id/deny', validateId('id'), async (req, res) => {
 });
 
 module.exports = router;
-

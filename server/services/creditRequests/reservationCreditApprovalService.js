@@ -50,7 +50,8 @@ const {
 } = require('./reservationCreditNotificationService');
 const {
   transitionReservation,
-  completeDeferredCreditIssuance
+  completeDeferredCreditIssuance,
+  publishReservationStatusTransition
 } = require('../ops/domain/reservationWriteService');
 const { canUseMongoTransactions } = require('../../utils/mongoTransactions');
 const {
@@ -138,28 +139,28 @@ async function assertOwnedFence(requestId, fence, owner, session = null) {
 
 /**
  * Execute a financial mutation with ownership enforced AT the mutation
- * boundary: when MongoDB transactions are available, the ownership assertion
- * and the mutation run in ONE transaction, so a lost fence aborts the whole
- * mutation instead of producing a partial financial effect. On standalone
- * (no transactions), the conditional atomic guards and execution evidence
- * still apply.
+ * boundary. The ownership assertion and mutation run in ONE required
+ * transaction, so a lost fence aborts the whole mutation instead of producing
+ * a partial financial effect. Approval is unavailable on standalone MongoDB.
  */
 async function withExecutionFence(requestId, fence, owner, work) {
-  if (await canUseMongoTransactions()) {
-    const session = await mongoose.startSession();
-    try {
-      let result;
-      await session.withTransaction(async () => {
-        await assertOwnedFence(requestId, fence, owner, session);
-        result = await work(session);
-      });
-      return result;
-    } finally {
-      await session.endSession();
-    }
+  if (!(await canUseMongoTransactions())) {
+    throw new ReservationCreditApprovalError(
+      'CREDIT_APPROVAL_REQUIRES_TRANSACTIONS',
+      'Reservation credit approval requires MongoDB transaction support'
+    );
   }
-  await assertOwnedFence(requestId, fence, owner, null);
-  return work(null);
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      await assertOwnedFence(requestId, fence, owner, session);
+      result = await work(session);
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
 }
 
 /** Validate issuance limits and financial prerequisites before any mutation. */
@@ -463,6 +464,16 @@ async function acquireOwnership({ request, ctx, now }) {
  * @returns {Promise<{ ok:boolean, code?:string, request?:object }>}
  */
 async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = null, now = new Date() } = {}) {
+  // Activation is fail-closed. Check before reading or claiming the request so
+  // a standalone MongoDB deployment cannot begin an approval execution.
+  if (!(await canUseMongoTransactions())) {
+    return {
+      ok: false,
+      code: 'CREDIT_APPROVAL_REQUIRES_TRANSACTIONS',
+      status: 'unavailable'
+    };
+  }
+
   let request = await ReservationCreditRequest.findById(requestId);
   if (!request) return { ok: false, code: 'REQUEST_NOT_FOUND' };
 
@@ -610,8 +621,10 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
     } else {
       await persistExecutionProgress(requestId, fence, { phase: 'cancelling' });
 
-      // Re-verify exclusive ownership AT the mutation boundary (in-transaction
-      // when available) for the canonical financial mutation.
+      // Re-verify exclusive ownership inside the required transaction for the
+      // canonical financial mutation.
+      const previousStatus = booking.status;
+      let cancellationCommitted = false;
       try {
         settlementResult = await withExecutionFence(requestId, fence, owner, async (session) =>
           transitionReservation({
@@ -635,6 +648,7 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
             }
           })
         );
+        cancellationCommitted = true;
       } catch (cancelError) {
         // A concurrent execution may have cancelled in the meantime. Re-read and
         // require exact, execution-specific evidence before treating the
@@ -655,6 +669,14 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
           throw cancelError;
         }
         settlementResult = racedBooking.cancellationSettlement;
+      }
+      if (cancellationCommitted) {
+        publishReservationStatusTransition({
+          bookingId: request.bookingId,
+          previousStatus,
+          nextStatus: 'cancelled',
+          transitionKind: 'cancel'
+        });
       }
       booking = await Booking.findById(request.bookingId);
       await persistExecutionProgress(requestId, fence, {

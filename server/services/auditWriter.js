@@ -21,7 +21,7 @@ function normalizeDedupeKey(raw) {
 }
 
 async function appendAuditEvent(payload, options = {}) {
-  const { req } = options;
+  const { req, session = null } = options;
   if (shouldForceAuditFailure(req)) {
     const err = new Error('Forced audit failure for validation path');
     err.code = 'AUDIT_WRITE_FAILED';
@@ -48,8 +48,11 @@ async function appendAuditEvent(payload, options = {}) {
     docPayload.dedupeKey = dedupeKey;
   }
 
-  const doc = await AuditEvent.create(docPayload);
-  return doc;
+  if (session) {
+    const [doc] = await AuditEvent.create([docPayload], { session });
+    return doc;
+  }
+  return AuditEvent.create(docPayload);
 }
 
 module.exports = {

@@ -22,6 +22,10 @@ const GiftVoucher = require('../models/GiftVoucher');
 const GiftVoucherEvent = require('../models/GiftVoucherEvent');
 const ReservationCreditRequest = require('../models/ReservationCreditRequest');
 const CancellationPolicy = require('../models/CancellationPolicy');
+const AuditEvent = require('../models/AuditEvent');
+const AvailabilityBlock = require('../models/AvailabilityBlock');
+const UnitNightClaim = require('../models/UnitNightClaim');
+const CabinNightClaim = require('../models/CabinNightClaim');
 const { formatSofiaDateOnly } = require('../utils/dateTime');
 const {
   seedDefaultCancellationPolicies,
@@ -114,7 +118,11 @@ test.beforeEach(async () => {
     BookingInstallment.deleteMany({}),
     GiftVoucher.deleteMany({}),
     GiftVoucherEvent.collection.deleteMany({}),
-    ReservationCreditRequest.deleteMany({})
+    ReservationCreditRequest.deleteMany({}),
+    AuditEvent.collection.deleteMany({}),
+    AvailabilityBlock.deleteMany({}),
+    UnitNightClaim.deleteMany({}),
+    CabinNightClaim.deleteMany({})
   ]);
   emailService.sendEmail = async () => ({ success: true, method: 'test-stub' });
 });
@@ -123,10 +131,16 @@ test('replica set is available for transactions', async () => {
   assert.equal(await canUseMongoTransactions(), true);
 });
 
-test('a lease takeover mid-transaction aborts the whole financial mutation', async () => {
+test('a lease takeover mid-transaction rolls back every cancellation database side effect', async (t) => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const booking = await makeBooking({ cabinId: cabin._id });
   const request = await createPendingRequest(booking);
+  const savedCabinClaimMode = process.env.CABIN_NIGHT_CLAIM_MODE;
+  process.env.CABIN_NIGHT_CLAIM_MODE = 'authoritative';
+  t.after(() => {
+    if (savedCabinClaimMode === undefined) delete process.env.CABIN_NIGHT_CLAIM_MODE;
+    else process.env.CABIN_NIGHT_CLAIM_MODE = savedCabinClaimMode;
+  });
 
   // Another worker takes over the lease from inside the Stripe invoice call,
   // which runs inside the cancellation transaction.
@@ -156,7 +170,7 @@ test('a lease takeover mid-transaction aborts the whole financial mutation', asy
     cancellationTreatment: 'standard_policy',
     status: 'paid'
   });
-  await BookingInstallment.create({
+  const outstanding = await BookingInstallment.create({
     bookingId: booking._id,
     sequence: 2,
     amountCents: 20000,
@@ -170,14 +184,56 @@ test('a lease takeover mid-transaction aborts the whole financial mutation', asy
     stripeInvoiceId: 'in_test_1',
     stripeInvoiceStatus: 'open'
   });
+  const availabilityBlock = await AvailabilityBlock.create({
+    cabinId: cabin._id,
+    reservationId: booking._id,
+    blockType: 'reservation',
+    startDate: booking.checkIn,
+    endDate: booking.checkOut,
+    status: 'active',
+    source: 'transaction-boundary-test'
+  });
+  const unitClaim = await UnitNightClaim.create({
+    unitId: new mongoose.Types.ObjectId(),
+    night: booking.checkIn,
+    bookingId: booking._id,
+    source: 'test'
+  });
+  const cabinClaim = await CabinNightClaim.create({
+    cabinId: cabin._id,
+    night: booking.checkIn,
+    bookingId: booking._id,
+    source: 'test'
+  });
 
   const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' }, stripe });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'FENCE_LOST');
 
-  // The transaction aborted: the booking is NOT cancelled and NO voucher exists.
+  // The transaction aborted: no cancellation-scoped database mutation survives.
   const bookingAfter = await Booking.findById(booking._id).lean();
   assert.equal(bookingAfter.status, 'confirmed');
+  assert.equal(bookingAfter.cancellationSettlement ?? null, null);
+
+  const installmentAfter = await BookingInstallment.findById(outstanding._id).lean();
+  assert.equal(installmentAfter.status, 'scheduled');
+  assert.equal(installmentAfter.stripeInvoiceStatus, 'open');
+
+  const blockAfter = await AvailabilityBlock.findById(availabilityBlock._id).lean();
+  assert.equal(blockAfter.status, 'active');
+  assert.equal(blockAfter.tombstonedAt ?? null, null);
+  assert.equal(blockAfter.tombstoneReason ?? null, null);
+
+  assert.equal(
+    await AuditEvent.countDocuments({
+      entityId: String(booking._id),
+      action: 'reservation_cancel'
+    }),
+    0
+  );
+  assert.equal(await UnitNightClaim.countDocuments({ _id: unitClaim._id }), 1);
+  assert.equal(await CabinNightClaim.countDocuments({ _id: cabinClaim._id }), 1);
+
   const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
   assert.equal(issued.length, 0);
 });

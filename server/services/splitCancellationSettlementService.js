@@ -139,7 +139,8 @@ function isWithinCancellationWindow({ booking, now = new Date() }) {
 async function neutralizeStripeInvoice({
   installment,
   stripe,
-  BookingInstallmentModel = BookingInstallment
+  BookingInstallmentModel = BookingInstallment,
+  session = null
 }) {
   const invoiceId = installment.stripeInvoiceId ? String(installment.stripeInvoiceId) : null;
   if (!invoiceId || !stripe?.invoices) {
@@ -160,7 +161,8 @@ async function neutralizeStripeInvoice({
   if (status === 'void') {
     await BookingInstallmentModel.updateOne(
       { _id: installment._id },
-      { $set: { stripeInvoiceStatus: 'void', status: 'voided' } }
+      { $set: { stripeInvoiceStatus: 'void', status: 'voided' } },
+      session ? { session } : {}
     );
     return { neutralized: true, reason: 'already_void', idempotent: true };
   }
@@ -191,7 +193,8 @@ async function neutralizeStripeInvoice({
             nextPaymentAttemptAt: null,
             graceEndsAt: null
           }
-        }
+        },
+        session ? { session } : {}
       );
       return { neutralized: true, reason: 'draft_neutralized' };
     }
@@ -214,7 +217,8 @@ async function neutralizeStripeInvoice({
             nextPaymentAttemptAt: null,
             graceEndsAt: null
           }
-        }
+        },
+        session ? { session } : {}
       );
       return { neutralized: true, reason: 'open_voided' };
     }
@@ -227,7 +231,8 @@ async function neutralizeStripeInvoice({
       if (String(again.status) === 'void' || String(again.status) === 'deleted') {
         await BookingInstallmentModel.updateOne(
           { _id: installment._id },
-          { $set: { stripeInvoiceStatus: 'void', status: 'voided' } }
+          { $set: { stripeInvoiceStatus: 'void', status: 'voided' } },
+          session ? { session } : {}
         );
         return { neutralized: true, reason: 'converged_void', idempotent: true };
       }
@@ -250,13 +255,14 @@ async function settleSplitBookingCancellation({
   legacyPolicySnapshot = null,
   policyEvidenceSource = 'frozen_snapshot',
   BookingModel = Booking,
-  BookingInstallmentModel = BookingInstallment
+  BookingInstallmentModel = BookingInstallment,
+  session = null
 } = {}) {
   if (!booking?._id) {
     throw new SplitCancellationSettlementError('BOOKING_REQUIRED', 'Booking is required');
   }
 
-  const liveBooking = (await BookingModel.findById(booking._id)) || booking;
+  const liveBooking = (await BookingModel.findById(booking._id).session(session)) || booking;
 
   // Idempotent replay if allocation already recorded (cash may still be pending).
   if (
@@ -280,9 +286,9 @@ async function settleSplitBookingCancellation({
     };
   }
 
-  const installments = await BookingInstallmentModel.find({ bookingId: booking._id }).sort({
-    sequence: 1
-  });
+  const installments = await BookingInstallmentModel.find({ bookingId: booking._id })
+    .session(session)
+    .sort({ sequence: 1 });
   if (!installments.length) {
     return { skipped: true, reason: 'no_installments' };
   }
@@ -306,7 +312,8 @@ async function settleSplitBookingCancellation({
         const issued = await issueStayCreditForPaidInstallment({
           booking,
           installment: inst,
-          now
+          now,
+          session
         });
         stayCredits.push(issued.stayCredit);
         stayCreditIssuedCents += paidCents;
@@ -388,7 +395,8 @@ async function settleSplitBookingCancellation({
       const neut = await neutralizeStripeInvoice({
         installment: inst,
         stripe: stripeClient,
-        BookingInstallmentModel
+        BookingInstallmentModel,
+        session
       });
       await BookingInstallmentModel.updateOne(
         { _id: inst._id, status: { $nin: ['paid'] } },
@@ -399,7 +407,8 @@ async function settleSplitBookingCancellation({
             graceEndsAt: null,
             retryExhaustionCandidateObservedAt: null
           }
-        }
+        },
+        session ? { session } : {}
       );
       allocations.push({
         installmentId: String(inst._id),
@@ -484,7 +493,8 @@ async function settleSplitBookingCancellation({
 
   await BookingModel.updateOne(
     { _id: booking._id },
-    { $set: { cancellationSettlement } }
+    { $set: { cancellationSettlement } },
+    session ? { session } : {}
   );
 
   // Clear open payment-failure review on authorized cancel (does not release inventory here —
@@ -497,10 +507,11 @@ async function settleSplitBookingCancellation({
         'cancellationReview.resolvedAt': now,
         'cancellationReview.resolvedNote': 'Resolved by authorized booking cancellation'
       }
-    }
+    },
+    session ? { session } : {}
   );
 
-  await recomputeBookingSettlementFromInstallments({ bookingId: booking._id });
+  await recomputeBookingSettlementFromInstallments({ bookingId: booking._id, session });
 
   return {
     idempotentReplay: false,
@@ -522,24 +533,28 @@ async function voidOutstandingInstallmentsForCreditConversion({
   bookingId,
   stripe = null,
   now = new Date(),
-  BookingInstallmentModel = BookingInstallment
+  BookingInstallmentModel = BookingInstallment,
+  session = null
 } = {}) {
   const stripeClient = getStripe(stripe);
-  const installments = await BookingInstallmentModel.find({ bookingId }).sort({ sequence: 1 });
+  const installments = await BookingInstallmentModel.find({ bookingId })
+    .session(session)
+    .sort({ sequence: 1 });
   const voided = [];
 
   const reconcileConcurrentPayment = async (installment, invoiceStatus = null) => {
-    // An installment was paid concurrently with the conversion. Record the
-    // payment evidence on the installment (Stripe is the authority), reconcile
-    // the booking's settled-cash figure from the installment records so a
-    // retry sees the updated financial state, then fail closed for
-    // re-evaluation.
+    // An installment was paid concurrently with the conversion. Reflect the
+    // Stripe-authoritative observation in the current write boundary, then fail
+    // closed for re-evaluation. When a session is present this local evidence
+    // rolls back with the aborted cancellation; the normal payment
+    // webhook/operator reconciliation records it independently afterward.
     await BookingInstallmentModel.updateOne(
       { _id: installment._id, status: { $nin: ['paid'] } },
-      { $set: { status: 'paid', ...(invoiceStatus ? { stripeInvoiceStatus: invoiceStatus } : {}) } }
+      { $set: { status: 'paid', ...(invoiceStatus ? { stripeInvoiceStatus: invoiceStatus } : {}) } },
+      session ? { session } : {}
     );
     const { recomputeBookingSettlementFromInstallments } = require('./bookingInstallmentSettlementService');
-    await recomputeBookingSettlementFromInstallments({ bookingId });
+    await recomputeBookingSettlementFromInstallments({ bookingId, session });
     throw new SplitCancellationSettlementError(
       'CONCURRENT_INSTALLMENT_PAYMENT',
       `Installment ${installment.sequence} was paid concurrently; conversion must be re-evaluated`,
@@ -565,7 +580,8 @@ async function voidOutstandingInstallmentsForCreditConversion({
       ? await neutralizeStripeInvoice({
           installment: inst,
           stripe: stripeClient,
-          BookingInstallmentModel
+          BookingInstallmentModel,
+          session
         })
       : { neutralized: true, reason: 'no_invoice' };
 
@@ -597,7 +613,8 @@ async function voidOutstandingInstallmentsForCreditConversion({
           graceEndsAt: null,
           retryExhaustionCandidateObservedAt: null
         }
-      }
+      },
+      session ? { session } : {}
     );
     if (marked.matchedCount === 0) {
       // The installment became paid concurrently with the local void.

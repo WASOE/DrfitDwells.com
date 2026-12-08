@@ -14,7 +14,8 @@ async function openManualReviewItem({
   title,
   details = '',
   provenance = {},
-  evidence = {}
+  evidence = {},
+  session = null
 }) {
   const filter = {
     category,
@@ -47,11 +48,12 @@ async function openManualReviewItem({
 
   const item = await ManualReviewItem.findOneAndUpdate(filter, update, {
     upsert: true,
-    new: true
+    new: true,
+    ...(session ? { session } : {})
   });
 
   // Immediate ops push for payment finalization failures (scheduled-job health is a separate track).
-  if (category === 'payment_finalization_failure' && item) {
+  if (category === 'payment_finalization_failure' && item && !session) {
     try {
       const {
         notifyOpsPushManualReviewOpened

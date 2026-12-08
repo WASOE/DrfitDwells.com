@@ -11,7 +11,8 @@
  *  - actual concurrent execution: exactly one worker executes
  *  - expired-lease recovery after a crash between each individual mutation
  *  - Stripe invoice neutralization failures fail closed (needs_review)
- *  - concurrent installment payments reconcile and fail closed
+ *  - concurrent installment payments fail closed without leaking local
+ *    cancellation mutations from the aborted transaction
  *  - durable execution-specific evidence before treating an existing
  *    cancellation as executed (a foreign cancellation is never claimed)
  *  - atomic instrument restoration with cumulative results across retries
@@ -23,7 +24,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { MongoMemoryReplSet } = require('mongodb-memory-server');
 
 const Cabin = require('../models/Cabin');
 const CabinType = require('../models/CabinType');
@@ -169,7 +170,7 @@ test.before(async () => {
   process.env.RESERVATION_CREDIT_REQUESTS_ENABLED = '1';
   process.env.WINTER_OPERATIONS_ENABLED = '1';
   process.env.RESERVATION_CREDIT_APPROVAL_ENABLED = '1';
-  mongo = await MongoMemoryServer.create();
+  mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
   await mongoose.connect(mongo.getUri());
   await Promise.all([
     Cabin.syncIndexes(),
@@ -582,7 +583,7 @@ test('an installment with a real invoice but no Stripe client fails closed', asy
   assert.equal(installmentAfter.status, 'scheduled');
 });
 
-test('a concurrently paid installment reconciles and fails closed', async () => {
+test('a concurrently paid installment fails closed and rolls back local cancellation writes', async () => {
   const cabin = await createCabin('the-cabin', 'cabin');
   const { booking, outstanding } = await bookingWithOutstandingInvoice(cabin);
   const request = await createPendingRequest(booking);
@@ -598,15 +599,15 @@ test('a concurrently paid installment reconciles and fails closed', async () => 
   assert.equal(result.code, 'CONCURRENT_INSTALLMENT_PAYMENT');
   assert.equal(result.status, 'needs_review');
 
-  // The concurrent payment was reconciled: the installment records the Stripe
-  // payment evidence and the booking's settled cash includes it, so a retry
-  // re-evaluates with the updated financial state.
+  // Stripe remains authoritative, but the local observation occurred inside the
+  // aborted cancellation transaction. It must not survive independently of the
+  // cancellation; normal webhook/operator reconciliation can record it later.
   const bookingAfter = await Booking.findById(booking._id).lean();
   assert.equal(bookingAfter.status, 'confirmed');
-  assert.equal(bookingAfter.stripePaidAmountCents, 30000);
+  assert.equal(bookingAfter.stripePaidAmountCents, 10000);
   const installmentAfter = await BookingInstallment.findById(outstanding._id).lean();
-  assert.equal(installmentAfter.status, 'paid');
-  assert.equal(installmentAfter.stripeInvoiceStatus, 'paid');
+  assert.equal(installmentAfter.status, 'scheduled');
+  assert.equal(installmentAfter.stripeInvoiceStatus, 'open');
 });
 
 test('successful invoice neutralization completes the conversion', async () => {

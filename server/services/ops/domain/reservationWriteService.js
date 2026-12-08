@@ -139,6 +139,29 @@ function scheduleOpsPushSafely(method, args) {
   }
 }
 
+/**
+ * Non-database effects are published only after a surrounding transaction has
+ * committed. Callers without a session publish inline after their durable save.
+ */
+function publishReservationStatusTransition({
+  bookingId,
+  previousStatus,
+  nextStatus,
+  transitionKind
+}) {
+  notifyMessageOrchestratorSafely('notifyBookingStatusChange', {
+    bookingId,
+    previousStatus,
+    nextStatus,
+    transitionKind
+  });
+  scheduleOpsPushSafely('notifyOpsPushBookingStatusChange', {
+    bookingId,
+    previousStatus,
+    nextStatus
+  });
+}
+
 const ALLOWED_TRANSITIONS = {
   confirm: { from: ['pending'], to: 'confirmed', action: ACTIONS.OPS_RESERVATION_CONFIRM },
   checkIn: { from: ['confirmed'], to: 'in_house', action: ACTIONS.OPS_RESERVATION_CHECK_IN },
@@ -875,7 +898,8 @@ async function buildCreditsIssuedCancellationSettlement({
         recipientName: deriveCancelRecipientName(settlement, booking),
         actor: actorId,
         reason: normalizedReason,
-        idempotencyKey
+        idempotencyKey,
+        session: ctx?.session || null
       });
     } catch (err) {
       mapIssuerError(err);
@@ -926,13 +950,16 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
       voidOutstandingInstallmentsForCreditConversion
     } = require('../../splitCancellationSettlementService');
     const BookingInstallmentModel = require('../../../models/BookingInstallment');
-    const installmentCount = await BookingInstallmentModel.countDocuments({ bookingId: booking._id });
+    const installmentCount = await BookingInstallmentModel.countDocuments({
+      bookingId: booking._id
+    }).session(ctx.session || null);
     let voidedInstallmentIds = [];
     if (installmentCount > 0) {
       const voidResult = await voidOutstandingInstallmentsForCreditConversion({
         bookingId: booking._id,
         stripe: ctx.stripe || null,
-        now: recordedAt
+        now: recordedAt,
+        session: ctx.session || null
       });
       voidedInstallmentIds = voidResult.voidedInstallmentIds;
     }
@@ -981,7 +1008,9 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
 
   // SP7: split bookings use deterministic installment allocation (stay credit / policy / forfeit).
   const BookingInstallment = require('../../../models/BookingInstallment');
-  const installmentCount = await BookingInstallment.countDocuments({ bookingId: booking._id });
+  const installmentCount = await BookingInstallment.countDocuments({
+    bookingId: booking._id
+  }).session(ctx?.session || null);
   if (installmentCount > 0) {
     const {
       settleSplitBookingCancellation
@@ -998,7 +1027,8 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
       now: recordedAt,
       stripe,
       legacyPolicySnapshot: evidence.snapshot,
-      policyEvidenceSource: evidence.source
+      policyEvidenceSource: evidence.source,
+      session: ctx?.session || null
     });
     if (split.skipped) {
       // fall through to manual settlement
@@ -1121,7 +1151,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     return remembered;
   }
 
-  const booking = await loadBookingOrFail(bookingId);
+  const booking = await loadBookingOrFail(bookingId, ctx.session || null);
   if (!config.from.includes(booking.status)) {
     throw createDomainError(
       'invalid_transition',
@@ -1176,7 +1206,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
         namespace: 'ops'
       }
     },
-    { req: ctx.req }
+    { req: ctx.req, session: ctx.session || null }
   );
 
   booking.status = nextStatus;
@@ -1196,7 +1226,11 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
   // — never inside the same uncommitted transaction.
   await booking.save({ validateBeforeSave: false, session: ctx.session || null });
 
-  if ((kind === 'confirm' || kind === 'cancel') && !(ctx && ctx.suppressLifecycleEmail === true)) {
+  if (
+    (kind === 'confirm' || kind === 'cancel') &&
+    !(ctx && ctx.suppressLifecycleEmail === true) &&
+    !ctx.session
+  ) {
     const lifecycleEmailResult = await sendLifecycleStatusEmail({ booking, kind });
     if (!lifecycleEmailResult.success) {
       console.error('[reservation-email] Lifecycle email failed:', {
@@ -1208,7 +1242,12 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     }
   }
 
-  if (kind === 'cancel' && compensationVoucher && !(ctx && ctx.suppressLifecycleEmail === true)) {
+  if (
+    kind === 'cancel' &&
+    compensationVoucher &&
+    !(ctx && ctx.suppressLifecycleEmail === true) &&
+    !ctx.session
+  ) {
     await sendStayCreditEmailSafely({
       booking,
       compensationVoucher,
@@ -1237,7 +1276,8 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
             tombstonedAt: new Date(),
             tombstoneReason: nextStatus === 'cancelled' ? 'reservation_cancelled' : 'reservation_completed'
           }
-        }
+        },
+        ctx.session ? { session: ctx.session } : {}
       );
     } catch (err) {
       tombstoneError = err;
@@ -1247,7 +1287,8 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
       booking,
       bookingId: booking._id,
       lifecycleSource:
-        nextStatus === 'cancelled' ? LIFECYCLE_SOURCES.CANCEL : LIFECYCLE_SOURCES.COMPLETE
+        nextStatus === 'cancelled' ? LIFECYCLE_SOURCES.CANCEL : LIFECYCLE_SOURCES.COMPLETE,
+      session: ctx.session || null
     });
 
     // S1.7 §24.44.14: Booking already ceased blocking; release never reopens it.
@@ -1256,7 +1297,8 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
       bookingId: booking._id,
       lifecycleSource:
         nextStatus === 'cancelled' ? LIFECYCLE_SOURCES.CANCEL : LIFECYCLE_SOURCES.COMPLETE,
-      openManualReviewItemFn: openManualReviewItem
+      openManualReviewItemFn: openManualReviewItem,
+      session: ctx.session || null
     });
 
     if (tombstoneError) {
@@ -1264,18 +1306,14 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     }
   }
 
-  notifyMessageOrchestratorSafely('notifyBookingStatusChange', {
-    bookingId: booking._id,
-    previousStatus: before.status,
-    nextStatus,
-    transitionKind: kind
-  });
-
-  scheduleOpsPushSafely('notifyOpsPushBookingStatusChange', {
-    bookingId: booking._id,
-    previousStatus: before.status,
-    nextStatus
-  });
+  if (!ctx.session) {
+    publishReservationStatusTransition({
+      bookingId: booking._id,
+      previousStatus: before.status,
+      nextStatus,
+      transitionKind: kind
+    });
+  }
 
   const result = {
     reservationId: String(booking._id),
@@ -1285,7 +1323,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
       : {}),
     ...(compensationVoucher ? { compensationVoucher } : {})
   };
-  rememberResult(idemKey, result);
+  if (!ctx.session) rememberResult(idemKey, result);
   return result;
 }
 
@@ -2864,5 +2902,6 @@ module.exports = {
   DATE_EDIT_ALLOWED_STATUSES,
   computeMaxCashRefundableCents,
   assertCashRefundWithinAuthoritativeCap,
-  completeDeferredCreditIssuance
+  completeDeferredCreditIssuance,
+  publishReservationStatusTransition
 };

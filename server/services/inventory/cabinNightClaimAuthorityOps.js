@@ -268,7 +268,8 @@ async function releaseCabinNightsAfterCanonicalNonOwning({
   lifecycleSource = 'status_release',
   mode = null,
   throwOnFailure = false,
-  openManualReviewItemFn = null
+  openManualReviewItemFn = null,
+  session = null
 } = {}) {
   const resolved = getCabinNightClaimMode(mode);
   if (resolved === MODES.OFF) {
@@ -284,7 +285,8 @@ async function releaseCabinNightsAfterCanonicalNonOwning({
       booking,
       bookingId,
       lifecycleSource,
-      mode
+      mode,
+      session
     });
   }
 
@@ -306,7 +308,7 @@ async function releaseCabinNightsAfterCanonicalNonOwning({
   }
 
   try {
-    const released = await releaseCabinNights({ bookingId: id });
+    const released = await releaseCabinNights({ bookingId: id, session });
     return {
       ok: true,
       outcome: Number(released.deletedCount || 0) > 0 ? 'released' : 'already_empty',
@@ -347,7 +349,8 @@ async function releaseCabinNightsAfterCanonicalNonOwning({
             operation: 'release',
             errorCode: err?.code || null,
             lifecycleSource: source
-          }
+          },
+          session
         });
       } catch {
         /* MRI best-effort */
