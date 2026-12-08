@@ -823,6 +823,8 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
           settlementRecordedByActorId: actorId,
           creditAmountCents: 0,
           internalCreditConversion: true,
+          executionId: ctx.executionId || null,
+          compensationVoucherCode: null,
           voidedInstallmentIds,
           financialSnapshot
         },
@@ -840,6 +842,9 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
       missingReasonMessage: 'reason is required when issuing stay credit on cancel'
     });
     built.cancellationSettlement.internalCreditConversion = true;
+    built.cancellationSettlement.executionId = ctx.executionId || null;
+    built.cancellationSettlement.compensationVoucherCode =
+      built.compensationVoucher?.code || null;
     built.cancellationSettlement.voidedInstallmentIds = voidedInstallmentIds;
     return built;
   }

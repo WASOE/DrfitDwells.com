@@ -99,7 +99,13 @@ const cancellationSettlementSchema = new mongoose.Schema(
     internalCreditConversion: { type: Boolean, default: null },
 
     /** Batch 3: outstanding installments voided by the conversion. */
-    voidedInstallmentIds: { type: [String], default: [] }
+    voidedInstallmentIds: { type: [String], default: [] },
+
+    /** Batch 3: exact execution identity of the approving credit-conversion run. */
+    executionId: { type: String, default: null },
+
+    /** Batch 3: usable compensation credit code issued by the conversion. */
+    compensationVoucherCode: { type: String, default: null }
   },
   { _id: false }
 );

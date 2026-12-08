@@ -128,6 +128,15 @@ const stayCreditSchema = new mongoose.Schema(
     redemptions: { type: [redemptionSchema], default: [] },
     /** Idempotency guard for credit-request restoration top-ups (one per request). */
     restoredForCreditRequestIds: { type: [String], default: [] },
+    /** Durable evidence of ACTUAL restored amounts applied per credit request. */
+    restoredForCreditRequests: {
+      type: [{
+        requestId: { type: String, required: true },
+        amountCents: { type: Number, required: true, min: 0 },
+        restoredAt: { type: Date, default: Date.now }
+      }],
+      default: []
+    },
     revision: { type: Number, default: 1, min: 1 }
   },
   { timestamps: true }

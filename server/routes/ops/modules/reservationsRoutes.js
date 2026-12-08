@@ -10,7 +10,6 @@ const {
   ReservationCreditApprovalError
 } = require('../../../services/creditRequests/reservationCreditApprovalService');
 const { revalidateForApproval } = require('../../../services/creditRequests/reservationCreditRequestService');
-const { recoverExpiredProcessing } = require('../../../services/creditRequests/reservationCreditRequestService');
 const {
   getReservationsWorkspaceReadModel,
   getReservationsExportRows,
@@ -823,22 +822,44 @@ router.post('/credit-requests/:id/recover', validateId('id'), async (req, res) =
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
     if (!creditApprovalEnabled()) return res.status(404).json({ success: false, message: 'Not found' });
-    // Explicit recovery action for a processing request whose worker crashed:
-    // only an EXPIRED lease can be taken over, with a fresh fence.
-    const recovered = await recoverExpiredProcessing({
-      requestId: req.params.id,
-      owner: req.user?.id || req.user?.email || 'ops',
-      now: new Date()
-    });
-    const entry = recovered.find((item) => String(item.requestId) === req.params.id);
-    if (!entry) {
+    const request = await ReservationCreditRequest.findById(req.params.id).lean();
+    if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
+    if (request.status !== 'processing') {
       return res.status(409).json({
         success: false,
-        code: 'LEASE_ACTIVE',
-        message: 'Processing lease is still active; wait for it to expire before recovering.'
+        code: 'NOT_RECOVERABLE',
+        status: request.status,
+        message: 'Only a processing request with durable execution progress can be recovered.'
       });
     }
-    return res.json({ success: true, data: { status: 'processing', fence: entry.fence } });
+    // Execute the recovery: acquire the expired lease with a fresh fence AND
+    // resume the interrupted conversion (restoration / cancellation /
+    // finalization / notification), not merely take over the lease.
+    const result = await approveReservationCreditRequest({
+      requestId: req.params.id,
+      ctx: {
+        actorId: req.user?.id || req.user?.email || 'ops',
+        user: req.user,
+        req,
+        reason: req.body?.reason || null
+      }
+    });
+    if (!result.ok) {
+      const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : 409;
+      return res.status(status).json({
+        success: false,
+        code: result.code,
+        reasons: result.reasons || [],
+        status: result.status || null
+      });
+    }
+    return res.json({
+      success: true,
+      data: {
+        status: result.request?.status || 'approved',
+        recovered: true
+      }
+    });
   } catch (error) {
     return handleDomainError(res, error);
   }

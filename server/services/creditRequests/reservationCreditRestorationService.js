@@ -6,14 +6,18 @@
  * (StayCredit balances and GiftVoucher balances) — it is NOT new credit.
  *
  * Idempotency: each instrument records `restoredForCreditRequestIds`. A retry
- * of the same request never restores twice. The conditional update excludes
- * already-restored instruments, and the balance, derived status and the
- * restoration evidence are applied in ONE atomic update, so a crash can never
+ * of the same request never restores twice. The balance change, the derived
+ * status, the idempotency guard AND the actual restored-amount evidence are
+ * applied in ONE conditional aggregation-pipeline update, so a crash can never
  * leave an instrument with a restored balance but no evidence (or vice versa).
  *
- * Results are cumulative: every call reports both what THIS run restored and
- * the total restored for the request so far, so an orchestrator retry never
- * loses previously recorded restoration results.
+ * Amounts recorded are the ACTUAL deltas applied (headroom consumed), never the
+ * nominal redemption amounts. `restoredForCreditRequests` carries durable
+ * per-request evidence of exactly what was restored, and cumulative totals are
+ * read back from that evidence, so retries preserve real totals.
+ *
+ * A restored instrument is left REDEEMABLE again: a voucher with a positive
+ * balance is set to active/partially_redeemed (never left 'redeemed').
  */
 
 const StayCredit = require('../../models/StayCredit');
@@ -25,10 +29,24 @@ function toIntCents(value) {
   return Number.isFinite(n) ? Math.trunc(n) : 0;
 }
 
+function actualDelta({ amount, cap, balance }) {
+  return Math.max(0, Math.min(cap, balance + amount) - balance);
+}
+
+function restoredEvidenceAmounts(docs, requestId) {
+  return docs.reduce((sum, doc) => {
+    for (const entry of doc.restoredForCreditRequests || []) {
+      if (String(entry.requestId) === String(requestId)) {
+        sum += toIntCents(entry.amountCents);
+      }
+    }
+    return sum;
+  }, 0);
+}
+
 /**
  * Restore redeemed stay-credit value to the origin StayCredit records.
- * Balance + status + evidence are set in one conditional pipeline update.
- * @returns {Promise<{ restoredStayCreditCents:number, stayCreditIds:string[], restoredStayCreditCodes:string[] }>}
+ * @returns {Promise<{ restoredStayCreditCents:number, stayCreditIds:string[], stayCreditCodes:string[] }>}
  */
 async function restoreRedeemedStayCredit({ bookingId, requestId }) {
   let restoredCents = 0;
@@ -41,29 +59,31 @@ async function restoreRedeemedStayCredit({ bookingId, requestId }) {
   });
 
   for (const credit of credits) {
-    const amount = (credit.redemptions || [])
+    const nominal = (credit.redemptions || [])
       .filter((r) => String(r.bookingId) === String(bookingId))
       .reduce((sum, r) => sum + toIntCents(r.amountCents), 0);
-    if (amount <= 0) continue;
+    if (nominal <= 0) continue;
 
-    const delta = amount;
+    const delta = actualDelta({
+      amount: nominal,
+      cap: toIntCents(credit.issuedCents),
+      balance: toIntCents(credit.remainingCents)
+    });
+    if (delta <= 0) continue;
 
-    // Single atomic conditional update: only a worker that still owns this
-    // instrument (not yet restored for this request) applies the balance
-    // change, the derived status and the restoration evidence together.
     const updated = await StayCredit.findOneAndUpdate(
       { _id: credit._id, restoredForCreditRequestIds: { $ne: String(requestId) } },
       [
         {
           $set: {
-            remainingCents: {
-              $min: ['$issuedCents', { $add: ['$remainingCents', delta] }]
-            },
+            remainingCents: { $min: ['$issuedCents', { $add: ['$remainingCents', delta] }] },
             status: {
               $switch: {
                 branches: [
                   {
-                    case: { $eq: [{ $min: ['$issuedCents', { $add: ['$remainingCents', delta] }] }, 0] },
+                    case: {
+                      $eq: [{ $min: ['$issuedCents', { $add: ['$remainingCents', delta] }] }, 0]
+                    },
                     then: 'redeemed'
                   },
                   {
@@ -80,9 +100,12 @@ async function restoreRedeemedStayCredit({ bookingId, requestId }) {
               }
             },
             restoredForCreditRequestIds: {
-              $setUnion: [
-                { $ifNull: ['$restoredForCreditRequestIds', []] },
-                [String(requestId)]
+              $setUnion: [{ $ifNull: ['$restoredForCreditRequestIds', []] }, [String(requestId)]]
+            },
+            restoredForCreditRequests: {
+              $concatArrays: [
+                { $ifNull: ['$restoredForCreditRequests', []] },
+                [{ requestId: String(requestId), amountCents: delta, restoredAt: new Date() }]
               ]
             }
           }
@@ -91,7 +114,9 @@ async function restoreRedeemedStayCredit({ bookingId, requestId }) {
       { new: true }
     );
     if (updated) {
-      restoredCents += delta;
+      // Report the ACTUAL balance delta that was applied, never the nominal.
+      const applied = toIntCents(updated.remainingCents) - toIntCents(credit.remainingCents);
+      restoredCents += applied;
       stayCreditIds.push(String(credit._id));
       if (updated.code) stayCreditCodes.push(String(updated.code));
     }
@@ -102,8 +127,8 @@ async function restoreRedeemedStayCredit({ bookingId, requestId }) {
 
 /**
  * Restore redeemed gift-voucher value to the origin GiftVoucher records.
- * Balance + evidence are applied in one conditional update.
- * @returns {Promise<{ restoredVoucherCents:number, giftVoucherIds:string[], restoredVoucherCodes:string[] }>}
+ * Balance AND redeemable status are restored together.
+ * @returns {Promise<{ restoredVoucherCents:number, giftVoucherIds:string[], giftVoucherCodes:string[] }>}
  */
 async function restoreRedeemedVouchers({ bookingId, requestId }) {
   let restoredCents = 0;
@@ -116,14 +141,19 @@ async function restoreRedeemedVouchers({ bookingId, requestId }) {
   }).lean();
 
   for (const redemption of redemptions) {
-    const amount = toIntCents(redemption.amountAppliedCents);
-    if (amount <= 0) continue;
+    const nominal = toIntCents(redemption.amountAppliedCents);
+    if (nominal <= 0) continue;
 
     const voucher = await GiftVoucher.findById(redemption.giftVoucherId);
     if (!voucher) continue;
     if ((voucher.restoredForCreditRequestIds || []).includes(String(requestId))) continue;
 
-    const delta = amount;
+    const delta = actualDelta({
+      amount: nominal,
+      cap: toIntCents(voucher.amountOriginalCents),
+      balance: toIntCents(voucher.balanceRemainingCents)
+    });
+    if (delta <= 0) continue;
 
     const updated = await GiftVoucher.findOneAndUpdate(
       { _id: voucher._id, restoredForCreditRequestIds: { $ne: String(requestId) } },
@@ -133,10 +163,37 @@ async function restoreRedeemedVouchers({ bookingId, requestId }) {
             balanceRemainingCents: {
               $min: ['$amountOriginalCents', { $add: ['$balanceRemainingCents', delta] }]
             },
+            // A restored voucher must be REDEEMABLE again: never leave it
+            // 'redeemed' while it still holds a positive balance.
+            status: {
+              $switch: {
+                branches: [
+                  {
+                    case: {
+                      $eq: [{ $min: ['$amountOriginalCents', { $add: ['$balanceRemainingCents', delta] }] }, 0]
+                    },
+                    then: 'redeemed'
+                  },
+                  {
+                    case: {
+                      $lt: [
+                        { $min: ['$amountOriginalCents', { $add: ['$balanceRemainingCents', delta] }] },
+                        '$amountOriginalCents'
+                      ]
+                    },
+                    then: 'partially_redeemed'
+                  }
+                ],
+                default: 'active'
+              }
+            },
             restoredForCreditRequestIds: {
-              $setUnion: [
-                { $ifNull: ['$restoredForCreditRequestIds', []] },
-                [String(requestId)]
+              $setUnion: [{ $ifNull: ['$restoredForCreditRequestIds', []] }, [String(requestId)]]
+            },
+            restoredForCreditRequests: {
+              $concatArrays: [
+                { $ifNull: ['$restoredForCreditRequests', []] },
+                [{ requestId: String(requestId), amountCents: delta, restoredAt: new Date() }]
               ]
             }
           }
@@ -145,7 +202,8 @@ async function restoreRedeemedVouchers({ bookingId, requestId }) {
       { new: true }
     );
     if (updated) {
-      restoredCents += delta;
+      const applied = toIntCents(updated.balanceRemainingCents) - toIntCents(voucher.balanceRemainingCents);
+      restoredCents += applied;
       giftVoucherIds.push(String(updated._id));
       if (updated.code) giftVoucherCodes.push(String(updated.code));
     }
@@ -156,32 +214,19 @@ async function restoreRedeemedVouchers({ bookingId, requestId }) {
 
 /**
  * Restore all previously redeemed value for a booking (idempotent per request).
- * Returns both this run's restoration and the cumulative restoration recorded
- * on the instruments for this request, so retries preserve totals.
+ * Returns both this run's ACTUAL restoration and the cumulative restoration
+ * evidenced on the instruments for this request.
  */
 async function restoreRedeemedValue({ bookingId, requestId }) {
   const stay = await restoreRedeemedStayCredit({ bookingId, requestId });
   const vouchers = await restoreRedeemedVouchers({ bookingId, requestId });
 
-  // Cumulative evidence: instruments marked for this request report the full
-  // restored amount regardless of which run performed the write.
-  const [markedCredits, markedVouchers, bookingVoucherRedemptions] = await Promise.all([
+  const [markedCredits, markedVouchers] = await Promise.all([
     StayCredit.find({ restoredForCreditRequestIds: String(requestId) }).lean(),
-    GiftVoucher.find({ restoredForCreditRequestIds: String(requestId) }).lean(),
-    GiftVoucherRedemption.find({ bookingId, status: 'confirmed' }).lean()
+    GiftVoucher.find({ restoredForCreditRequestIds: String(requestId) }).lean()
   ]);
-
-  const cumulativeStayCents = markedCredits.reduce((sum, credit) => {
-    const amount = (credit.redemptions || [])
-      .filter((r) => String(r.bookingId) === String(bookingId))
-      .reduce((s, r) => s + toIntCents(r.amountCents), 0);
-    return sum + amount;
-  }, 0);
-
-  const markedVoucherIds = new Set(markedVouchers.map((voucher) => String(voucher._id)));
-  const cumulativeVoucherCents = bookingVoucherRedemptions
-    .filter((redemption) => markedVoucherIds.has(String(redemption.giftVoucherId)))
-    .reduce((sum, redemption) => sum + toIntCents(redemption.amountAppliedCents), 0);
+  const cumulativeStayCents = restoredEvidenceAmounts(markedCredits, requestId);
+  const cumulativeVoucherCents = restoredEvidenceAmounts(markedVouchers, requestId);
 
   return {
     restoredCents: stay.restoredStayCreditCents + vouchers.restoredVoucherCents,
