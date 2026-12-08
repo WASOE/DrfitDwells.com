@@ -30,6 +30,7 @@
  */
 
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Booking = require('../../models/Booking');
 const GiftVoucher = require('../../models/GiftVoucher');
 const ReservationCreditRequest = require('../../models/ReservationCreditRequest');
@@ -48,6 +49,7 @@ const {
   sendCreditDeniedNotification
 } = require('./reservationCreditNotificationService');
 const { transitionReservation } = require('../ops/domain/reservationWriteService');
+const { canUseMongoTransactions } = require('../../utils/mongoTransactions');
 
 /** Server-side stay-credit issuance minimum (€100), shared with the settlement engine. */
 const MIN_CREDIT_AMOUNT_CENTS = 10000;
@@ -78,8 +80,8 @@ function financialFingerprint(breakdown) {
  * Fenced execution-progress write. Only the worker that still owns `fence`
  * can persist progress; a lost fence aborts the run instead of clobbering.
  */
-async function persistExecutionProgress(requestId, fence, patch) {
-  const current = await ReservationCreditRequest.findById(requestId).lean();
+async function persistExecutionProgress(requestId, fence, patch, session = null) {
+  const current = await ReservationCreditRequest.findById(requestId).session(session).lean();
   if (!current || current.status !== 'processing') {
     throw new ReservationCreditApprovalError('FENCE_LOST', 'Processing lease no longer held');
   }
@@ -88,10 +90,11 @@ async function persistExecutionProgress(requestId, fence, patch) {
     ...(current.execution && typeof current.execution === 'object' ? current.execution : {}),
     ...patch
   };
+  const options = session ? { new: true, session } : { new: true };
   const updated = await ReservationCreditRequest.findOneAndUpdate(
     { _id: requestId, status: 'processing', processingFence: Number(fence) },
     { $set: { execution } },
-    { new: true }
+    options
   );
   if (!updated) {
     throw new ReservationCreditApprovalError('FENCE_LOST', 'Processing lease no longer held');
@@ -112,16 +115,45 @@ async function tryPersistExecutionProgress(requestId, fence, patch) {
 
 /**
  * Re-verify exclusive ownership immediately BEFORE a financial mutation.
- * This is what fences the actual mutations, not merely the progress writes.
+ * Accepts an optional session so the check and the mutation run in the SAME
+ * transaction (no window between verification and mutation).
  */
-async function assertOwnedFence(requestId, fence, owner) {
+async function assertOwnedFence(requestId, fence, owner, session = null) {
+  const options = session ? { session } : {};
   const result = await ReservationCreditRequest.updateOne(
     { _id: requestId, status: 'processing', processingFence: Number(fence) },
-    { $set: { processingOwner: owner || 'ops' } }
+    { $set: { processingOwner: owner || 'ops' } },
+    options
   );
   if (result.matchedCount === 0) {
     throw new ReservationCreditApprovalError('FENCE_LOST', 'Processing lease no longer held');
   }
+}
+
+/**
+ * Execute a financial mutation with ownership enforced AT the mutation
+ * boundary: when MongoDB transactions are available, the ownership assertion
+ * and the mutation run in ONE transaction, so a lost fence aborts the whole
+ * mutation instead of producing a partial financial effect. On standalone
+ * (no transactions), the conditional atomic guards and execution evidence
+ * still apply.
+ */
+async function withExecutionFence(requestId, fence, owner, work) {
+  if (await canUseMongoTransactions()) {
+    const session = await mongoose.startSession();
+    try {
+      let result;
+      await session.withTransaction(async () => {
+        await assertOwnedFence(requestId, fence, owner, session);
+        result = await work(session);
+      });
+      return result;
+    } finally {
+      await session.endSession();
+    }
+  }
+  await assertOwnedFence(requestId, fence, owner, null);
+  return work(null);
 }
 
 /** Validate issuance limits and financial prerequisites before any mutation. */
@@ -241,7 +273,16 @@ async function deliverApprovalNotification({ requestId, booking, newCreditCents,
     return { delivered: false, deduplicated: true };
   }
 
+  // Reuse emailService's provider-attempt seam: the callback fires immediately
+  // before transporter.sendMail, so it tells us whether the provider attempt
+  // actually STARTED. Only an attempt that started can be ambiguous.
+  let providerAttemptStarted = false;
+  const markAttemptStarted = async () => {
+    providerAttemptStarted = true;
+  };
+
   let result;
+  let thrown = null;
   try {
     result = await sendCreditApprovalNotification({
       booking,
@@ -249,25 +290,14 @@ async function deliverApprovalNotification({ requestId, booking, newCreditCents,
       restorationCents: Number(restorationCents) || 0,
       compensationVoucherCode: voucherCode || null,
       restoredStayCreditCodes: execution?.restoration?.stayCreditCodes || [],
-      restoredVoucherCodes: execution?.restoration?.giftVoucherCodes || []
+      restoredVoucherCodes: execution?.restoration?.giftVoucherCodes || [],
+      onProviderAttemptStarted: markAttemptStarted
     });
   } catch (error) {
-    // Ambiguous delivery: the provider may have accepted the message. Never
-    // auto-resend; surface for operator review instead.
-    await ReservationCreditRequest.updateOne(
-      { _id: requestId, status: 'approved' },
-      {
-        $set: {
-          'execution.notification.status': 'ambiguous',
-          'execution.notification.ambiguousAt': now,
-          'execution.notification.lastError': error?.message || String(error)
-        }
-      }
-    );
-    return { delivered: false, requiresManualReview: true, reason: 'send_threw_ambiguous' };
+    thrown = error;
   }
 
-  if (result && result.success === true) {
+  if (!thrown && result && result.success === true) {
     await ReservationCreditRequest.updateOne(
       { _id: requestId, status: 'approved' },
       { $set: { 'execution.notification.status': 'sent', 'execution.notification.sentAt': now } }
@@ -275,13 +305,30 @@ async function deliverApprovalNotification({ requestId, booking, newCreditCents,
     return { delivered: true };
   }
 
-  // Definite pre-send failure (e.g. transport unavailable): retryable.
+  if (thrown || providerAttemptStarted) {
+    // The provider attempt STARTED (or the send threw): delivery is UNKNOWN.
+    // Mark ambiguous and never auto-resend, preventing duplicate guest emails.
+    await ReservationCreditRequest.updateOne(
+      { _id: requestId, status: 'approved' },
+      {
+        $set: {
+          'execution.notification.status': 'ambiguous',
+          'execution.notification.ambiguousAt': now,
+          'execution.notification.lastError': thrown?.message || result?.error || 'provider_outcome_unknown'
+        }
+      }
+    );
+    return { delivered: false, requiresManualReview: true, reason: 'provider_outcome_unknown' };
+  }
+
+  // DEFINITE pre-send failure: the provider attempt never started (e.g.
+  // transport unavailable, callback failed before sendMail). Safe to retry.
   await ReservationCreditRequest.updateOne(
     { _id: requestId, status: 'approved' },
     {
       $set: {
         'execution.notification.status': 'pending',
-        'execution.notification.lastError': result?.error || 'send_failed',
+        'execution.notification.lastError': result?.error || 'send_failed_before_provider',
         'execution.notification.lastAttemptAt': now
       }
     }
@@ -515,28 +562,31 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
     } else {
       await persistExecutionProgress(requestId, fence, { phase: 'cancelling' });
 
-      // Re-verify exclusive ownership BEFORE the canonical financial mutation.
-      await assertOwnedFence(requestId, fence, owner);
+      // Re-verify exclusive ownership AT the mutation boundary (in-transaction
+      // when available) for the canonical financial mutation.
       try {
-        settlementResult = await transitionReservation({
-          bookingId: request.bookingId,
-          kind: 'cancel',
-          reason: ctx.reason || 'management_approved_credit_conversion',
-          settlement: {
-            internalCreditConversion: true,
-            creditAmountCents: newCreditCents
-          },
-          ctx: {
-            user: ctx.user || { id: ctx.actorId || 'ops', role: 'admin' },
-            req: ctx.req || null,
-            actorId: ctx.actorId || 'ops',
-            stripe,
-            executionId,
-            internalCreditConversion: true,
-            suppressLifecycleEmail: true,
-            idempotencyKey: `reservation-credit-approval:${requestId}`
-          }
-        });
+        settlementResult = await withExecutionFence(requestId, fence, owner, async (session) =>
+          transitionReservation({
+            bookingId: request.bookingId,
+            kind: 'cancel',
+            reason: ctx.reason || 'management_approved_credit_conversion',
+            settlement: {
+              internalCreditConversion: true,
+              creditAmountCents: newCreditCents
+            },
+            ctx: {
+              user: ctx.user || { id: ctx.actorId || 'ops', role: 'admin' },
+              req: ctx.req || null,
+              actorId: ctx.actorId || 'ops',
+              stripe,
+              executionId,
+              session,
+              internalCreditConversion: true,
+              suppressLifecycleEmail: true,
+              idempotencyKey: `reservation-credit-approval:${requestId}`
+            }
+          })
+        );
       } catch (cancelError) {
         // A concurrent execution may have cancelled in the meantime. Re-read and
         // require exact, execution-specific evidence before treating the
@@ -573,12 +623,12 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
     }
 
     // Restore previously redeemed value ONLY after the canonical cancellation
-    // has durably succeeded. If the conversion failed above, no value was ever
-    // restored, so nothing becomes spendable on a still-active reservation.
+    // has durably succeeded, with ownership enforced AT the mutation boundary.
     const priorRestoration =
       request.execution && request.execution.restoration ? request.execution.restoration : null;
-    await assertOwnedFence(requestId, fence, owner);
-    const restoration = await restoreRedeemedValue({ bookingId: request.bookingId, requestId });
+    const restoration = await withExecutionFence(requestId, fence, owner, async (session) =>
+      restoreRedeemedValue({ bookingId: request.bookingId, requestId, session })
+    );
     if (Number(restoration.cumulativeRestoredCents) !== restorationCents) {
       await tryPersistExecutionProgress(requestId, fence, {
         phase: 'blocked_restoration_apply_mismatch',

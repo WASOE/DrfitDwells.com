@@ -710,7 +710,8 @@ async function buildCreditsIssuedCancellationSettlement({
   recordedAt,
   booking,
   ctx,
-  missingReasonMessage
+  missingReasonMessage,
+  deferVoucherIssuance = false
 }) {
   const normalizedReason = normalizeTrimmedReason(reason);
   if (!normalizedReason) {
@@ -752,19 +753,21 @@ async function buildCreditsIssuedCancellationSettlement({
 
   const idempotencyKey = ctx?.idempotencyKey || ctx?.req?.headers?.['x-idempotency-key'] || null;
 
-  let voucherResult;
-  try {
-    voucherResult = await issueCancellationCompensationVoucher({
-      reservationId: booking._id,
-      creditAmountCents: creditRaw,
-      recipientEmail,
-      recipientName: deriveCancelRecipientName(settlement, booking),
-      actor: actorId,
-      reason: normalizedReason,
-      idempotencyKey
-    });
-  } catch (err) {
-    mapIssuerError(err);
+  let voucherResult = null;
+  if (!deferVoucherIssuance) {
+    try {
+      voucherResult = await issueCancellationCompensationVoucher({
+        reservationId: booking._id,
+        creditAmountCents: creditRaw,
+        recipientEmail,
+        recipientName: deriveCancelRecipientName(settlement, booking),
+        actor: actorId,
+        reason: normalizedReason,
+        idempotencyKey
+      });
+    } catch (err) {
+      mapIssuerError(err);
+    }
   }
 
   const financialSnapshot = buildCancelFinancialSnapshot(booking, recordedAt);
@@ -774,19 +777,32 @@ async function buildCreditsIssuedCancellationSettlement({
     settlementRecordedAt: recordedAt,
     settlementRecordedByActorId: actorId,
     creditAmountCents: creditRaw,
-    compensationGiftVoucherId: voucherResult.giftVoucherId,
+    compensationGiftVoucherId: voucherResult?.giftVoucherId || null,
+    // Deferral marker: the compensation voucher is only issued AFTER the
+    // cancellation is durably persisted, never before it.
+    ...(deferVoucherIssuance ? { creditIssuancePending: true } : {}),
     financialSnapshot
   };
 
   return {
     cancellationSettlement,
-    compensationVoucher: {
-      giftVoucherId: voucherResult.giftVoucherId,
-      code: voucherResult.code,
-      idempotentReplay: voucherResult.idempotentReplay,
-      issuanceSource: voucherResult.issuanceSource,
-      sourceReservationId: voucherResult.sourceReservationId
-    }
+    compensationVoucher: voucherResult
+      ? {
+          giftVoucherId: voucherResult.giftVoucherId,
+          code: voucherResult.code,
+          idempotentReplay: voucherResult.idempotentReplay,
+          issuanceSource: voucherResult.issuanceSource,
+          sourceReservationId: voucherResult.sourceReservationId
+        }
+      : null,
+    pendingIssuance: deferVoucherIssuance
+      ? {
+          recipientEmail,
+          recipientName: deriveCancelRecipientName(settlement, booking),
+          idempotencyKey,
+          creditAmountCents: creditRaw
+        }
+      : null
   };
 }
 
@@ -839,7 +855,9 @@ async function normalizeCancelSettlement({ settlement, reason, actorId, recorded
       recordedAt,
       booking,
       ctx,
-      missingReasonMessage: 'reason is required when issuing stay credit on cancel'
+      missingReasonMessage: 'reason is required when issuing stay credit on cancel',
+      // Compensation vouchers are issued only AFTER the durable cancellation.
+      deferVoucherIssuance: true
     });
     built.cancellationSettlement.internalCreditConversion = true;
     built.cancellationSettlement.executionId = ctx.executionId || null;
@@ -1007,6 +1025,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
   const settlementRecordedAt = new Date();
   let cancellationSettlement = null;
   let compensationVoucher = null;
+  let pendingIssuance = null;
 
   if (kind === 'cancel') {
     const normalized = await normalizeCancelSettlement({
@@ -1019,6 +1038,7 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
     });
     cancellationSettlement = normalized.cancellationSettlement;
     compensationVoucher = normalized.compensationVoucher;
+    pendingIssuance = normalized.pendingIssuance || null;
   }
 
   const auditMetadata = { legacyModel: 'Booking' };
@@ -1060,7 +1080,42 @@ async function transitionReservation({ bookingId, kind, reason = null, settlemen
   booking.provenance.lastTransitionAt = settlementRecordedAt;
   booking.provenance.lastTransition = kind;
   booking.markModified('provenance');
-  await booking.save({ validateBeforeSave: false });
+  await booking.save({ validateBeforeSave: false, session: ctx.session || null });
+
+  // Batch 3: the compensation voucher is issued ONLY after the cancellation is
+  // durably persisted, so a newly issued voucher can never be spendable while
+  // the original reservation is still active.
+  if (
+    kind === 'cancel' &&
+    cancellationSettlement?.internalCreditConversion === true &&
+    cancellationSettlement.creditIssuancePending === true &&
+    pendingIssuance
+  ) {
+    const {
+      issueCancellationCompensationVoucher
+    } = require('../../giftVouchers/issueCancellationCompensationVoucherService');
+    const issued = await issueCancellationCompensationVoucher({
+      reservationId: booking._id,
+      creditAmountCents: pendingIssuance.creditAmountCents,
+      recipientEmail: pendingIssuance.recipientEmail,
+      recipientName: pendingIssuance.recipientName,
+      actor: actorId,
+      reason: normalizeTrimmedReason(reason) || 'management_approved_credit_conversion',
+      idempotencyKey: pendingIssuance.idempotencyKey
+    });
+    booking.cancellationSettlement.compensationGiftVoucherId = issued.giftVoucherId;
+    booking.cancellationSettlement.compensationVoucherCode = issued.code || null;
+    booking.cancellationSettlement.creditIssuancePending = false;
+    booking.markModified('cancellationSettlement');
+    await booking.save({ validateBeforeSave: false, session: ctx.session || null });
+    compensationVoucher = {
+      giftVoucherId: issued.giftVoucherId,
+      code: issued.code,
+      idempotentReplay: issued.idempotentReplay,
+      issuanceSource: issued.issuanceSource,
+      sourceReservationId: issued.sourceReservationId
+    };
+  }
 
   if ((kind === 'confirm' || kind === 'cancel') && !(ctx && ctx.suppressLifecycleEmail === true)) {
     const lifecycleEmailResult = await sendLifecycleStatusEmail({ booking, kind });

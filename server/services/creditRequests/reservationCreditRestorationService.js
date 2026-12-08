@@ -48,7 +48,7 @@ function restoredEvidenceAmounts(docs, requestId) {
  * Restore redeemed stay-credit value to the origin StayCredit records.
  * @returns {Promise<{ restoredStayCreditCents:number, stayCreditIds:string[], stayCreditCodes:string[] }>}
  */
-async function restoreRedeemedStayCredit({ bookingId, requestId }) {
+async function restoreRedeemedStayCredit({ bookingId, requestId, session = null }) {
   let restoredCents = 0;
   const stayCreditIds = [];
   const stayCreditCodes = [];
@@ -56,7 +56,7 @@ async function restoreRedeemedStayCredit({ bookingId, requestId }) {
   const credits = await StayCredit.find({
     'redemptions.bookingId': bookingId,
     restoredForCreditRequestIds: { $ne: String(requestId) }
-  });
+  }).session(session);
 
   for (const credit of credits) {
     const nominal = (credit.redemptions || [])
@@ -111,7 +111,7 @@ async function restoreRedeemedStayCredit({ bookingId, requestId }) {
           }
         }
       ],
-      { new: true }
+      session ? { new: true, session } : { new: true }
     );
     if (updated) {
       // Report the ACTUAL balance delta that was applied, never the nominal.
@@ -130,7 +130,7 @@ async function restoreRedeemedStayCredit({ bookingId, requestId }) {
  * Balance AND redeemable status are restored together.
  * @returns {Promise<{ restoredVoucherCents:number, giftVoucherIds:string[], giftVoucherCodes:string[] }>}
  */
-async function restoreRedeemedVouchers({ bookingId, requestId }) {
+async function restoreRedeemedVouchers({ bookingId, requestId, session = null }) {
   let restoredCents = 0;
   const giftVoucherIds = [];
   const giftVoucherCodes = [];
@@ -138,13 +138,13 @@ async function restoreRedeemedVouchers({ bookingId, requestId }) {
   const redemptions = await GiftVoucherRedemption.find({
     bookingId,
     status: 'confirmed'
-  }).lean();
+  }).session(session).lean();
 
   for (const redemption of redemptions) {
     const nominal = toIntCents(redemption.amountAppliedCents);
     if (nominal <= 0) continue;
 
-    const voucher = await GiftVoucher.findById(redemption.giftVoucherId);
+    const voucher = await GiftVoucher.findById(redemption.giftVoucherId).session(session);
     if (!voucher) continue;
     if ((voucher.restoredForCreditRequestIds || []).includes(String(requestId))) continue;
 
@@ -199,7 +199,7 @@ async function restoreRedeemedVouchers({ bookingId, requestId }) {
           }
         }
       ],
-      { new: true }
+      session ? { new: true, session } : { new: true }
     );
     if (updated) {
       const applied = toIntCents(updated.balanceRemainingCents) - toIntCents(voucher.balanceRemainingCents);
@@ -217,13 +217,13 @@ async function restoreRedeemedVouchers({ bookingId, requestId }) {
  * Returns both this run's ACTUAL restoration and the cumulative restoration
  * evidenced on the instruments for this request.
  */
-async function restoreRedeemedValue({ bookingId, requestId }) {
-  const stay = await restoreRedeemedStayCredit({ bookingId, requestId });
-  const vouchers = await restoreRedeemedVouchers({ bookingId, requestId });
+async function restoreRedeemedValue({ bookingId, requestId, session = null }) {
+  const stay = await restoreRedeemedStayCredit({ bookingId, requestId, session });
+  const vouchers = await restoreRedeemedVouchers({ bookingId, requestId, session });
 
   const [markedCredits, markedVouchers] = await Promise.all([
-    StayCredit.find({ restoredForCreditRequestIds: String(requestId) }).lean(),
-    GiftVoucher.find({ restoredForCreditRequestIds: String(requestId) }).lean()
+    StayCredit.find({ restoredForCreditRequestIds: String(requestId) }).session(session).lean(),
+    GiftVoucher.find({ restoredForCreditRequestIds: String(requestId) }).session(session).lean()
   ]);
   const cumulativeStayCents = restoredEvidenceAmounts(markedCredits, requestId);
   const cumulativeVoucherCents = restoredEvidenceAmounts(markedVouchers, requestId);

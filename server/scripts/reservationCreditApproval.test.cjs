@@ -1386,3 +1386,103 @@ test('a crashed in-flight send is treated as ambiguous, not resent blindly', asy
   assert.equal(refreshed.execution.notification.status, 'ambiguous');
   assert.equal(sentEmails.length, emailsBefore, 'no blind resend after a crashed attempt');
 });
+
+// ---------------------------------------------------------------------------
+// Provider-attempt seam (definite pre-send failure vs ambiguous outcome)
+// ---------------------------------------------------------------------------
+
+test('provider attempt started + sendMail rejection ⇒ ambiguous, never auto-resent', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const request = await createPendingRequest(booking);
+
+  // Simulate the real seam: the callback fires (attempt started), then sendMail
+  // rejects. Delivery is UNKNOWN, so it must be ambiguous, not retryable.
+  emailService.sendEmail = async (options) => {
+    if (typeof options.onProviderAttemptStarted === 'function') {
+      await options.onProviderAttemptStarted();
+    }
+    throw new Error('SMTP_SEND_THROW: socket hang up after accept');
+  };
+
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+
+  const afterFirst = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(afterFirst.execution.notification.status, 'ambiguous');
+
+  // Recovery must NOT resend an ambiguous outcome.
+  await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  const afterSecond = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(afterSecond.execution.notification.status, 'ambiguous');
+  assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 0);
+});
+
+test('provider attempt NEVER started + failure ⇒ definite pre-send failure, retryable', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const request = await createPendingRequest(booking);
+
+  // Transport unavailable BEFORE the provider attempt: the callback is never
+  // invoked, so this is a definite pre-send failure, safe to retry.
+  let failNext = true;
+  emailService.sendEmail = async (options) => {
+    if (failNext) return { success: false, method: 'unavailable', error: 'transport unavailable' };
+    if (typeof options.onProviderAttemptStarted === 'function') {
+      await options.onProviderAttemptStarted();
+    }
+    sentEmails.push(options);
+    return { success: true, method: 'test-stub' };
+  };
+
+  const first = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(first.ok, true, JSON.stringify(first.code));
+
+  const afterFirst = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(afterFirst.status, 'approved');
+  assert.equal(afterFirst.execution.notification.status, 'pending');
+
+  // A later recovery with a working transport delivers exactly once.
+  failNext = false;
+  await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  const afterRecovery = await ReservationCreditRequest.findById(request._id).lean();
+  assert.equal(afterRecovery.execution.notification.status, 'sent');
+  assert.equal(sentEmails.filter((m) => m.trigger === 'reservation_credit_approved').length, 1);
+});
+
+test('a failed conversion leaves NO compensation voucher spendable (real persisted records)', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const { booking } = await bookingWithOutstandingInvoice(cabin);
+  const request = await createPendingRequest(booking);
+
+  // Stripe neutralization fails: the canonical cancellation cannot complete.
+  const stripe = makeStripeInvoiceClient(null, { retrieveError: true });
+  const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' }, stripe });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'INVOICE_NEUTRALIZATION_FAILED');
+
+  // The reservation stays active and NO compensation voucher was issued, so
+  // the guest cannot hold both the stay and a spendable credit.
+  const bookingAfter = await Booking.findById(booking._id).lean();
+  assert.equal(bookingAfter.status, 'confirmed');
+  const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issued.length, 0);
+});
+
+test('a successful conversion issues the voucher only AFTER the durable cancellation', async () => {
+  const cabin = await createCabin('the-cabin', 'cabin');
+  const booking = await makeBooking({ cabinId: cabin._id });
+  const request = await createPendingRequest(booking);
+
+  const result = await approveReservationCreditRequest({ requestId: request._id, ctx: { actorId: 'ops-1' } });
+  assert.equal(result.ok, true, JSON.stringify(result.code));
+
+  const bookingAfter = await Booking.findById(booking._id).lean();
+  assert.equal(bookingAfter.status, 'cancelled');
+  // The settlement now carries the code, with the deferral marker cleared.
+  assert.ok(bookingAfter.cancellationSettlement?.compensationVoucherCode);
+  assert.notEqual(bookingAfter.cancellationSettlement?.creditIssuancePending, true);
+  const issued = await GiftVoucher.find({ sourceReservationId: booking._id }).lean();
+  assert.equal(issued.length, 1);
+  assert.equal(issued[0].status, 'active');
+});

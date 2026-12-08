@@ -22,7 +22,8 @@ async function sendCreditApprovalNotification({
   restorationCents = 0,
   compensationVoucherCode = null,
   restoredStayCreditCodes = [],
-  restoredVoucherCodes = []
+  restoredVoucherCodes = [],
+  onProviderAttemptStarted = null
 } = {}) {
   const to = recipientFor(booking);
   if (!to) return { success: false, reason: 'missing_recipient' };
@@ -55,7 +56,8 @@ async function sendCreditApprovalNotification({
     text,
     trigger: 'reservation_credit_approved',
     bookingId: booking?._id ? String(booking._id) : undefined,
-    omitBodyFromLogs: true
+    omitBodyFromLogs: true,
+    onProviderAttemptStarted
   });
 }
 

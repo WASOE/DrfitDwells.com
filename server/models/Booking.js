@@ -105,7 +105,13 @@ const cancellationSettlementSchema = new mongoose.Schema(
     executionId: { type: String, default: null },
 
     /** Batch 3: usable compensation credit code issued by the conversion. */
-    compensationVoucherCode: { type: String, default: null }
+    compensationVoucherCode: { type: String, default: null },
+
+    /**
+     * Batch 3: compensation issuance is deferred until AFTER the cancellation
+     * is durably persisted (cleared once the voucher is issued).
+     */
+    creditIssuancePending: { type: Boolean, default: null }
   },
   { _id: false }
 );
