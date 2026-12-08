@@ -237,6 +237,37 @@ router.post(
   }
 );
 
+router.get('/credit-requests', async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
+    if (!(await requireCreditApprovalActivation(res))) return;
+    const status = typeof req.query.status === 'string' ? req.query.status : 'actionable';
+    const filter =
+      status === 'all'
+        ? {}
+        : status === 'actionable'
+          ? { status: { $in: ['pending', 'processing', 'needs_review'] } }
+          : { status };
+    const [items, pendingCount, processingCount, needsReviewCount] = await Promise.all([
+      ReservationCreditRequest.find(filter).sort({ requestedAt: -1 }).limit(200).lean(),
+      ReservationCreditRequest.countDocuments({ status: 'pending' }),
+      ReservationCreditRequest.countDocuments({ status: 'processing' }),
+      ReservationCreditRequest.countDocuments({ status: 'needs_review' })
+    ]);
+    return res.json({
+      success: true,
+      data: {
+        pendingCount,
+        processingCount,
+        needsReviewCount,
+        items: items.map(mapCreditRequestListItem)
+      }
+    });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
 router.get('/:id', async (req, res) => {
   try {
     const data = await getReservationDetailReadModel(req.params.id);
@@ -720,37 +751,6 @@ function mapCreditRequestListItem(r) {
     }
   };
 }
-
-router.get('/credit-requests', async (req, res) => {
-  try {
-    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
-    if (!(await requireCreditApprovalActivation(res))) return;
-    const status = typeof req.query.status === 'string' ? req.query.status : 'actionable';
-    const filter =
-      status === 'all'
-        ? {}
-        : status === 'actionable'
-          ? { status: { $in: ['pending', 'processing', 'needs_review'] } }
-          : { status };
-    const [items, pendingCount, processingCount, needsReviewCount] = await Promise.all([
-      ReservationCreditRequest.find(filter).sort({ requestedAt: -1 }).limit(200).lean(),
-      ReservationCreditRequest.countDocuments({ status: 'pending' }),
-      ReservationCreditRequest.countDocuments({ status: 'processing' }),
-      ReservationCreditRequest.countDocuments({ status: 'needs_review' })
-    ]);
-    return res.json({
-      success: true,
-      data: {
-        pendingCount,
-        processingCount,
-        needsReviewCount,
-        items: items.map(mapCreditRequestListItem)
-      }
-    });
-  } catch (error) {
-    return handleDomainError(res, error);
-  }
-});
 
 router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
   try {
