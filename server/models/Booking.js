@@ -702,7 +702,17 @@ const bookingSchema = new mongoose.Schema({
         lastCommunicatedRevision: { type: Number, default: null },
         lastCommunicatedStateKey: { type: String, trim: true, default: null },
         coalesceUntil: { type: Date, default: null },
-        pendingCorrectionRevision: { type: Number, default: null }
+        pendingCorrectionRevision: { type: Number, default: null },
+        /**
+         * Durable post-confirmation handoff intent. Written before the direct
+         * scheduler call and cleared only after the scheduler ran. A resident
+         * worker sweeps rows whose direct call was lost to a crash.
+         */
+        handoffPendingAt: { type: Date, default: null },
+        handoffSource: { type: String, trim: true, default: null },
+        handoffAttemptCount: { type: Number, default: 0, min: 0 },
+        handoffLastAttemptAt: { type: Date, default: null },
+        handoffLastError: { type: String, trim: true, default: null }
       },
       { _id: false }
     ),

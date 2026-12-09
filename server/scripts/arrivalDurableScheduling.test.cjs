@@ -580,7 +580,7 @@ test('coverage classifies missing, stale, overdue, failed, scheduled and sent', 
   const byId = new Map(scan.rows.map((row) => [row.bookingId, row.classification]));
   assert.equal(byId.get(String(coveredScheduled._id)), 'covered_scheduled');
   assert.equal(byId.get(String(missing._id)), 'missing');
-  assert.equal(byId.get(String(stale._id)), 'stale');
+  assert.equal(byId.get(String(stale._id)), 'stale_itinerary_revision');
   assert.equal(byId.get(String(overdue._id)), 'overdue');
   assert.equal(byId.get(String(failed._id)), 'failed');
   assert.equal(byId.get(String(coveredSent._id)), 'covered_sent');
@@ -651,14 +651,45 @@ test('repair schedules only missing and stale, never overdue or failed', async (
   assert.equal(overdueJobs[0].scheduledFor.toISOString(), new Date(overdueJobs[0].scheduledFor).toISOString());
 });
 
-test('group buyout gets one idempotent manual handoff and coverage reflects it', async () => {
+test('group buyout schedules one automated parent job and never child emails', async () => {
+  setFlags();
+  const valleyId = await insertCabin({
+    propertyKind: 'valley',
+    slug: 'lux-cabin',
+    name: 'Lux Cabin'
+  });
   const locationBookingId = new mongoose.Types.ObjectId();
+  const childIds = [
+    new mongoose.Types.ObjectId(),
+    new mongoose.Types.ObjectId()
+  ];
+  for (const childId of childIds) {
+    await Booking.collection.insertOne({
+      _id: childId,
+      cabinId: valleyId,
+      checkIn: atDays(10),
+      checkOut: atDays(13),
+      status: 'confirmed',
+      adults: 2,
+      children: 0,
+      suppressGuestEmail: true,
+      guestInfo: {
+        firstName: 'Group',
+        lastName: 'Guest',
+        email: 'group@example.com',
+        phone: '+359000000000'
+      },
+      totalPrice: 355,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+  }
   await LocationBooking.collection.insertOne({
     _id: locationBookingId,
     locationKey: 'valley',
     checkIn: atDays(10),
     checkOut: atDays(13),
-    adults: 6,
+    adults: 4,
     children: 0,
     guestInfo: {
       firstName: 'Group',
@@ -668,7 +699,7 @@ test('group buyout gets one idempotent manual handoff and coverage reflects it',
     },
     totalPrice: 710,
     status: 'confirmed',
-    childBookingIds: [],
+    childBookingIds: childIds,
     source: 'website',
     createdAt: new Date(),
     updatedAt: new Date()
@@ -677,45 +708,74 @@ test('group buyout gets one idempotent manual handoff and coverage reflects it',
 
   let scan = await scanGroupArrivalCoverage({ now: new Date(), horizonDays: 30 });
   assert.equal(scan.rows.length, 1);
-  assert.equal(scan.rows[0].classification, 'missing_handoff');
+  assert.equal(scan.rows[0].classification, 'missing');
   assert.equal(scan.gapCount, 1);
 
   const first = await ensureGroupArrivalHandoff({
     locationBooking,
-    childBookingIds: [],
     source: 'unit_test'
   });
   assert.equal(first.ok, true);
+  assert.ok(first.jobId);
 
   const second = await ensureGroupArrivalHandoff({
     locationBooking,
-    childBookingIds: [],
     source: 'unit_test_duplicate'
   });
   assert.equal(second.ok, true);
+  assert.equal(second.jobId, first.jobId);
+
+  const jobs = await ScheduledMessageJob.find({ locationBookingId }).lean();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].bookingId, null);
+  assert.equal(jobs[0].ruleKey, 'arrival_group_pre_arrival_valley');
+  assert.equal(jobs[0].status, 'scheduled');
   assert.equal(
-    await ManualReviewItem.countDocuments({
-      category: 'comms_arrival_group_handoff',
-      entityType: 'LocationBooking',
-      entityId: String(locationBookingId)
-    }),
-    1
+    await ScheduledMessageJob.countDocuments({ bookingId: { $in: childIds } }),
+    0
   );
 
   scan = await scanGroupArrivalCoverage({ now: new Date(), horizonDays: 30 });
-  assert.equal(scan.rows[0].classification, 'manual_handoff_open');
+  assert.equal(scan.rows[0].classification, 'covered_scheduled');
 
-  await ManualReviewItem.updateOne(
-    { category: 'comms_arrival_group_handoff', entityId: String(locationBookingId) },
-    { $set: { status: 'resolved', 'resolution.resolvedAt': new Date() } }
+  // Rescheduling supersedes the old parent job (still exactly one active).
+  await LocationBooking.collection.updateOne(
+    { _id: locationBookingId },
+    { $set: { checkIn: atDays(20), checkOut: atDays(23) } }
   );
-  scan = await scanGroupArrivalCoverage({ now: new Date(), horizonDays: 30 });
-  assert.equal(scan.rows[0].classification, 'manual_handoff_resolved');
-
-  const third = await ensureGroupArrivalHandoff({
-    locationBooking,
-    childBookingIds: [],
-    source: 'unit_test_after_resolution'
+  const rescheduled = await ensureGroupArrivalHandoff({
+    locationBooking: await LocationBooking.findById(locationBookingId).lean(),
+    source: 'unit_test_reschedule'
   });
-  assert.equal(third.skipped, 'already_resolved');
-});
+  assert.equal(rescheduled.ok, true);
+  const active = await ScheduledMessageJob.find({
+    locationBookingId,
+    status: 'scheduled'
+  }).lean();
+  assert.equal(active.length, 1);
+  assert.equal(
+    active[0].payloadSnapshot.stateKey.includes(
+      moment.tz(atDays(20), PROPERTY_TIMEZONE).format('YYYY-MM-DD')
+    ),
+    true
+  );
+
+  // Cancellation removes the active parent job; no child job is ever created.
+  await LocationBooking.collection.updateOne(
+    { _id: locationBookingId },
+    { $set: { status: 'cancelled' } }
+  );
+  const cancelled = await ensureGroupArrivalHandoff({
+    locationBooking: await LocationBooking.findById(locationBookingId).lean(),
+    source: 'unit_test_cancel'
+  });
+  assert.equal(cancelled.skipped, 'cancelled');
+  assert.equal(
+    await ScheduledMessageJob.countDocuments({ locationBookingId, status: 'scheduled' }),
+    0
+  );
+  assert.equal(
+    await ScheduledMessageJob.countDocuments({ bookingId: { $in: childIds } }),
+    0
+  );
+});;

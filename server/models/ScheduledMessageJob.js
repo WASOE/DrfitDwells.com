@@ -29,6 +29,16 @@ const scheduledMessageJobSchema = new mongoose.Schema(
       ref: 'Booking',
       default: null
     },
+    /**
+     * Whole-location parent job (group arrival). Exactly one of bookingId /
+     * locationBookingId is set. Group jobs send one parent communication and
+     * never fan out to suppressed child bookings.
+     */
+    locationBookingId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'LocationBooking',
+      default: null
+    },
     audience: {
       type: String,
       enum: AUTOMATION_RULE_AUDIENCES,
@@ -69,12 +79,25 @@ scheduledMessageJobSchema.index(
   }
 );
 
-// No-booking uniqueness — for ops rules not tied to a booking.
+// No-booking uniqueness — for ops rules not tied to a booking. A group parent
+// job is booking-less but location-scoped, so exclude it from this index.
 scheduledMessageJobSchema.index(
   { ruleKey: 1, scheduledFor: 1 },
   {
     unique: true,
-    partialFilterExpression: { bookingId: null }
+    partialFilterExpression: {
+      bookingId: null,
+      locationBookingId: null
+    }
+  }
+);
+
+// Per-location parent uniqueness (one group arrival occurrence per parent).
+scheduledMessageJobSchema.index(
+  { locationBookingId: 1, ruleKey: 1, scheduledFor: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { locationBookingId: { $type: 'objectId' } }
   }
 );
 

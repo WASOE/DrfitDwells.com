@@ -46,16 +46,24 @@ reservation.
 The handoff runs even when optional quote/alert side effects and worker SMTP
 are off. Arrival scheduling is not an optional side effect.
 
-### D4 — Direct handoff plus durable reconciliation
+### D4 — Durable handoff intent plus sweep plus reconciliation
 
-The direct handoff gives low latency. Durability comes from
-`arrivalCoverageService`, which reads the authoritative confirmed bookings and
-hands only `missing` or `stale` rows back to the scheduler. This covers a crash
-between booking commit and handoff, duplicate/reordered webhooks, a worker
-restart, and any future confirmation path that forgets the direct call.
+The direct handoff alone is not durable. Before the scheduler call, the handoff
+persists `arrivalCommsV2.handoffPendingAt` on the booking (the existing arrival
+automation state) and clears it only after a terminal scheduler result. If the
+process dies between confirmation and scheduling, the marker survives.
 
-Reconciliation never sends SMTP. It only creates/updates scheduled jobs through
-the existing scheduler.
+A resident sweep (`sweepPendingArrivalHandoffs`) runs from the checkout
+finalization worker every sweeper tick and completes pending markers. It is
+reused by the coverage monitor. `arrivalCoverageService` independently compares
+authoritative reservations with scheduler/dispatch state and hands only
+`missing`, `stale_itinerary_revision` and `wrong_schedule_time` rows back to the
+scheduler.
+
+Together these cover: a crash before/after the direct call, duplicate or
+reordered webhooks, worker restart, a source path that forgets the direct call,
+and a manual/offline confirmation. Reconciliation never sends SMTP; it only
+creates/updates scheduled jobs.
 
 ### D5 — Monitoring is independent and reads booking truth
 
@@ -66,15 +74,29 @@ non-suppressed upcoming stays and classifies:
 - `covered_sent` — accepted initial dispatch or a matching last-communicated
   state,
 - `missing` — no job and no accepted send,
-- `stale` — itinerary changed without a current correction job,
+- `stale_itinerary_revision` — itinerary changed without a current correction,
+- `wrong_schedule_time` — job at/after the check-in cutoff or implausibly
+  before/after the nominal T-3 slot (catch-up jobs excluded),
+- `duplicate_jobs` — more than one active V2 job for the same booking/parent,
+- `duplicate_dispatch` — more than one accepted initial dispatch,
+- `ambiguous_dispatch` — in-flight or uncertain provider outcome; never assumed
+  delivered,
 - `overdue` — current job past the grace period,
 - `failed` — terminal failed job,
 - `cutoff_passed` / `needs_review_property` — operator review,
-- `manual_handoff_open` / `manual_handoff_resolved` — whole-location groups.
+- `scan_truncated` — an explicit `--limit` truncated the scan.
 
-The monitor exits 2 on any gap. It never schedules, sends, cancels or mutates.
-`server/scripts/reconcileArrivalSchedules.cjs` is the explicitly gated repair
-path (`--apply --confirm-schedule-only`).
+There is **no silent horizon or row cap**: the default is all upcoming stays.
+An explicit limit is reported and truncation is itself a gap.
+
+`checkArrivalCoverage.cjs` is read-only by default and exits 2 on any gap.
+`--alert` synchronizes idempotent Ops review items
+(`comms_arrival_coverage_gap`) and Ops push, and resolves them when coverage
+returns. `runArrivalCoverageMonitor.cjs` runs that cycle continuously as the
+PM2 role `driftdwells-arrival-coverage-monitor`; schedule-only repair is
+opt-in (`ARRIVAL_COVERAGE_REPAIR_ENABLED=1`).
+`reconcileArrivalSchedules.cjs --apply --confirm-schedule-only` remains the
+gated manual repair path.
 
 ### D6 — Legacy day-before access is a retirement decision
 
@@ -85,24 +107,43 @@ and never creates replacement jobs. Future rows require an explicit business
 decision: either retire them with the legacy workflow, or build a V2 access
 scheduler.
 
-### D7 — Group buyouts use one accountable handoff
+### D7 — Group buyouts get one automated parent email
 
 Whole-Valley buyouts create a `LocationBooking` parent plus suppressed child
 `Booking` rows. Sending four child arrival emails would violate the one-group
-communication rule. The scheduler is Booking-scoped, so the group flow records
-one idempotent Ops handoff
-(`comms_arrival_group_handoff`, entity `LocationBooking`) instead of inventing a
-parallel group queue. Ops resolves it after sending one group arrival
-communication. Coverage monitoring treats an open handoff as actionable and a
-resolved handoff as covered.
+communication rule.
 
-### D8 — Provenance and drift are checked independently
+`groupArrivalScheduler` materializes exactly one parent
+`ScheduledMessageJob` (`arrival_group_pre_arrival_valley`,
+`locationBookingId` set, `bookingId` null). It reuses the same generation
+fence, T-3/cutoff policy, dispatch outbox and V2 composer. The arrival worker
+dispatches it through `sendGroupArrivalEmailV2`, which writes a
+location-scoped `MessageDispatch` identity
+(`arrival_v2:group:email:<id>:initial`). Child bookings never receive a job.
+
+Coverage treats a current parent job as `covered_scheduled`, an accepted parent
+dispatch as `covered_sent`, and detects duplicate/ambiguous parent dispatches.
+The old manual Ops handoff is retired.
+
+### D8 — Provenance, drift and deployment synchronization
 
 `ops/driftdwells-production/verify-worker-provenance.cjs` checks required PM2
 roles, versioned release roots, release SHA markers and effective flags. It
-rejects legacy GMA flags on non-arrival workers and flags source-repo pins.
+rejects legacy GMA flags on non-arrival workers, source-repo pins, and a
+finalize worker whose release differs from the live API.
+`ops/driftdwells-production/sync-worker-releases.cjs` is the guarded
+post-API-cutover step that repins every worker to the API's release.
 `server/scripts/checkChannelSyncHealth.cjs` reports iCal/channel sync freshness
-and failures. Both are read-only.
+and failures. All are read-only until an explicitly confirmed `--apply`.
+
+### D9 — Historical policy evidence is recovered, never invented
+
+`recoverWinterCancellationPolicyEvidence.cjs` reconstructs the exact policy
+identity the guest accepted from frozen snapshots, booking legal acceptance, a
+hash-verified checkout finalize intent, the immutable quote snapshot, or exact
+Stripe metadata. It refuses conflicts, hash mismatches and unknown policy
+versions, and never substitutes the latest policy. Apply mode only fills an
+absent identity and records provenance.
 
 ## Confirmation path coverage
 
@@ -116,15 +157,16 @@ and failures. Both are read-only.
 | Installment checkout | `finalizePaidCheckout` → side effects | fixed here |
 | Recovery/legacy paid checkout | reconciler → side effects | fixed here |
 | Package/fixed-package checkout | `finalizePaidCheckout` → side effects | fixed here |
-| Group/whole-Valley | `groupArrivalHandoffService` | one manual handoff |
+| Group/whole-Valley | `groupArrivalScheduler` → one automated parent email | fixed here |
 | Rebook replacement | `suppressGuestEmail` by design | excluded |
 | Cancelled/rescheduled/late | scheduler cancellation + correction policy | preserved |
 
 ## Regression guarantees
 
-1. **No duplicate initial job.** The scheduler's unique
-   `(bookingId, ruleKey, scheduledFor)` key and generation fence converge
-   repeated handoffs to one job.
+1. **No duplicate initial job.** Unique
+   `(bookingId, ruleKey, scheduledFor)` / `(locationBookingId, ruleKey,
+   scheduledFor)` keys and the generation fence converge repeated handoffs to
+   one job.
 2. **No duplicate send.** Accepted initial dispatch and last-communicated state
    are respected; corrections use durable revisions.
 3. **No late send.** Overdue and failed jobs are never auto-repaired. They are
@@ -139,14 +181,29 @@ and failures. Both are read-only.
 7. **No test/staff leakage into customer coverage.** `isTest` and suppressed
    rows are excluded; staff stays are excluded from monitoring by default.
 8. **No production mutation from monitoring.** The check script is read-only;
-   repair is a separate explicitly confirmed command.
+   alerts are review items; repair is separate and explicitly gated.
+9. **Crash recovery is persisted.** A confirmation that dies before scheduling
+   leaves `handoffPendingAt`; the resident sweep and coverage monitor complete
+   it without operator action.
+10. **No silent blind spots.** Ambiguous dispatches, duplicate jobs/dispatches,
+    wrong schedule times, stale itinerary revisions and truncated scans are all
+    explicit gaps. The default scan covers every upcoming stay.
+11. **No invented policy terms.** Historical evidence recovery is exact-match
+    only and refuses conflicts/hash mismatches.
 
 ## Tests
 
 - `server/scripts/arrivalDurableScheduling.test.cjs` — handoff idempotency,
   exclusions, failure MRI, side-effect handoff (including a thrown handoff),
   concurrent handoffs, reschedule, cancellation, late cutoff/operator review,
-  coverage classification, repair safety, group handoff idempotency.
+  coverage classification, repair safety, automated group parent job.
+- `server/scripts/arrivalCoverageMonitoring.test.cjs` — crash-recovery sweep,
+  automation-disabled retry, ambiguous dispatch, duplicate jobs, wrong schedule
+  time, truncation, alert open/resolve, group parent email dispatch.
+- `server/scripts/winterPolicyEvidenceRecovery.test.cjs` — exact recovery,
+  hash refusal, conflicts, unknown policy version, no rewrites.
+- `ops/driftdwells-production/sync-worker-releases.test.cjs` — synchronized
+  release, source-repo repoint order, API/SHA gates, parked arrival flags.
 - `server/scripts/legacyArrivalRetirement.test.cjs` — access-row classification,
   V2 preservation, apply safety, confirmation-gate refusal.
 - `ops/driftdwells-production/verify-worker-provenance.test.cjs` — clean

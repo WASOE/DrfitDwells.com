@@ -27,8 +27,8 @@ const {
   sendLocationBookingInternalNotification
 } = require('./locationCheckoutEmailService');
 const {
-  ensureGroupArrivalHandoffSafely
-} = require('../messaging/arrival/groupArrivalHandoffService');
+  syncGroupArrivalAutomationForLocationBooking
+} = require('../messaging/arrival/groupArrivalScheduler');
 const unitNightClaimService = require('../inventory/unitNightClaimService');
 const {
   ensureUnitNightClaimsShadow,
@@ -806,15 +806,26 @@ async function finalizeLocationCheckout(body, { stripe, ensureUnitNightClaimsSha
 
   const masterDoc = await LocationBooking.findById(locationBookingId);
 
-  // Durable, idempotent group arrival handoff. The four child Booking rows are
-  // intentionally suppressed; one accountable parent-level communication is
-  // required. This records an audited Ops handoff and never sends email itself.
+  // One automated parent-level group arrival communication, over the same
+  // durable V2 queue as per-booking arrivals. The child Booking rows stay
+  // suppressed, so no per-child email is ever scheduled. Scheduling failure is
+  // audited and must not fail the confirmed group reservation.
   if (masterDoc) {
-    await ensureGroupArrivalHandoffSafely({
-      locationBooking: masterDoc,
-      childBookingIds,
-      source: 'location_checkout_finalize'
-    });
+    try {
+      await syncGroupArrivalAutomationForLocationBooking({
+        locationBookingId: masterDoc._id,
+        reason: 'location_checkout_finalize'
+      });
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          source: 'location-checkout',
+          phase: 'group_arrival_schedule_failed',
+          locationBookingId: String(masterDoc._id),
+          error: err?.message || String(err)
+        })
+      );
+    }
   }
 
   if (masterDoc && !masterDoc.confirmationEmailSentAt) {

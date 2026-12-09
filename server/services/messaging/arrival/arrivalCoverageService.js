@@ -3,20 +3,26 @@
 /**
  * Independent arrival-coverage monitoring and durable repair.
  *
- * The scheduling authority is `arrivalAutomationScheduler`. This module does
- * not create a parallel queue. It reads the authoritative confirmed-booking
- * rows and compares them with:
- *   - scheduled/claimed V2 arrival jobs,
- *   - accepted V2 initial dispatches,
- *   - the booking's last-communicated state key.
+ * The scheduling authority is `arrivalAutomationScheduler` (per booking) and
+ * `groupArrivalScheduler` (per LocationBooking parent). This module does not
+ * create a parallel queue. It reads authoritative confirmed reservations and
+ * compares them with:
+ *   - scheduled/claimed V2 arrival jobs (booking and group parent),
+ *   - every V2 dispatch attempt (accepted, pending, failed/uncertain),
+ *   - the last-communicated itinerary revision/state key.
  *
- * It detects:
- *   missing, stale (itinerary changed without a current job), overdue,
- *   failed, cutoff/excluded/property-review cases, and group buyout handoffs.
+ * It detects missing, stale itinerary revisions, overdue, failed, ambiguous
+ * dispatches, duplicate jobs, duplicate dispatches, incorrect schedule times,
+ * cutoff/excluded/property-review cases and group parent coverage.
  *
- * Repair is deliberately narrow: only `missing` and `stale` rows are handed
- * back to the scheduler. Overdue and failed rows are never auto-sent; they are
- * returned for operator review so no late customer communication is emitted.
+ * There is no silent horizon or row cap:
+ *   - the default window is all upcoming confirmed stays;
+ *   - an explicit `--limit` is reported, and truncation itself is a gap.
+ *
+ * Repair is deliberately narrow: only missing / stale-revision / wrong-time
+ * rows are handed back to the scheduler. Overdue, failed and ambiguous rows are
+ * never auto-sent; they are returned for operator review so no late customer
+ * communication is emitted.
  */
 
 const mongoose = require('mongoose');
@@ -24,7 +30,6 @@ const Booking = require('../../../models/Booking');
 const LocationBooking = require('../../../models/LocationBooking');
 const ScheduledMessageJob = require('../../../models/ScheduledMessageJob');
 const MessageDispatch = require('../../../models/MessageDispatch');
-const ManualReviewItem = require('../../../models/ManualReviewItem');
 const {
   ARRIVAL_AUTOMATION_RULE_KEYS,
   isArrivalAutomationRuleKey
@@ -35,23 +40,27 @@ const {
   stateMatchesLastCommunicated
 } = require('./arrivalCommunicationRevision');
 const { buildInitialArrivalIdempotencyKey } = require('./arrivalDispatchIdentity');
+const {
+  buildInitialGroupArrivalIdempotencyKey
+} = require('./arrivalDispatchIdentity');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
 const { resolveAutomaticArrivalSchedule } = require('./arrivalSchedulePolicy');
+const { ruleKeyForPropertyKind } = require('./arrivalAutomationScheduler');
 const {
-  ruleKeyForPropertyKind
-} = require('./arrivalAutomationScheduler');
-const {
-  scheduleArrivalForConfirmedBooking
+  scheduleArrivalForConfirmedBooking,
+  sweepPendingArrivalHandoffs
 } = require('./arrivalScheduleHandoffService');
 const {
-  ensureGroupArrivalHandoffSafely
-} = require('./groupArrivalHandoffService');
+  GROUP_RULE_KEY,
+  buildGroupStateKey,
+  syncGroupArrivalAutomationForLocationBooking
+} = require('./groupArrivalScheduler');
 
-const DEFAULT_HORIZON_DAYS = 120;
 const DEFAULT_LOOKBACK_HOURS = 24;
-const DEFAULT_LIMIT = 1000;
 const DEFAULT_GRACE_MS = 5 * 60 * 1000;
-const GROUP_HANDOFF_CATEGORY = 'comms_arrival_group_handoff';
+const REPAIRABLE_CLASSIFICATIONS = Object.freeze(
+  new Set(['missing', 'stale_itinerary_revision', 'wrong_schedule_time'])
+);
 
 function dayMs(n) {
   return n * 24 * 60 * 60 * 1000;
@@ -68,13 +77,85 @@ function maskEmail(value) {
   return `${local.slice(0, 1)}***@${domain}`;
 }
 
-function normalizeWindow({ now = new Date(), horizonDays = DEFAULT_HORIZON_DAYS } = {}) {
+function normalizeWindow({ now = new Date(), horizonDays = null, lookbackHours = DEFAULT_LOOKBACK_HOURS } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   return {
     now: at,
-    from: new Date(at.getTime() - hourMs(DEFAULT_LOOKBACK_HOURS)),
-    until: new Date(at.getTime() + dayMs(horizonDays))
+    from: new Date(at.getTime() - hourMs(lookbackHours)),
+    // null horizon means: every upcoming stay (bounded query by checkOut >= now)
+    until: horizonDays == null ? null : new Date(at.getTime() + dayMs(horizonDays))
   };
+}
+
+function isActiveJob(job) {
+  return job.status === 'scheduled' || job.status === 'claimed';
+}
+
+function isAmbiguousDispatch(dispatch) {
+  if (!dispatch) return false;
+  if (dispatch.status === 'pending') return true;
+  if (dispatch.status !== 'failed') return false;
+  const details = dispatch.details || {};
+  return details.reconciliation === 'needed' || details.phase === 'uncertain';
+}
+
+function describeDispatchAmbiguity(dispatches) {
+  const ambiguous = (dispatches || []).filter(isAmbiguousDispatch);
+  if (!ambiguous.length) return null;
+  const row = ambiguous[0];
+  return {
+    classification: 'ambiguous_dispatch',
+    action: 'operator_review',
+    reason:
+      row.status === 'pending'
+        ? 'dispatch_pending_in_flight'
+        : 'dispatch_outcome_uncertain',
+    dispatchId: String(row._id),
+    dispatchStatus: row.status,
+    dispatchKey: row.idempotencyKey || null
+  };
+}
+
+/**
+ * Incorrect schedule times: clearly before the nominal T-3 window, on/after
+ * the check-in cutoff, or implausibly far after it. Catch-up sends are
+ * legitimate and fall between nominal and cutoff, so they are not flagged.
+ */
+function evaluateWrongScheduleTime({ job, schedule }) {
+  if (!schedule?.ok || !job?.scheduledFor) return null;
+  const scheduledFor = new Date(job.scheduledFor).getTime();
+  const nominal = schedule.nominalUtc.getTime();
+  const cutoff = schedule.cutoffUtc.getTime();
+  if (scheduledFor >= cutoff) {
+    return {
+      classification: 'wrong_schedule_time',
+      action: 'repair',
+      reason: 'scheduled_at_or_after_check_in_cutoff',
+      scheduledFor: job.scheduledFor
+    };
+  }
+  if (scheduledFor < nominal - hourMs(12)) {
+    return {
+      classification: 'wrong_schedule_time',
+      action: 'repair',
+      reason: 'scheduled_more_than_12h_before_nominal',
+      scheduledFor: job.scheduledFor
+    };
+  }
+  // A late booking legitimately schedules "now + 5 minutes", which can be far
+  // after the nominal T-3 slot. Only flag late-bound errors for jobs that were
+  // not created close to their scheduled time.
+  const createdAt = job.createdAt ? new Date(job.createdAt).getTime() : null;
+  const isCatchUp = createdAt != null && scheduledFor - createdAt <= hourMs(1);
+  if (!isCatchUp && scheduledFor > nominal + hourMs(26)) {
+    return {
+      classification: 'wrong_schedule_time',
+      action: 'repair',
+      reason: 'scheduled_more_than_26h_after_nominal',
+      scheduledFor: job.scheduledFor
+    };
+  }
+  return null;
 }
 
 function classificationFor({
@@ -82,24 +163,63 @@ function classificationFor({
   stay,
   schedule,
   jobs,
-  acceptedInitial,
+  dispatches,
   comms,
   now,
   graceMs
 }) {
   const stateKey = buildArrivalStateKey(booking, stay.propertyKind);
   const ruleKey = ruleKeyForPropertyKind(stay.propertyKind);
-  const scheduled = (jobs || []).filter(
-    (job) => job.status === 'scheduled' || job.status === 'claimed'
-  );
-  const current = scheduled.filter(
+  const active = (jobs || []).filter(isActiveJob);
+  const current = active.filter(
     (job) =>
       job.payloadSnapshot?.arrivalAutomationV2 === true &&
       String(job.payloadSnapshot?.stateKey || '') === String(stateKey)
   );
+  const activeV2 = active.filter((job) => job.payloadSnapshot?.arrivalAutomationV2 === true);
 
-  if (current.length > 0) {
+  const ambiguity = describeDispatchAmbiguity(dispatches);
+  if (ambiguity) return { ...ambiguity, ruleKey, stateKey };
+
+  const acceptedInitial = (dispatches || []).filter(
+    (dispatch) =>
+      dispatch.status === 'accepted' &&
+      dispatch.idempotencyKey === buildInitialArrivalIdempotencyKey(booking._id)
+  );
+  if (acceptedInitial.length > 1) {
+    return {
+      classification: 'duplicate_dispatch',
+      action: 'operator_review',
+      reason: 'multiple_accepted_initial_dispatches',
+      acceptedCount: acceptedInitial.length,
+      ruleKey,
+      stateKey
+    };
+  }
+
+  if (current.length > 1 || activeV2.length > 1) {
+    return {
+      classification: 'duplicate_jobs',
+      action: 'operator_review',
+      reason: current.length > 1 ? 'multiple_current_jobs' : 'multiple_active_v2_jobs',
+      activeJobCount: activeV2.length,
+      currentJobCount: current.length,
+      ruleKey,
+      stateKey
+    };
+  }
+
+  if (current.length === 1) {
     const job = current[0];
+    const wrong = evaluateWrongScheduleTime({ job, schedule });
+    if (wrong) {
+      return {
+        ...wrong,
+        ruleKey,
+        stateKey,
+        jobId: String(job._id)
+      };
+    }
     if (new Date(job.scheduledFor).getTime() <= now.getTime() - graceMs) {
       return {
         classification: 'overdue',
@@ -108,7 +228,8 @@ function classificationFor({
         ruleKey,
         stateKey,
         scheduledFor: job.scheduledFor,
-        jobStatus: job.status
+        jobStatus: job.status,
+        jobId: String(job._id)
       };
     }
     return {
@@ -118,13 +239,14 @@ function classificationFor({
       ruleKey,
       stateKey,
       scheduledFor: job.scheduledFor,
-      jobStatus: job.status
+      jobStatus: job.status,
+      jobId: String(job._id)
     };
   }
 
   const lastMatches = stateMatchesLastCommunicated(comms, stateKey);
   const hasLastState = comms.lastCommunicatedStateKey != null;
-  if (acceptedInitial || lastMatches) {
+  if (acceptedInitial.length === 1 || lastMatches) {
     if (lastMatches || !hasLastState) {
       return {
         classification: 'covered_sent',
@@ -137,11 +259,12 @@ function classificationFor({
       };
     }
     return {
-      classification: 'stale',
+      classification: 'stale_itinerary_revision',
       action: 'repair',
       reason: 'itinerary_changed_without_correction_job',
       ruleKey,
-      stateKey
+      stateKey,
+      previousStateKey: comms.lastCommunicatedStateKey
     };
   }
 
@@ -155,19 +278,21 @@ function classificationFor({
       ruleKey,
       stateKey,
       scheduledFor: job.scheduledFor,
-      jobStatus: job.status
+      jobStatus: job.status,
+      jobId: String(job._id)
     };
   }
 
-  if (scheduled.length > 0) {
+  if (active.length > 0) {
     return {
-      classification: 'stale',
+      classification: 'stale_itinerary_revision',
       action: 'repair',
       reason: 'scheduled_job_state_mismatch',
       ruleKey,
       stateKey,
-      scheduledFor: scheduled[0].scheduledFor,
-      jobStatus: scheduled[0].status
+      scheduledFor: active[0].scheduledFor,
+      jobStatus: active[0].status,
+      jobId: String(active[0]._id)
     };
   }
 
@@ -200,38 +325,45 @@ async function loadCoverageBookings({
   const { from, until } = normalizeWindow({ now, horizonDays });
   const filter = {
     status: { $in: ['confirmed', 'checked_in'] },
-    checkIn: { $gte: from, $lte: until },
+    checkIn: { $gte: from },
+    checkOut: { $gte: now },
     archivedAt: null,
     isTest: { $ne: true },
     suppressGuestEmail: { $ne: true }
   };
+  if (until) filter.checkIn.$lte = until;
   if (includeStaffStay !== true) {
     filter.manualReservationPurpose = { $ne: 'staff_stay' };
   }
-  return Booking.find(filter)
+  let query = Booking.find(filter)
     .select(
       '_id status checkIn checkOut guestInfo.email cabinId cabinTypeId unitId ' +
         'suppressGuestEmail isTest manualReservationPurpose archivedAt arrivalCommsV2'
     )
-    .sort({ checkIn: 1 })
-    .limit(Math.max(1, Number(limit) || DEFAULT_LIMIT))
-    .lean();
+    .sort({ checkIn: 1 });
+  if (limit != null) query = query.limit(Math.max(1, Number(limit)) + 1);
+  const rows = await query.lean();
+  if (limit != null && rows.length > Number(limit)) {
+    return { rows: rows.slice(0, Number(limit)), truncated: true, totalFetched: rows.length };
+  }
+  return { rows, truncated: false, totalFetched: rows.length };
 }
 
 async function scanArrivalCoverage({
   now = new Date(),
-  horizonDays = DEFAULT_HORIZON_DAYS,
-  limit = DEFAULT_LIMIT,
+  horizonDays = null,
+  limit = null,
   includeStaffStay = false,
   graceMs = DEFAULT_GRACE_MS
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
-  const bookings = await loadCoverageBookings({
+  const loaded = await loadCoverageBookings({
     now: at,
     horizonDays,
     limit,
     includeStaffStay
   });
+  const bookings = loaded.rows;
   const ids = bookings.map((booking) => booking._id);
 
   const jobs = ids.length
@@ -239,7 +371,7 @@ async function scanArrivalCoverage({
         bookingId: { $in: ids },
         ruleKey: { $in: [...ARRIVAL_AUTOMATION_RULE_KEYS] }
       })
-        .select('bookingId ruleKey status scheduledFor payloadSnapshot lastError')
+        .select('bookingId ruleKey status scheduledFor payloadSnapshot lastError createdAt')
         .sort({ scheduledFor: 1 })
         .lean()
     : [];
@@ -250,17 +382,23 @@ async function scanArrivalCoverage({
     jobsByBooking.get(key).push(job);
   }
 
-  const initialKeys = ids.map((id) => buildInitialArrivalIdempotencyKey(id));
-  const accepted = initialKeys.length
+  const dispatches = ids.length
     ? await MessageDispatch.find({
         bookingId: { $in: ids },
-        status: 'accepted',
-        idempotencyKey: { $in: initialKeys }
+        $or: [
+          { 'details.arrivalEmailV2': true },
+          { idempotencyKey: /^arrival_v2:email:/ }
+        ]
       })
-        .select('bookingId')
+        .select('bookingId status idempotencyKey details scheduledMessageJobId')
         .lean()
     : [];
-  const acceptedSet = new Set(accepted.map((row) => String(row.bookingId)));
+  const dispatchesByBooking = new Map();
+  for (const dispatch of dispatches) {
+    const key = String(dispatch.bookingId);
+    if (!dispatchesByBooking.has(key)) dispatchesByBooking.set(key, []);
+    dispatchesByBooking.get(key).push(dispatch);
+  }
 
   const rows = [];
   for (const booking of bookings) {
@@ -289,7 +427,7 @@ async function scanArrivalCoverage({
       stay,
       schedule,
       jobs: jobsByBooking.get(String(booking._id)) || [],
-      acceptedInitial: acceptedSet.has(String(booking._id)),
+      dispatches: dispatchesByBooking.get(String(booking._id)) || [],
       comms,
       now: at,
       graceMs
@@ -304,6 +442,17 @@ async function scanArrivalCoverage({
     });
   }
 
+  if (loaded.truncated) {
+    rows.push({
+      bookingId: null,
+      classification: 'scan_truncated',
+      action: 'operator_review',
+      reason: 'explicit_limit_truncated_scan',
+      limit: Number(limit),
+      fetched: loaded.totalFetched
+    });
+  }
+
   const byClassification = {};
   const byAction = {};
   for (const row of rows) {
@@ -312,8 +461,11 @@ async function scanArrivalCoverage({
   }
   return {
     now: at.toISOString(),
-    horizonDays,
-    scanned: rows.length,
+    horizonDays: horizonDays == null ? null : horizonDays,
+    limit: limit == null ? null : Number(limit),
+    truncated: loaded.truncated,
+    window: normalizeWindow({ now: at, horizonDays }),
+    scanned: bookings.length,
     byClassification,
     byAction,
     gapCount: rows.filter((row) => row.action !== 'none').length,
@@ -323,54 +475,121 @@ async function scanArrivalCoverage({
   };
 }
 
+/**
+ * Group parent coverage. A LocationBooking is covered when it has exactly one
+ * current-generation group job (before grace) or an accepted group dispatch.
+ */
 async function scanGroupArrivalCoverage({
   now = new Date(),
-  horizonDays = DEFAULT_HORIZON_DAYS,
-  limit = 200
+  horizonDays = null,
+  limit = null
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   const { from, until } = normalizeWindow({ now: at, horizonDays });
-  const rows = await LocationBooking.find({
-    status: 'confirmed',
-    checkIn: { $gte: from, $lte: until }
-  })
-    .select('_id status checkIn checkOut guestInfo.email childBookingIds')
-    .sort({ checkIn: 1 })
-    .limit(Math.max(1, Number(limit) || 200))
-    .lean();
+  const filter = {
+    status: { $in: ['confirmed', 'in_house'] },
+    checkIn: { $gte: from },
+    checkOut: { $gte: at }
+  };
+  if (until) filter.checkIn.$lte = until;
+  let query = LocationBooking.find(filter)
+    .select('_id status checkIn checkOut guestInfo.email childBookingIds locationKey adults children arrivalCommsV2')
+    .sort({ checkIn: 1 });
+  if (limit != null) query = query.limit(Math.max(1, Number(limit)) + 1);
+  const loaded = await query.lean();
+  const truncated = limit != null && loaded.length > Number(limit);
+  const rows = truncated ? loaded.slice(0, Number(limit)) : loaded;
 
-  const ids = rows.map((row) => String(row._id));
-  const reviews = ids.length
-    ? await ManualReviewItem.find({
-        category: GROUP_HANDOFF_CATEGORY,
-        entityType: 'LocationBooking',
-        entityId: { $in: ids }
+  const ids = rows.map((row) => row._id);
+  const jobs = ids.length
+    ? await ScheduledMessageJob.find({
+        locationBookingId: { $in: ids },
+        ruleKey: GROUP_RULE_KEY
       })
-        .select('entityId status resolution.resolvedAt')
+        .select('locationBookingId ruleKey status scheduledFor payloadSnapshot lastError createdAt')
+        .sort({ scheduledFor: 1 })
         .lean()
     : [];
-  const reviewByEntity = new Map();
-  for (const review of reviews) {
-    const key = String(review.entityId);
-    if (!reviewByEntity.has(key)) reviewByEntity.set(key, []);
-    reviewByEntity.get(key).push(review);
+  const jobsByGroup = new Map();
+  for (const job of jobs) {
+    const key = String(job.locationBookingId);
+    if (!jobsByGroup.has(key)) jobsByGroup.set(key, []);
+    jobsByGroup.get(key).push(job);
+  }
+
+  const dispatches = ids.length
+    ? await MessageDispatch.find({
+        'details.locationBookingId': { $in: ids.map(String) },
+        'details.arrivalEmailV2': true
+      })
+        .select('status idempotencyKey details')
+        .lean()
+    : [];
+  const dispatchesByGroup = new Map();
+  for (const dispatch of dispatches) {
+    const key = String(dispatch.details?.locationBookingId || '');
+    if (!dispatchesByGroup.has(key)) dispatchesByGroup.set(key, []);
+    dispatchesByGroup.get(key).push(dispatch);
   }
 
   const items = rows.map((row) => {
-    const entityReviews = reviewByEntity.get(String(row._id)) || [];
-    const open = entityReviews.find((review) => review.status === 'open');
-    const resolved = entityReviews.find((review) => review.status === 'resolved');
+    const groupJobs = jobsByGroup.get(String(row._id)) || [];
+    const active = groupJobs.filter(isActiveJob);
+    const groupDispatches = dispatchesByGroup.get(String(row._id)) || [];
+    const accepted = groupDispatches.some(
+      (dispatch) =>
+        dispatch.status === 'accepted' &&
+        dispatch.idempotencyKey === buildInitialGroupArrivalIdempotencyKey(row._id)
+    );
+    const ambiguity = describeDispatchAmbiguity(groupDispatches);
+    const stateKey = buildGroupStateKey(row);
+    const schedule = resolveAutomaticArrivalSchedule({ checkIn: row.checkIn, now: at });
     let classification;
     let action;
-    if (open) {
-      classification = 'manual_handoff_open';
+    let reason;
+    if (ambiguity) {
+      classification = 'ambiguous_dispatch';
       action = 'operator_review';
-    } else if (resolved) {
-      classification = 'manual_handoff_resolved';
-      action = 'none';
+      reason = ambiguity.reason;
+    } else if (active.length > 1) {
+      classification = 'duplicate_jobs';
+      action = 'operator_review';
+      reason = 'multiple_active_group_jobs';
+    } else if (active.length === 1) {
+      const job = active[0];
+      const wrong = evaluateWrongScheduleTime({ job, schedule });
+      if (wrong && String(job.payloadSnapshot?.kind) !== 'correction') {
+        classification = 'wrong_schedule_time';
+        action = 'repair';
+        reason = wrong.reason;
+      } else if (new Date(job.scheduledFor).getTime() <= at.getTime() - DEFAULT_GRACE_MS) {
+        classification = 'overdue';
+        action = 'operator_review';
+        reason = 'group_job_past_grace';
+      } else {
+        classification = 'covered_scheduled';
+        action = 'none';
+        reason = 'group_job_scheduled';
+      }
+    } else if (accepted) {
+      const lastState = row.arrivalCommsV2?.lastCommunicatedStateKey || null;
+      if (lastState && lastState !== stateKey) {
+        classification = 'stale_itinerary_revision';
+        action = 'repair';
+        reason = 'group_itinerary_changed_without_correction_job';
+      } else {
+        classification = 'covered_sent';
+        action = 'none';
+        reason = 'group_initial_accepted';
+      }
+    } else if (!schedule.ok) {
+      classification = 'cutoff_passed';
+      action = 'operator_review';
+      reason = schedule.code;
     } else {
-      classification = 'missing_handoff';
+      classification = 'missing';
       action = 'repair';
+      reason = 'no_group_job_or_accepted_send';
     }
     return {
       locationBookingId: String(row._id),
@@ -378,20 +597,33 @@ async function scanGroupArrivalCoverage({
       checkOut: row.checkOut,
       guest: maskEmail(row.guestInfo?.email),
       childBookingIds: (row.childBookingIds || []).map(String),
+      stateKey,
       classification,
-      action
+      action,
+      reason
     };
   });
+
+  if (truncated) {
+    items.push({
+      locationBookingId: null,
+      classification: 'scan_truncated',
+      action: 'operator_review',
+      reason: 'explicit_limit_truncated_scan',
+      limit: Number(limit)
+    });
+  }
 
   const byClassification = {};
   const byAction = {};
   for (const item of items) {
-    byClassification[item.classification] =
-      (byClassification[item.classification] || 0) + 1;
+    byClassification[item.classification] = (byClassification[item.classification] || 0) + 1;
     byAction[item.action] = (byAction[item.action] || 0) + 1;
   }
   return {
-    scanned: items.length,
+    scanned: rows.length,
+    limit: limit == null ? null : Number(limit),
+    truncated,
     byClassification,
     byAction,
     gapCount: items.filter((item) => item.action !== 'none').length,
@@ -401,11 +633,20 @@ async function scanGroupArrivalCoverage({
 }
 
 async function scanArrivalCoverageIncludingGroups(options = {}) {
-  const arrival = await scanArrivalCoverage(options);
-  const group = await scanGroupArrivalCoverage(options);
+  const [arrival, group, pendingHandoffs] = await Promise.all([
+    scanArrivalCoverage(options),
+    scanGroupArrivalCoverage(options),
+    sweepPendingArrivalHandoffs({
+      now: options.now || new Date(),
+      olderThanMs: 60 * 1000,
+      limit: 100,
+      dryRun: true
+    })
+  ]);
   return {
     ...arrival,
     group,
+    pendingHandoffs: { candidates: pendingHandoffs.candidates, rows: pendingHandoffs.rows },
     gapCount: arrival.gapCount + group.gapCount,
     repairCount: arrival.repairCount + group.repairCount,
     reviewCount: arrival.reviewCount + (group.byAction.operator_review || 0)
@@ -414,13 +655,13 @@ async function scanArrivalCoverageIncludingGroups(options = {}) {
 
 async function repairMissingGroupArrivalHandoffs({
   now = new Date(),
-  horizonDays = DEFAULT_HORIZON_DAYS,
-  limit = 200,
+  horizonDays = null,
+  limit = null,
   dryRun = true
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   const scan = await scanGroupArrivalCoverage({ now: at, horizonDays, limit });
-  const candidates = scan.rows.filter((row) => row.action === 'repair');
+  const candidates = scan.rows.filter((row) => REPAIRABLE_CLASSIFICATIONS.has(row.classification));
   if (dryRun) {
     return {
       dryRun: true,
@@ -433,12 +674,10 @@ async function repairMissingGroupArrivalHandoffs({
   const results = [];
   for (const row of candidates) {
     // eslint-disable-next-line no-await-in-loop
-    const locationBooking = await LocationBooking.findById(row.locationBookingId).lean();
-    // eslint-disable-next-line no-await-in-loop
-    const result = await ensureGroupArrivalHandoffSafely({
-      locationBooking,
-      childBookingIds: row.childBookingIds,
-      source: 'coverage_repair'
+    const result = await syncGroupArrivalAutomationForLocationBooking({
+      locationBookingId: row.locationBookingId,
+      reason: 'coverage_repair',
+      now: at
     });
     results.push({ locationBookingId: row.locationBookingId, result });
   }
@@ -446,16 +685,25 @@ async function repairMissingGroupArrivalHandoffs({
     dryRun: false,
     scanned: scan.scanned,
     candidates: candidates.length,
-    repaired: results.filter((row) => row.result?.ok === true).length,
-    skipped: results.filter((row) => row.result?.ok !== true).length,
+    repaired: results.filter((row) => row.result?.ran === true).length,
+    skipped: results.filter((row) => row.result?.ran !== true).length,
     results
   };
 }
 
+async function repairPendingArrivalHandoffs({
+  now = new Date(),
+  olderThanMs = 60 * 1000,
+  limit = 100,
+  dryRun = true
+} = {}) {
+  return sweepPendingArrivalHandoffs({ now, olderThanMs, limit, dryRun });
+}
+
 async function repairMissingArrivalSchedules({
   now = new Date(),
-  horizonDays = DEFAULT_HORIZON_DAYS,
-  limit = DEFAULT_LIMIT,
+  horizonDays = null,
+  limit = null,
   includeStaffStay = false,
   dryRun = true
 } = {}) {
@@ -466,7 +714,9 @@ async function repairMissingArrivalSchedules({
     limit,
     includeStaffStay
   });
-  const candidates = scan.rows.filter((row) => row.action === 'repair');
+  const candidates = scan.rows.filter((row) =>
+    REPAIRABLE_CLASSIFICATIONS.has(row.classification)
+  );
   if (dryRun) {
     return {
       dryRun: true,
@@ -498,14 +748,16 @@ async function repairMissingArrivalSchedules({
 }
 
 module.exports = {
-  DEFAULT_HORIZON_DAYS,
   DEFAULT_GRACE_MS,
-  GROUP_HANDOFF_CATEGORY,
+  REPAIRABLE_CLASSIFICATIONS,
   scanArrivalCoverage,
   scanGroupArrivalCoverage,
   scanArrivalCoverageIncludingGroups,
   repairMissingArrivalSchedules,
   repairMissingGroupArrivalHandoffs,
+  repairPendingArrivalHandoffs,
   classificationFor,
-  maskEmail
+  maskEmail,
+  isAmbiguousDispatch,
+  evaluateWrongScheduleTime
 };
