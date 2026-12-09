@@ -97,7 +97,12 @@ function assertArrivalWorkerEnv(env = process.env) {
  *
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
-function evaluateArrivalWorkerClaim({ job, booking = null, env = process.env } = {}) {
+function evaluateArrivalWorkerClaim({
+  job,
+  booking = null,
+  locationBooking = null,
+  env = process.env
+} = {}) {
   if (!isArrivalAutomationWorkerMode(env)) {
     return { ok: true, reason: 'shared_scheduler_unfiltered' };
   }
@@ -111,7 +116,11 @@ function evaluateArrivalWorkerClaim({ job, booking = null, env = process.env } =
 
   const allowlist = parseEmailAllowlist(env);
   if (allowlist) {
-    const email = String(booking?.guestInfo?.email || '').trim().toLowerCase();
+    const subject = job.locationBookingId ? locationBooking : booking;
+    if (job.locationBookingId && !locationBooking) {
+      return { ok: false, reason: 'location_booking_missing_at_gate' };
+    }
+    const email = String(subject?.guestInfo?.email || '').trim().toLowerCase();
     if (!email || !allowlist.has(email)) {
       return { ok: false, reason: 'email_not_allowlisted' };
     }
@@ -136,16 +145,25 @@ function buildArrivalV2JobScopeFilter(env = process.env) {
  * Resolve bookingIds for the email allowlist (empty array if none match).
  * Returns null when allowlist is not configured (ALLOW_ALL_GUESTS path).
  */
+function allowlistEmailFilters(allowlist) {
+  return [...allowlist].map((e) => ({
+    'guestInfo.email': new RegExp(`^${e.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
+  }));
+}
+
 async function resolveAllowlistedBookingIds({ Booking, env = process.env } = {}) {
   const allowlist = parseEmailAllowlist(env);
   if (!allowlist) return null;
-  const emails = [...allowlist];
-  // Bounded allowlist → safe case-insensitive exact match per address.
-  const rows = await Booking.find({
-    $or: emails.map((e) => ({
-      'guestInfo.email': new RegExp(`^${e.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
-    }))
-  })
+  const rows = await Booking.find({ $or: allowlistEmailFilters(allowlist) })
+    .select('_id')
+    .lean();
+  return rows.map((r) => r._id);
+}
+
+async function resolveAllowlistedLocationBookingIds({ LocationBooking, env = process.env } = {}) {
+  const allowlist = parseEmailAllowlist(env);
+  if (!allowlist || !LocationBooking) return null;
+  const rows = await LocationBooking.find({ $or: allowlistEmailFilters(allowlist) })
     .select('_id')
     .lean();
   return rows.map((r) => r._id);
@@ -199,16 +217,24 @@ async function buildDueCandidateFilter({ now, Booking, env = process.env } = {})
   const allowlist = parseEmailAllowlist(env);
   if (allowlist) {
     const ids = await resolveAllowlistedBookingIds({ Booking, env });
-    filter.bookingId = { $in: ids && ids.length ? ids : [] };
+    const locationIds = await resolveAllowlistedLocationBookingIds({
+      LocationBooking: require('../../../models/LocationBooking'),
+      env
+    });
+    filter.$or = [
+      { bookingId: { $in: ids && ids.length ? ids : [] } },
+      { locationBookingId: { $in: locationIds && locationIds.length ? locationIds : [] } }
+    ];
     return {
       filter,
       scoped: true,
-      allowlistedBookingCount: ids ? ids.length : 0
+      allowlistedBookingCount: ids ? ids.length : 0,
+      allowlistedLocationBookingCount: locationIds ? locationIds.length : 0
     };
   }
   if (!allowsAllGuests(env)) {
     // Fail closed: match nothing
-    filter.bookingId = { $in: [] };
+    filter.$or = [{ bookingId: { $in: [] } }, { locationBookingId: { $in: [] } }];
     return { filter, scoped: true, allowlistedBookingCount: 0 };
   }
   return { filter, scoped: true, allowlistedBookingCount: null };
@@ -234,9 +260,16 @@ async function buildStaleClaimedFilter({ now, Booking, env = process.env } = {})
   const allowlist = parseEmailAllowlist(env);
   if (allowlist) {
     const ids = await resolveAllowlistedBookingIds({ Booking, env });
-    filter.bookingId = { $in: ids && ids.length ? ids : [] };
+    const locationIds = await resolveAllowlistedLocationBookingIds({
+      LocationBooking: require('../../../models/LocationBooking'),
+      env
+    });
+    filter.$or = [
+      { bookingId: { $in: ids && ids.length ? ids : [] } },
+      { locationBookingId: { $in: locationIds && locationIds.length ? locationIds : [] } }
+    ];
   } else if (!allowsAllGuests(env)) {
-    filter.bookingId = { $in: [] };
+    filter.$or = [{ bookingId: { $in: [] } }, { locationBookingId: { $in: [] } }];
   }
   return { filter, scoped: true };
 }
@@ -262,6 +295,7 @@ module.exports = {
   evaluateArrivalWorkerClaim,
   buildArrivalV2JobScopeFilter,
   resolveAllowlistedBookingIds,
+  resolveAllowlistedLocationBookingIds,
   buildDueCandidateFilter,
   buildStaleClaimedFilter,
   isEmailAllowlisted

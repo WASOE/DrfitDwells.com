@@ -225,6 +225,56 @@ module.exports = {
         MESSAGE_ORCHESTRATOR_ENABLED: '0',
         ARRIVAL_AUTOMATION_WORKER_ALLOW_ALL_GUESTS: '1'
       }
+    },
+    {
+      // Split-payment collection worker. Pinned in the ecosystem so every
+      // release can start it from the same versioned directory as the API.
+      name: 'driftdwells-split-payment-collection-worker',
+      cwd: __dirname,
+      script: 'server/scripts/runSplitPaymentCollectionWorker.js',
+      interpreter: 'node',
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      restart_delay: 10000,
+      max_restarts: 10,
+      min_uptime: '10s',
+      kill_timeout: 15000,
+      env: {
+        NODE_ENV: 'development',
+        SPLIT_PAYMENT_COLLECTION_WORKER_ENABLED: 'false'
+      },
+      env_production: {
+        NODE_ENV: 'production',
+        SPLIT_PAYMENT_COLLECTION_WORKER_ENABLED: 'true'
+      }
+    },
+    {
+      // Continuous arrival-coverage monitor. Alerts (Ops review items + push)
+      // are always on; schedule-only repair is opt-in at deployment time.
+      name: 'driftdwells-arrival-coverage-monitor',
+      cwd: __dirname,
+      script: 'server/scripts/runArrivalCoverageMonitor.cjs',
+      interpreter: 'node',
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      restart_delay: 10000,
+      max_restarts: 10,
+      min_uptime: '10s',
+      kill_timeout: 15000,
+      env: {
+        NODE_ENV: 'development',
+        ARRIVAL_COVERAGE_MONITOR_INTERVAL_MS: '300000',
+        ARRIVAL_COVERAGE_ALERTS_ENABLED: '1',
+        ARRIVAL_COVERAGE_REPAIR_ENABLED: '0'
+      },
+      env_production: {
+        NODE_ENV: 'production',
+        ARRIVAL_COVERAGE_MONITOR_INTERVAL_MS: '300000',
+        ARRIVAL_COVERAGE_ALERTS_ENABLED: '1',
+        ARRIVAL_COVERAGE_REPAIR_ENABLED: '0'
+      }
     }
   ]
 };

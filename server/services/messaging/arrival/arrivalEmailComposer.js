@@ -7,6 +7,7 @@ const { renderGmaEmailHtml } = require('../gmaEmailHtmlRenderer');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
 const {
   GUEST_CHECK_IN_FROM,
+  GUEST_CHECK_OUT_BY,
   SUPPORT_PHONE_DISPLAY,
   VALLEY,
   CABIN,
@@ -338,8 +339,78 @@ async function composeArrivalGuestEmail({ booking, purpose }) {
   };
 }
 
+/**
+ * One parent-level arrival email for a whole-location (group) booking.
+ *
+ * Reuses the exact Valley arrival parcel and V2 rendering pipeline. It is
+ * deliberately not composed per child booking: child rows stay suppressed.
+ */
+async function composeGroupArrivalGuestEmail({ locationBooking } = {}) {
+  if (!locationBooking || !locationBooking._id) {
+    return { ok: false, code: 'location_booking_missing', message: 'LocationBooking is required' };
+  }
+  if (String(locationBooking.locationKey || '') !== 'valley') {
+    return {
+      ok: false,
+      code: 'unsupported_location',
+      message: `Unsupported locationKey ${locationBooking.locationKey || ''}`
+    };
+  }
+
+  const guestFirstName =
+    (locationBooking.guestInfo?.firstName && String(locationBooking.guestInfo.firstName).trim()) ||
+    'Guest';
+  const checkInDate = formatStayDate(locationBooking.checkIn);
+  const checkOutDate = formatStayDate(locationBooking.checkOut);
+  if (!checkInDate || !checkOutDate) {
+    return { ok: false, code: 'invalid_dates', message: 'Group stay dates are invalid' };
+  }
+
+  const adults = Number(locationBooking.adults) || 0;
+  const children = Number(locationBooking.children) || 0;
+  const partyLine =
+    `Your group of ${adults} adult${adults === 1 ? '' : 's'}` +
+    (children > 0 ? ` and ${children} child${children === 1 ? '' : 'ren'}` : '') +
+    ' has exclusive use of The Valley.';
+
+  const paragraphs = buildValleyArrivalParagraphs({
+    guestFirstName,
+    propertyName: 'The Valley',
+    checkInDate,
+    checkOutDate,
+    valleyStayFamily: 'valley_generic',
+    checkoutTime: GUEST_CHECK_OUT_BY
+  });
+  // Insert the group-specific context after the greeting.
+  paragraphs.splice(1, 0, partyLine);
+
+  const subject = `Your group arrival to The Valley — ${checkInDate}`;
+  const fragmentHtml = wrapFragment(paragraphs);
+  const text = paragraphsToText(paragraphs);
+  const html = renderGmaEmailHtml({
+    audience: 'guest',
+    subject,
+    fragmentHtml,
+    propertyName: 'The Valley'
+  });
+
+  return {
+    ok: true,
+    subject,
+    html,
+    text,
+    fragmentHtml,
+    templateKey: 'arrival_group_the_valley',
+    templateVersion: 1,
+    propertyKind: 'valley',
+    propertyName: 'The Valley',
+    valleyStayFamily: 'valley_generic'
+  };
+}
+
 module.exports = {
   composeArrivalGuestEmail,
+  composeGroupArrivalGuestEmail,
   buildValleyConfirmationParagraphs,
   buildCabinConfirmationParagraphs,
   buildValleyArrivalParagraphs,

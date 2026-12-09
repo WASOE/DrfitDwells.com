@@ -20,7 +20,7 @@ const {
   readArrivalComms,
   stateMatchesLastCommunicated
 } = require('./arrivalCommunicationRevision');
-const { sendArrivalEmailV2 } = require('./arrivalEmailSendService');
+const { sendArrivalEmailV2, sendGroupArrivalEmailV2 } = require('./arrivalEmailSendService');
 const {
   markCommunicated,
   markInitialBaseline,
@@ -51,6 +51,146 @@ async function transitionJob(jobId, $set) {
     { $set },
     { new: true }
   );
+}
+
+/**
+ * Whole-location parent dispatch. Exactly one email per LocationBooking.
+ */
+async function processGroupArrivalAutomationJob(job, { now = new Date() } = {}) {
+  const { buildGroupStateKey, readGroupComms } = require('./groupArrivalScheduler');
+  const LocationBooking = require('../../../models/LocationBooking');
+
+  const locationBooking = await LocationBooking.findById(job.locationBookingId);
+  if (!locationBooking) {
+    await transitionJob(job._id, { status: 'failed', lastError: 'location_booking_missing' });
+    return { ran: true, terminal: 'failed', reason: 'location_booking_missing' };
+  }
+  if (locationBooking.status === 'cancelled') {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'group_cancelled_at_dispatch',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'group_cancelled' };
+  }
+  if (locationBooking.status !== 'confirmed' && locationBooking.status !== 'in_house') {
+    await transitionJob(job._id, {
+      status: 'skipped_status_guard',
+      lastError: `status:${locationBooking.status}`
+    });
+    return { ran: true, terminal: 'skipped_status_guard' };
+  }
+
+  try {
+    const {
+      isArrivalAutomationWorkerMode,
+      evaluateArrivalWorkerClaim
+    } = require('./arrivalWorkerClaimPolicy');
+    if (isArrivalAutomationWorkerMode()) {
+      const gate = evaluateArrivalWorkerClaim({ job, locationBooking });
+      if (!gate.ok) {
+        await transitionJob(job._id, {
+          status: 'cancelled',
+          cancelReason: `worker_scope:${gate.reason || 'denied'}`,
+          cancelActor: 'arrival-auto-dispatch'
+        });
+        return { ran: true, terminal: 'cancelled', reason: gate.reason || 'worker_scope_denied' };
+      }
+    }
+  } catch (err) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'worker_scope_check_failed',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'worker_scope_check_failed' };
+  }
+
+  const currentGeneration = Number(locationBooking.arrivalCommsV2?.scheduleGeneration) || 0;
+  if (Number(job.payloadSnapshot?.scheduleGeneration) !== currentGeneration) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'superseded_generation',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'superseded_generation' };
+  }
+
+  const currentStateKey = buildGroupStateKey(locationBooking);
+  if (String(job.payloadSnapshot?.stateKey || '') !== currentStateKey) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'stale_group_state',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'stale_group_state' };
+  }
+
+  const comms = readGroupComms(locationBooking);
+  const kind = job.payloadSnapshot?.kind === 'correction' ? 'correction' : 'send';
+  const revision = job.payloadSnapshot?.revision != null ? Number(job.payloadSnapshot.revision) : null;
+
+  let sendResult;
+  try {
+    sendResult = await sendGroupArrivalEmailV2({
+      locationBooking,
+      kind,
+      revision,
+      scheduledMessageJobId: job._id,
+      actor: { id: 'arrival-auto-dispatch', role: 'system' }
+    });
+  } catch (err) {
+    await transitionJob(job._id, {
+      status: 'failed',
+      lastError: `group_send_failed:${err?.code || err?.message || 'unknown'}`.slice(0, 200)
+    });
+    await safeOpenMri({
+      category: 'comms_arrival_group_dispatch_requires_review',
+      severity: 'high',
+      entityType: 'LocationBooking',
+      entityId: String(locationBooking._id),
+      title: 'Group arrival email send failed',
+      details: err?.message || String(err),
+      provenance: {
+        source: 'arrival_group_email_v2',
+        sourceReference: `job:${String(job._id)}`
+      },
+      evidence: { jobId: String(job._id), code: err?.code || null }
+    });
+    return { ran: true, terminal: 'failed', reason: 'group_send_failed' };
+  }
+
+  if (sendResult?.ok === true) {
+    await transitionJob(job._id, { status: 'sent', lastError: null });
+    const revisionValue = kind === 'correction' ? revision : 0;
+    await LocationBooking.updateOne(
+      { _id: locationBooking._id },
+      {
+        $set: {
+          'arrivalCommsV2.lastCommunicatedRevision': revisionValue,
+          'arrivalCommsV2.lastCommunicatedStateKey': currentStateKey,
+          'arrivalCommsV2.pendingCorrectionRevision': null
+        },
+        $max: { 'arrivalCommsV2.communicationRevision': revisionValue }
+      }
+    );
+    return { ran: true, terminal: 'sent', dispatchId: sendResult.dispatchId || null };
+  }
+
+  if (sendResult?.uncertain || sendResult?.duplicate) {
+    // Leave claimed; the dispatcher sweeper requires operator reconciliation.
+    await transitionJob(job._id, {
+      status: 'claimed',
+      lastError: `group_dispatch_uncertain:${sendResult?.code || 'unknown'}`.slice(0, 200)
+    });
+    return { ran: true, terminal: 'operator_review', reason: sendResult?.code || 'uncertain' };
+  }
+
+  await transitionJob(job._id, {
+    status: 'failed',
+    lastError: `group_dispatch_failed:${sendResult?.code || 'unknown'}`.slice(0, 200)
+  });
+  return { ran: true, terminal: 'failed', reason: sendResult?.code || 'group_dispatch_failed' };
 }
 
 /**
@@ -98,6 +238,10 @@ async function processArrivalAutomationJob(jobOrId, options = {}) {
       cancelActor: 'arrival-auto-dispatch'
     });
     return { ran: true, terminal: 'cancelled', reason: 'missing_generation' };
+  }
+
+  if (job.locationBookingId) {
+    return processGroupArrivalAutomationJob(job, { now });
   }
 
   const booking = job.bookingId ? await Booking.findById(job.bookingId) : null;
@@ -347,5 +491,6 @@ async function processArrivalAutomationJob(jobOrId, options = {}) {
 }
 
 module.exports = {
-  processArrivalAutomationJob
+  processArrivalAutomationJob,
+  processGroupArrivalAutomationJob
 };

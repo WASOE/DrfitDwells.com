@@ -42,8 +42,26 @@ function buildCorrectionArrivalIdempotencyKey(bookingId, revision) {
   return `arrival_v2:email:${assertBookingId(bookingId)}:correction:rev:${rev}`;
 }
 
+/**
+ * Group parent identity is location-scoped, not child-booking-scoped, so one
+ * whole-location communication cannot fan out to suppressed child rows.
+ */
+function buildInitialGroupArrivalIdempotencyKey(locationBookingId) {
+  return `arrival_v2:group:email:${assertBookingId(locationBookingId)}:initial`;
+}
+
+function buildCorrectionGroupArrivalIdempotencyKey(locationBookingId, revision) {
+  const rev = typeof revision === 'number' ? revision : Number.parseInt(String(revision), 10);
+  if (!Number.isInteger(rev) || rev < 1) {
+    throw new Error('arrivalDispatchIdentity: group correction revision must be an integer >= 1');
+  }
+  return `arrival_v2:group:email:${assertBookingId(locationBookingId)}:correction:rev:${rev}`;
+}
+
 module.exports = {
   buildInitialArrivalIdempotencyKey,
   buildResendArrivalIdempotencyKey,
-  buildCorrectionArrivalIdempotencyKey
+  buildCorrectionArrivalIdempotencyKey,
+  buildInitialGroupArrivalIdempotencyKey,
+  buildCorrectionGroupArrivalIdempotencyKey
 };

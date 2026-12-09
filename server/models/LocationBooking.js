@@ -120,7 +120,24 @@ const locationBookingSchema = new mongoose.Schema(
       default: null
     },
     /** Optional guest room distribution — OPS / cleaning prep only; never affects price. */
-    roomAllocation: roomAllocationField
+    roomAllocation: roomAllocationField,
+    /**
+     * Group arrival automation V2 state. One parent-level communication per
+     * whole-location booking; child rows stay suppressed by design.
+     */
+    arrivalCommsV2: {
+      type: new mongoose.Schema(
+        {
+          scheduleGeneration: { type: Number, default: 0, min: 0 },
+          communicationRevision: { type: Number, default: 0, min: 0 },
+          lastCommunicatedRevision: { type: Number, default: null },
+          lastCommunicatedStateKey: { type: String, trim: true, default: null },
+          pendingCorrectionRevision: { type: Number, default: null }
+        },
+        { _id: false }
+      ),
+      default: undefined
+    }
   },
   { timestamps: true }
 );

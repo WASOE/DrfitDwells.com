@@ -4,11 +4,16 @@ const mongoose = require('mongoose');
 const MessageDispatch = require('../../../models/MessageDispatch');
 const emailService = require('../../emailService');
 const { classifyEmailDeliveryResult } = require('../../email/emailDeliveryResultContract');
-const { composeArrivalGuestEmail } = require('./arrivalEmailComposer');
+const {
+  composeArrivalGuestEmail,
+  composeGroupArrivalGuestEmail
+} = require('./arrivalEmailComposer');
 const {
   buildInitialArrivalIdempotencyKey,
   buildResendArrivalIdempotencyKey,
-  buildCorrectionArrivalIdempotencyKey
+  buildCorrectionArrivalIdempotencyKey,
+  buildInitialGroupArrivalIdempotencyKey,
+  buildCorrectionGroupArrivalIdempotencyKey
 } = require('./arrivalDispatchIdentity');
 const { isArrivalEmailV2Enabled } = require('./arrivalFeatureFlags');
 
@@ -415,6 +420,389 @@ async function sendArrivalEmailV2({
   });
 }
 
+async function openGroupArrivalDispatchManualReview({
+  locationBookingId,
+  dispatchId,
+  code,
+  message,
+  severity = 'high'
+}) {
+  try {
+    const { openManualReviewItem } = require('../../ops/ingestion/manualReviewService');
+    await openManualReviewItem({
+      category: 'comms_arrival_group_dispatch_requires_review',
+      severity,
+      entityType: 'LocationBooking',
+      entityId: locationBookingId != null ? String(locationBookingId) : null,
+      title: 'Group arrival email dispatch requires review',
+      details:
+        message ||
+        'Group arrival V2 dispatch outcome is uncertain or stuck; refuse duplicate SMTP until reconciled.',
+      provenance: {
+        source: 'arrival_group_email_v2',
+        sourceReference: dispatchId ? `dispatch:${String(dispatchId)}` : null
+      },
+      evidence: {
+        dispatchId: dispatchId != null ? String(dispatchId) : null,
+        code: code || null,
+        message: message || null
+      }
+    });
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        source: 'arrival-group-email-v2',
+        phase: 'mri_failed',
+        locationBookingId: locationBookingId ? String(locationBookingId) : null,
+        error: err?.message || String(err)
+      })
+    );
+  }
+}
+
+/**
+ * One parent-level group arrival email over the same durable V2 dispatch
+ * outbox. Never sends per child booking.
+ */
+async function sendGroupArrivalEmailV2({
+  locationBooking,
+  kind = 'send',
+  revision = null,
+  actor = {},
+  scheduledMessageJobId = null
+}) {
+  if (!isArrivalEmailV2Enabled()) {
+    const err = new Error('Arrival email V2 is disabled');
+    err.code = 'ARRIVAL_EMAIL_V2_DISABLED';
+    err.status = 409;
+    throw err;
+  }
+  if (!locationBooking?._id) {
+    const err = new Error('LocationBooking is required');
+    err.code = 'validation';
+    err.status = 400;
+    throw err;
+  }
+  if (locationBooking.status === 'cancelled') {
+    const err = new Error('Cannot send group arrival instructions for a cancelled booking');
+    err.code = 'validation';
+    err.status = 400;
+    throw err;
+  }
+  const recipient = normalizeEmail(locationBooking.guestInfo?.email);
+  if (!recipient) {
+    const err = new Error('Guest email is missing for group arrival instructions');
+    err.code = 'validation';
+    err.status = 400;
+    throw err;
+  }
+
+  const isCorrection = kind === 'correction';
+  if (kind !== 'send' && kind !== 'correction') {
+    const err = new Error(`Unsupported group arrival send kind: ${kind}`);
+    err.code = 'validation';
+    err.status = 400;
+    throw err;
+  }
+
+  let idempotencyKey;
+  try {
+    idempotencyKey = isCorrection
+      ? buildCorrectionGroupArrivalIdempotencyKey(locationBooking._id, revision)
+      : buildInitialGroupArrivalIdempotencyKey(locationBooking._id);
+  } catch (e) {
+    const err = new Error(e.message || 'Invalid group arrival idempotency input');
+    err.code = 'validation';
+    err.status = 400;
+    throw err;
+  }
+
+  const existing = await MessageDispatch.findOne({ idempotencyKey }).lean();
+  if (existing) {
+    if (existing.status === 'accepted') return mapExistingDispatch(existing);
+    if (existing.status === 'pending') {
+      await openGroupArrivalDispatchManualReview({
+        locationBookingId: locationBooking._id,
+        dispatchId: existing._id,
+        code: 'dispatch_pending_requires_review',
+        message: 'A previous group send attempt is still pending review; refusing duplicate SMTP'
+      });
+      return {
+        ok: false,
+        duplicate: true,
+        uncertain: true,
+        dispatchId: String(existing._id),
+        status: 'pending',
+        code: 'dispatch_pending_requires_review'
+      };
+    }
+    if (existing.status === 'failed' && !isDefinitivePreProviderFailure(existing)) {
+      await openGroupArrivalDispatchManualReview({
+        locationBookingId: locationBooking._id,
+        dispatchId: existing._id,
+        code: 'provider_outcome_uncertain',
+        message: 'Prior group dispatch has an uncertain failure; refusing duplicate SMTP until reconciled'
+      });
+      return {
+        ...mapExistingDispatch(existing),
+        ok: false,
+        uncertain: true,
+        code: 'provider_outcome_uncertain'
+      };
+    }
+    if (isDefinitivePreProviderFailure(existing)) {
+      const reclaimed = await tryReclaimRetriableDispatch(existing, actor);
+      if (!reclaimed) {
+        const winner = await MessageDispatch.findOne({ idempotencyKey }).lean();
+        return winner ? mapExistingDispatch(winner) : { ok: false, code: 'reclaim_lost' };
+      }
+      return finishGroupSend({
+        dispatchId: reclaimed._id,
+        idempotencyKey,
+        locationBooking,
+        composed: null,
+        recipient,
+        actor,
+        recompose: true
+      });
+    }
+    return mapExistingDispatch(existing);
+  }
+
+  const composed = await composeGroupArrivalGuestEmail({ locationBooking });
+  if (!composed.ok) {
+    const err = new Error(composed.message || 'Unable to compose group arrival email');
+    err.code = composed.code || 'validation';
+    err.status = 400;
+    throw err;
+  }
+
+  const dispatchId = new mongoose.Types.ObjectId();
+  try {
+    await MessageDispatch.create({
+      _id: dispatchId,
+      scheduledMessageJobId: scheduledMessageJobId || null,
+      bookingId: null,
+      ruleKey: isCorrection ? 'arrival_group_correction' : 'arrival_group_pre_arrival_valley',
+      templateKey: composed.templateKey,
+      templateVersion: composed.templateVersion,
+      channel: 'email',
+      recipient,
+      recipientChannelId: null,
+      lifecycleSource: 'automatic',
+      status: 'pending',
+      providerName: 'postmark',
+      providerMessageId: null,
+      error: null,
+      actorId: actor.id != null ? String(actor.id) : null,
+      actorRole: actor.role != null ? String(actor.role) : null,
+      idempotencyKey,
+      details: {
+        shadow: false,
+        phase: 'reserved',
+        retriable: true,
+        propertyKind: composed.propertyKind,
+        propertyName: composed.propertyName,
+        arrivalEmailV2: true,
+        groupArrival: true,
+        locationBookingId: String(locationBooking._id),
+        kind,
+        revision: isCorrection ? Number(revision) : null
+      }
+    });
+  } catch (err) {
+    if (err && (err.code === 11000 || /E11000/.test(String(err.message)))) {
+      const winner = await MessageDispatch.findOne({ idempotencyKey }).lean();
+      if (winner?.status === 'accepted') return mapExistingDispatch(winner);
+      if (winner) return mapExistingDispatch(winner);
+    }
+    throw err;
+  }
+
+  return finishGroupSend({
+    dispatchId,
+    idempotencyKey,
+    locationBooking,
+    composed,
+    recipient,
+    actor,
+    recompose: false
+  });
+}
+
+async function finishGroupSend({
+  dispatchId,
+  idempotencyKey,
+  locationBooking,
+  composed,
+  recipient,
+  actor,
+  recompose
+}) {
+  let body = composed;
+  if (recompose || !body) {
+    body = await composeGroupArrivalGuestEmail({ locationBooking });
+    if (!body.ok) {
+      await MessageDispatch.updateOne(
+        { _id: dispatchId },
+        {
+          $set: {
+            status: 'failed',
+            error: { code: body.code || 'compose_failed', message: body.message || 'compose failed' },
+            details: {
+              shadow: false,
+              phase: 'pre_provider_failed',
+              retriable: true,
+              reconciliation: 'not_needed',
+              arrivalEmailV2: true,
+              groupArrival: true
+            }
+          }
+        }
+      );
+      const err = new Error(body.message || 'Unable to compose group arrival email');
+      err.code = body.code || 'validation';
+      err.status = 400;
+      throw err;
+    }
+  }
+
+  const claim = await claimDispatchForSmtp({ dispatchId, idempotencyKey, body, recipient });
+  if (!claim.ok) {
+    const winner = await MessageDispatch.findOne({ idempotencyKey }).lean();
+    if (winner) return mapExistingDispatch(winner);
+    return {
+      ok: false,
+      duplicate: true,
+      dispatchId: String(dispatchId),
+      status: 'failed',
+      code: 'smtp_claim_lost'
+    };
+  }
+
+  const sendDispatchId = claim.claimed._id;
+  let sendResult;
+  try {
+    sendResult = await emailService.sendEmail({
+      to: recipient,
+      subject: body.subject,
+      html: body.html,
+      text: body.text,
+      trigger: `arrival_v2:group:${String(sendDispatchId)}`,
+      bookingId: null,
+      skipIdempotencyWindow: true,
+      omitBodyFromLogs: true,
+      postmarkTag: `dispatch:${String(sendDispatchId)}`,
+      postmarkMetadata: {
+        dispatchId: String(sendDispatchId),
+        locationBookingId: String(locationBooking._id),
+        templateKey: body.templateKey,
+        channel: 'email',
+        arrivalEmailV2: '1',
+        groupArrival: '1'
+      }
+    });
+  } catch (err) {
+    await markUncertainFailure(sendDispatchId, body, {
+      code: 'provider_outcome_uncertain',
+      message: err?.message || String(err)
+    });
+    await openGroupArrivalDispatchManualReview({
+      locationBookingId: locationBooking._id,
+      dispatchId: sendDispatchId,
+      code: 'provider_outcome_uncertain',
+      message: err?.message || 'Provider outcome uncertain after send started'
+    });
+    return {
+      ok: false,
+      uncertain: true,
+      dispatchId: String(sendDispatchId),
+      status: 'failed',
+      code: 'provider_outcome_uncertain'
+    };
+  }
+
+  const classified = classifyEmailDeliveryResult(sendResult, {});
+  if (classified.authoritativeDelivered) {
+    const providerMessageId = classified.providerMessageId || sendResult.messageId || null;
+    await MessageDispatch.updateOne(
+      { _id: sendDispatchId },
+      {
+        $set: {
+          status: 'accepted',
+          providerName: 'postmark',
+          providerMessageId,
+          error: null,
+          details: {
+            shadow: false,
+            phase: 'provider_call_accepted',
+            retriable: false,
+            propertyKind: body.propertyKind,
+            propertyName: body.propertyName,
+            arrivalEmailV2: true,
+            groupArrival: true,
+            locationBookingId: String(locationBooking._id),
+            classification: classified.classification
+          }
+        }
+      }
+    );
+    return {
+      ok: true,
+      duplicate: false,
+      dispatchId: String(sendDispatchId),
+      status: 'accepted',
+      providerMessageId,
+      messageId: providerMessageId,
+      authoritative: true,
+      subject: body.subject
+    };
+  }
+
+  const uncertain =
+    classified.classification === 'unknown' ||
+    classified.classification === 'ambiguous' ||
+    classified.reason === 'malformed_or_null_result';
+  if (uncertain) {
+    await markUncertainFailure(sendDispatchId, body, {
+      code: 'provider_outcome_uncertain',
+      message: classified.reason || 'Group arrival email outcome uncertain'
+    });
+    await openGroupArrivalDispatchManualReview({
+      locationBookingId: locationBooking._id,
+      dispatchId: sendDispatchId,
+      code: 'provider_outcome_uncertain',
+      message: classified.reason || 'Group arrival email outcome uncertain after provider call'
+    });
+    return {
+      ok: false,
+      uncertain: true,
+      dispatchId: String(sendDispatchId),
+      status: 'failed',
+      code: 'provider_outcome_uncertain'
+    };
+  }
+
+  const retriable = await markDefinitiveFailure(sendDispatchId, body, classified, sendResult);
+  if (!retriable) {
+    await openGroupArrivalDispatchManualReview({
+      locationBookingId: locationBooking._id,
+      dispatchId: sendDispatchId,
+      code: classified.classification || 'send_failed',
+      message: classified.reason || 'Group arrival email was not accepted by the provider'
+    });
+  }
+  return {
+    ok: false,
+    duplicate: false,
+    uncertain: !retriable,
+    retriable,
+    dispatchId: String(sendDispatchId),
+    status: 'failed',
+    code: classified.classification || classified.reason || 'send_failed'
+  };
+}
+
 async function markSupersededDuplicateReservation(dispatchId, winningDispatchId) {
   await MessageDispatch.updateOne(
     { _id: dispatchId, status: 'pending' },
@@ -770,6 +1158,7 @@ async function finishSendWithDispatch({
 
 module.exports = {
   sendArrivalEmailV2,
+  sendGroupArrivalEmailV2,
   normalizeEmail,
   isDefinitivePreProviderFailure,
   tryReclaimRetriableDispatch
