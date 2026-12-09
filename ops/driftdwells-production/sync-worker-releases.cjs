@@ -84,6 +84,20 @@ const ROLES = Object.freeze([
     expectedFlags: {}
   },
   {
+    id: 'cabin-priority',
+    required: false,
+    match: /cabin-priority-email-worker|runCabinPriorityEmailWorker/i,
+    script: 'server/scripts/runCabinPriorityEmailWorker.js',
+    expectedFlags: {}
+  },
+  {
+    id: 'corporate-gift',
+    required: false,
+    match: /corporate-gift-lead-worker|runCorporateGiftLeadWorker/i,
+    script: 'server/scripts/runCorporateGiftLeadWorker.js',
+    expectedFlags: {}
+  },
+  {
     id: 'ops-push',
     required: false,
     match: /ops-push-worker|runOpsPushWorker/i,
@@ -199,7 +213,7 @@ function planWorkerReleaseSync({
       currentExec,
       targetExec,
       currentCwd: env.pm_cwd || null,
-      targetCwd: releaseRoot,
+      targetCwd: path.join(releaseRoot, 'server'),
       status: env.status || null
     };
 
@@ -314,6 +328,12 @@ function applyPlan(plan, { apps = [] } = {}) {
     }
     const current = apps.find((app) => app.name === action.name);
     const env = sanitizeEnv(current?.pm2_env || {});
+    if (action.role === 'arrival') {
+      // The dedicated arrival worker must explicitly report GMA dispatcher and
+      // orchestrator as off; other roles must not carry them at all.
+      env.MESSAGE_DISPATCHER_ENABLED = '0';
+      env.MESSAGE_ORCHESTRATOR_ENABLED = '0';
+    }
     // Preserve the live process name (production names differ from ecosystem
     // names for the finalize worker and reconciler) and pin the executable.
     pm2(['delete', action.name]);
