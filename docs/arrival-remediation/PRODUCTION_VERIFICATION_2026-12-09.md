@@ -141,19 +141,25 @@ These are historical and are not recreated or sent by this work. See PR #95
    webhook path unfixed.
    - Pre-deploy: run `checkArrivalCoverage.cjs` read-only and capture the
      baseline.
-   - Deploy; run the check again (exit 0 required).
-   - Run `reconcileArrivalSchedules.cjs` dry-run; review; only then run
+   - Cut the API over, then repin workers with
+     `sync-worker-releases.cjs --sha <target>` (see `DEPLOYMENT_RUNBOOK.md`).
+   - Run `verify-worker-provenance.cjs`; it must exit 0.
+   - Run coverage again (exit 0 required). The expected pre-deploy group gap
+     becomes one automated parent job.
+   - Dry-run `reconcileArrivalSchedules.cjs`; only then
      `--apply --confirm-schedule-only` if any missing/stale rows remain.
-   - Watch arrival worker ticks and `ScheduledMessageJob` due/overdue/failed.
+   - Watch the finalize worker's `lastArrivalHandoffsCompleted`, the coverage
+     monitor alerts, and `ScheduledMessageJob` due/overdue/failed.
 3. **Legacy retirement PR.** Dry-run, review the 19 historical + 4 future
    classification, obtain the business decision for future access rows, then
    apply the cancellation-only retirement. Never send.
 4. **Provenance/iCal PR.** Install the provenance check and channel-sync check
    as read-only timers with alerting. Repin hold-expiry/split workers to
    versioned releases in a separate deployment.
-5. **Policy-evidence skew fix** (separate, urgent): update the finalize worker
-   to a release compatible with `1f62b132`, then backfill/reconcile the 23
-   affected winter bookings. Do not default them to v2.
+5. **Policy-evidence skew fix** (separate PR #97): deploy the synchronized
+   release so no new booking loses evidence, then run the strict audit. Apply
+   only the 13 exactly proven identities; leave the 38 unresolved rows for Ops
+   identity review. Never default them to the current/v3 policy.
 
 ## Release-safety CI evidence
 

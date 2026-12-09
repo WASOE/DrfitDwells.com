@@ -2,6 +2,8 @@
 
 Date: 9 December 2026
 Status: audit tooling. No production mutation without authorization.
+The script/tests ship in the winter policy-evidence PR; this document records
+the audit evidence used by the arrival deployment report.
 
 ## Problem
 
