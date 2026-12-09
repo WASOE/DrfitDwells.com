@@ -193,7 +193,7 @@ function planWorkerReleaseSync({
       currentExec,
       targetExec,
       currentCwd: env.pm_cwd || null,
-      targetCwd: path.dirname(path.dirname(targetExec)),
+      targetCwd: releaseRoot,
       status: env.status || null
     };
 
@@ -282,32 +282,84 @@ function waitForOnline(name, timeoutMs = 30_000) {
   }
 }
 
-function applyPlan(plan) {
+/**
+ * Keep only environment-style keys from the live PM2 entry. This preserves
+ * secrets and role flags without inheriting PM2 internals.
+ */
+function sanitizeEnv(env = {}) {
+  const out = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (!/^[A-Z][A-Z0-9_]*$/.test(key)) continue;
+    if (key === 'NODE_APP_INSTANCE') continue;
+    out[key] = value;
+  }
+  // Legacy GMA flags are inert but must not survive a repin.
+  delete out.MESSAGE_DISPATCHER_ENABLED;
+  delete out.MESSAGE_ORCHESTRATOR_ENABLED;
+  return out;
+}
+
+function applyPlan(plan, { apps = [] } = {}) {
   const results = [];
   for (const action of plan.actions) {
     if (action.action === 'up_to_date') {
       results.push({ role: action.role, outcome: 'up_to_date' });
       continue;
     }
-    // Delete + start from the release ecosystem so the executable, cwd and
-    // role flags all come from the versioned release, not a stale PM2 entry.
+    const current = apps.find((app) => app.name === action.name);
+    const env = sanitizeEnv(current?.pm2_env || {});
+    // Preserve the live process name (production names differ from ecosystem
+    // names for the finalize worker and reconciler) and pin the executable.
     pm2(['delete', action.name]);
-    pm2([
-      'start',
-      path.join(plan.releaseRoot, 'ecosystem.config.cjs'),
-      '--only',
-      action.name,
-      '--env',
-      'production'
-    ]);
-    const app = waitForOnline(action.name);
-    const exec = app.pm2_env?.pm_exec_path || '';
-    if (exec !== action.targetExec) {
-      throw new Error(
-        `worker ${action.name} still runs ${exec}; expected ${action.targetExec}`
+    try {
+      execFileSync(
+        'pm2',
+        [
+          'start',
+          action.targetExec,
+          '--name',
+          action.name,
+          '--cwd',
+          action.targetCwd,
+          '--interpreter',
+          'node'
+        ],
+        { encoding: 'utf8', env: { ...process.env, ...env } }
       );
+      const app = waitForOnline(action.name);
+      const exec = app.pm2_env?.pm_exec_path || '';
+      if (exec !== action.targetExec) {
+        throw new Error(
+          `worker ${action.name} still runs ${exec}; expected ${action.targetExec}`
+        );
+      }
+      results.push({ role: action.role, outcome: 'restarted', exec });
+    } catch (err) {
+      // Never leave a role down: restore the previous executable/env, then
+      // surface the failure and stop the plan.
+      if (action.currentExec) {
+        try {
+          execFileSync(
+            'pm2',
+            [
+              'start',
+              action.currentExec,
+              '--name',
+              action.name,
+              '--cwd',
+              action.currentCwd || path.dirname(action.currentExec),
+              '--interpreter',
+              'node'
+            ],
+            { encoding: 'utf8', env: { ...process.env, ...env } }
+          );
+          waitForOnline(action.name);
+        } catch {
+          /* best effort */
+        }
+      }
+      throw err;
     }
-    results.push({ role: action.role, outcome: 'restarted', exec });
   }
   return results;
 }
@@ -347,8 +399,9 @@ function main() {
   if (!releaseRoot) {
     throw new Error(`Could not uniquely resolve a release directory for ${args.sha}`);
   }
+  const apps = listApps();
   const plan = planWorkerReleaseSync({
-    apps: listApps(),
+    apps,
     targetSha: args.sha,
     releaseRoot
   });
@@ -361,7 +414,7 @@ function main() {
     console.log(JSON.stringify({ source: 'worker-release-sync', dryRun: true, ...plan }, null, 2));
     return;
   }
-  const results = applyPlan(plan);
+  const results = applyPlan(plan, { apps });
   console.log(
     JSON.stringify({ source: 'worker-release-sync', dryRun: false, ...plan, results }, null, 2)
   );
