@@ -50,14 +50,15 @@ intentionally excluded; the parent will receive one automated group email
 symlink farm of the live release; the production release and database were not
 modified.
 
-- All upcoming stays scanned (no horizon or row cap).
-- 16 `covered_scheduled`, 1 `covered_sent`.
+- All upcoming stays scanned (no horizon or row cap): 19 individual stays.
+- 18 `covered_scheduled`, 1 `covered_sent`.
 - 0 `missing`, 0 `stale_itinerary_revision`, 0 `overdue`, 0 `failed`,
-  0 ambiguous or duplicate dispatches for individual reservations.
+  0 ambiguous/duplicate dispatches and 0 pending durable handoffs.
 - 1 expected pre-deploy group gap: whole-Valley `LocationBooking 6b17bea7…`
-  (19–21 Feb 2027) is `missing` because no automated parent job existed yet.
-  Its four child bookings are suppressed by design. After deploy, the group
-  scheduler creates one parent job; the old manual handoff is retired.
+  (19–21 Feb 2027) is `missing` (`no_group_job_or_accepted_send`) because no
+  automated parent job existed yet. Its five child bookings are suppressed by
+  design. After deploy, the group scheduler creates one parent job; the old
+  manual handoff is retired.
 
 ## 19 legacy day-before access jobs
 
