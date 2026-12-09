@@ -36,6 +36,9 @@ const {
   runCheckoutFinalizeSideEffects
 } = require('./checkoutFinalizeSideEffects');
 const {
+  scheduleArrivalForConfirmedBookingSafely
+} = require('../messaging/arrival/arrivalScheduleHandoffService');
+const {
   verifyPaymentLinkedToBooking
 } = require('../payments/paymentLinkingService');
 const {
@@ -171,7 +174,18 @@ function maybeRunWorkerConfirmationSideEffects({
   const sendConfirmation = featureFlags.isFinalizeWorkerSendConfirmationEnabled();
   if (!sendConfirmation && !featureFlags.isFinalizeSideEffectsEnabled()) {
     state.lastEmailSendAttempted = false;
-    return Promise.resolve({ skipped: true, reason: 'side_effects_and_send_off' });
+    // Even when optional side effects and SMTP are off, the arrival-scheduling
+    // handoff is mandatory for a confirmed booking. It schedules only; it does
+    // not send email. Failure is audited and cannot fail the payment.
+    return scheduleArrivalForConfirmedBookingSafely({
+      booking,
+      source: 'webhook_worker',
+      now
+    }).then((arrivalSchedule) => ({
+      skipped: true,
+      reason: 'side_effects_and_send_off',
+      arrivalSchedule
+    }));
   }
 
   state.lastEmailSendAttempted = sendConfirmation === true;

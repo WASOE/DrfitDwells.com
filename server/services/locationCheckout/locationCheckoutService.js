@@ -26,6 +26,9 @@ const {
   sendLocationBookingConfirmationEmail,
   sendLocationBookingInternalNotification
 } = require('./locationCheckoutEmailService');
+const {
+  ensureGroupArrivalHandoffSafely
+} = require('../messaging/arrival/groupArrivalHandoffService');
 const unitNightClaimService = require('../inventory/unitNightClaimService');
 const {
   ensureUnitNightClaimsShadow,
@@ -802,6 +805,18 @@ async function finalizeLocationCheckout(body, { stripe, ensureUnitNightClaimsSha
   });
 
   const masterDoc = await LocationBooking.findById(locationBookingId);
+
+  // Durable, idempotent group arrival handoff. The four child Booking rows are
+  // intentionally suppressed; one accountable parent-level communication is
+  // required. This records an audited Ops handoff and never sends email itself.
+  if (masterDoc) {
+    await ensureGroupArrivalHandoffSafely({
+      locationBooking: masterDoc,
+      childBookingIds,
+      source: 'location_checkout_finalize'
+    });
+  }
+
   if (masterDoc && !masterDoc.confirmationEmailSentAt) {
     const emailResult = await sendLocationBookingConfirmationEmail(masterDoc);
     if (emailResult?.success) {

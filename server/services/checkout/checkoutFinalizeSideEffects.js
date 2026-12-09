@@ -26,6 +26,9 @@ const { FINALIZE_STATUS } = require('./checkoutFinalizeService');
 const {
   withOrdinaryManualReviewHoldExclusion
 } = require('../ops/ingestion/manualReviewResolutionHoldFilter');
+const {
+  scheduleArrivalForConfirmedBookingSafely
+} = require('../messaging/arrival/arrivalScheduleHandoffService');
 
 const TRANSIENT_PAYMENT_RECORD_ERROR_CODES = [
   'PAYMENT_RECORD_MISSING',
@@ -243,7 +246,8 @@ async function enqueuePostFinalizeSideEffects({
   workerId = null,
   entity = null,
   now = new Date(),
-  sendFn = null
+  sendFn = null,
+  arrivalHandoff = null
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   const enabled = sideEffectsEnabled();
@@ -267,6 +271,33 @@ async function enqueuePostFinalizeSideEffects({
     quoteConvert = await convertSavedQuoteForBooking({ booking, session });
     alertResolve = await resolveAlertsForBooking({ booking, session, now: at });
     await reclaimStaleSendingConfirmationDeliveries({ now: at, limit: 10 }).catch(() => {});
+  }
+
+  // Durable arrival-scheduling handoff. This is independent of the optional
+  // quote/alert and confirmation-send flags: every confirmed booking must be
+  // handed to the arrival scheduler. It runs before confirmation delivery and
+  // is wrapped so even a thrown handoff cannot fail finalization.
+  let arrivalSchedule;
+  try {
+    arrivalSchedule = await (arrivalHandoff || scheduleArrivalForConfirmedBookingSafely)({
+      booking,
+      source: `checkout_finalize:${source || 'finalize'}`,
+      now: at
+    });
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        source: 'checkout-finalize-side-effects',
+        phase: 'arrival_handoff_exception',
+        bookingId: booking?._id ? String(booking._id) : null,
+        error: err?.message || String(err)
+      })
+    );
+    arrivalSchedule = {
+      ran: false,
+      skipped: 'handoff_exception',
+      error: err?.message || String(err)
+    };
   }
 
   const confirmation = await processBookingConfirmationDelivery({
@@ -307,6 +338,7 @@ async function enqueuePostFinalizeSideEffects({
     quoteConvert,
     alertResolve,
     confirmationEmail: confirmation,
+    arrivalSchedule,
     refundAttempted: false,
     paymentIntentCreateAttempted: false,
     bookingDeleted: false
