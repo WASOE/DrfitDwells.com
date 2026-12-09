@@ -56,7 +56,7 @@ modified.
   0 ambiguous/duplicate dispatches and 0 pending durable handoffs.
 - 1 expected pre-deploy group gap: whole-Valley `LocationBooking 6b17bea7…`
   (19–21 Feb 2027) is `missing` (`no_group_job_or_accepted_send`) because no
-  automated parent job existed yet. Its five child bookings are suppressed by
+  automated parent job existed yet. Its four child bookings are suppressed by
   design. After deploy, the group scheduler creates one parent job; the old
   manual handoff is retired.
 
