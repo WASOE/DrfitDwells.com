@@ -690,6 +690,29 @@ const bookingSchema = new mongoose.Schema({
     default: null
   },
   /**
+   * Provenance for recovery of historical cancellation-policy evidence.
+   * Records only where the exact accepted identity came from; it never
+   * changes or rewrites contractual terms.
+   */
+  policyEvidenceRecovery: {
+    type: new mongoose.Schema(
+      {
+        source: { type: String, trim: true, default: null },
+        recoveredAt: { type: Date, default: null },
+        recoveredBy: { type: String, trim: true, default: null },
+        checkoutSessionId: { type: String, trim: true, default: null },
+        finalizeIntentHash: { type: String, trim: true, default: null },
+        quoteSnapshotHash: { type: String, trim: true, default: null },
+        cancellationPolicyCode: { type: String, trim: true, default: null },
+        cancellationPolicyVersion: { type: Number, default: null },
+        cancellationPolicyUrl: { type: String, trim: true, default: null },
+        evidenceDigest: { type: String, trim: true, default: null }
+      },
+      { _id: false }
+    ),
+    default: undefined
+  },
+  /**
    * Arrival Communications V2 automation state (PR2).
    * scheduleGeneration fences concurrent schedule writers.
    * communicationRevision is the durable correction identity (not a content hash).
