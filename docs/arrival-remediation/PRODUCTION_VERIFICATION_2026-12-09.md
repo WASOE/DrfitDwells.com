@@ -169,14 +169,16 @@ Both release-safety workflows are active and passed on each PR head:
 | PR | Head | Release safety | Release safety arrival guard |
 |---|---|---|---|
 | #93 | `d16d6033` | success (48255920382) | success (48255920441) |
-| #94 | `63db917a` | success (48273831966) | success (48273831995) |
+| #94 | `054defdb` | success (48275290307) | success (48275290192) |
 | #95 | `62828826` | success (48256883026) | success (48256883105) |
 | #96 | `f96a206a` | success (48273618546) | success (48273618743) |
 | #97 | `6f3f45ee` | success (48273706404) | success (48273706687) |
 
 `gh pr checks` reports no checks because these workflows are branch-scoped
 release-safety jobs, not PR status checks; the Actions run history above is the
-authoritative result.
+authoritative result. The table lists the last commit whose workflows were
+directly observed; later documentation-only commits change no code and rerun
+the same jobs.
 
 ## Historical policy evidence (read-only audit)
 
