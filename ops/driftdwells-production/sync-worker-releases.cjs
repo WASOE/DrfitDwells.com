@@ -144,7 +144,10 @@ function planWorkerReleaseSync({
   const rootSha = readSha(releaseRoot);
   if (!rootSha) {
     issues.push({ code: 'RELEASE_SHA_MARKER_MISSING', releaseRoot });
-  } else if (rootSha.sha !== targetSha) {
+  } else if (
+    rootSha.sha !== targetSha &&
+    !(String(rootSha.sha).length >= 7 && String(targetSha).startsWith(String(rootSha.sha)))
+  ) {
     issues.push({
       code: 'RELEASE_SHA_MARKER_MISMATCH',
       releaseRoot,
@@ -161,7 +164,10 @@ function planWorkerReleaseSync({
     const apiRelease = flag(api.pm2_env?.APP_RELEASE);
     if (!apiRelease) {
       issues.push({ code: 'API_RELEASE_UNKNOWN' });
-    } else if (apiRelease !== targetSha) {
+    } else if (
+      apiRelease !== targetSha &&
+      !(String(apiRelease).length >= 7 && String(targetSha).startsWith(String(apiRelease)))
+    ) {
       issues.push({
         code: 'API_RELEASE_NOT_TARGET',
         apiRelease,
