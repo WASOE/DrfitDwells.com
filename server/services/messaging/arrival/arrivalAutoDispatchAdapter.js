@@ -81,6 +81,31 @@ async function processGroupArrivalAutomationJob(job, { now = new Date() } = {}) 
     return { ran: true, terminal: 'skipped_status_guard' };
   }
 
+  try {
+    const {
+      isArrivalAutomationWorkerMode,
+      evaluateArrivalWorkerClaim
+    } = require('./arrivalWorkerClaimPolicy');
+    if (isArrivalAutomationWorkerMode()) {
+      const gate = evaluateArrivalWorkerClaim({ job, locationBooking });
+      if (!gate.ok) {
+        await transitionJob(job._id, {
+          status: 'cancelled',
+          cancelReason: `worker_scope:${gate.reason || 'denied'}`,
+          cancelActor: 'arrival-auto-dispatch'
+        });
+        return { ran: true, terminal: 'cancelled', reason: gate.reason || 'worker_scope_denied' };
+      }
+    }
+  } catch (err) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'worker_scope_check_failed',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'worker_scope_check_failed' };
+  }
+
   const currentGeneration = Number(locationBooking.arrivalCommsV2?.scheduleGeneration) || 0;
   if (Number(job.payloadSnapshot?.scheduleGeneration) !== currentGeneration) {
     await transitionJob(job._id, {
