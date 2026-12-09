@@ -67,7 +67,7 @@ async function main() {
       includeStaffStay: args.includeStaffStay
     });
     const alertResult = args.alert
-      ? await syncArrivalCoverageAlerts({ report })
+      ? await syncArrivalCoverageAlerts({ report, dryRun: false })
       : null;
     console.log(
       JSON.stringify({ source: 'arrival-coverage-check', alert: alertResult, ...report }, null, 2)

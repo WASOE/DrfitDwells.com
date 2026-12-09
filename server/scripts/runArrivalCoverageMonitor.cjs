@@ -60,7 +60,9 @@ async function runArrivalCoverageCycle({
   limit = null
 } = {}) {
   const report = await scanArrivalCoverageIncludingGroups({ now, horizonDays, limit });
-  const alertResult = alerts ? await syncArrivalCoverageAlerts({ report, now }) : null;
+  const alertResult = alerts
+    ? await syncArrivalCoverageAlerts({ report, now, dryRun: false })
+    : null;
 
   let repairResult = null;
   if (repair && report.gapCount > 0) {
