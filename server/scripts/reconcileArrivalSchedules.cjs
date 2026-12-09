@@ -11,12 +11,14 @@
  * Apply:  node server/scripts/reconcileArrivalSchedules.cjs \
  *           --apply --confirm-schedule-only
  *
+ * The default scan covers every upcoming stay (no horizon or row cap).
+ *
  * Apply requires ARRIVAL_AUTOMATION_V2=1 and ARRIVAL_EMAIL_V2=1. It only
  * creates/updates ScheduledMessageJob rows through
  * `arrivalAutomationScheduler.syncArrivalAutomationForBooking`; it never sends
  * SMTP and never touches overdue or failed jobs (those are operator review).
  *
- * Group buyouts receive an idempotent Ops handoff item, not an email.
+ * Group buyouts receive one automated parent job, never per-child emails.
  */
 
 const { loadServerEnv } = require('../config/loadServerEnv');
@@ -39,8 +41,8 @@ function parseArgs(argv) {
   const out = {
     apply: false,
     confirmScheduleOnly: false,
-    horizonDays: 120,
-    limit: 1000,
+    horizonDays: null,
+    limit: null,
     includeStaffStay: false
   };
   for (let i = 2; i < argv.length; i += 1) {
@@ -75,14 +77,14 @@ async function main() {
     const now = new Date();
     const arrival = await repairMissingArrivalSchedules({
       now,
-      horizonDays: Number.isFinite(args.horizonDays) ? args.horizonDays : 120,
-      limit: Number.isFinite(args.limit) ? args.limit : 1000,
+      horizonDays: Number.isFinite(args.horizonDays) ? args.horizonDays : null,
+      limit: Number.isFinite(args.limit) ? args.limit : null,
       includeStaffStay: args.includeStaffStay,
       dryRun: !args.apply
     });
     const group = await repairMissingGroupArrivalHandoffs({
       now,
-      horizonDays: Number.isFinite(args.horizonDays) ? args.horizonDays : 120,
+      horizonDays: Number.isFinite(args.horizonDays) ? args.horizonDays : null,
       dryRun: !args.apply
     });
     console.log(
