@@ -9,6 +9,7 @@ import { formatStayDayWithWeekday } from '../utils/localeDates';
 import { getGuideCtaLabel } from './guides/guideUtils';
 import { parseDateOnlyLocal } from '../utils/dateOnly';
 import { formatBookingStayForCsv } from '../utils/csvExport';
+import { getBookingCalendarDates } from '../utils/bookingCalendarDates';
 import { formatPaymentSubline, isValleyLocation } from '../utils/bookingConfirmationDisplay';
 import { readConsentChoice } from '../tracking/consent';
 import { fireBrowserPurchase } from '../tracking/purchase';
@@ -105,12 +106,9 @@ const BookingSuccess = () => {
     if (!confirmation) return;
 
     const entity = confirmation.displayEntity || {};
-    const checkIn = confirmation.checkIn ? new Date(confirmation.checkIn) : parseDateOnlyLocal(confirmation.checkInDateOnly);
-    const checkOut = confirmation.checkOut ? new Date(confirmation.checkOut) : parseDateOnlyLocal(confirmation.checkOutDateOnly);
-    if (!checkIn || !checkOut) return;
-
-    checkIn.setHours(12, 0, 0, 0);
-    checkOut.setHours(11, 0, 0, 0);
+    const dates = getBookingCalendarDates(confirmation);
+    if (!dates) return;
+    const { checkIn, checkOut } = dates;
 
     const formatDate = (date) => date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
 
