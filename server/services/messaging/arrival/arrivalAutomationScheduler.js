@@ -218,7 +218,8 @@ async function upsertArrivalJob({
   purpose,
   revision,
   scheduleGeneration,
-  stateKey
+  stateKey,
+  extraPayload = null
 }) {
   const payloadSnapshot = {
     purpose,
@@ -231,7 +232,8 @@ async function upsertArrivalJob({
     cabinId: booking.cabinId || null,
     cabinTypeId: booking.cabinTypeId || null,
     unitId: booking.unitId || null,
-    arrivalAutomationV2: true
+    arrivalAutomationV2: true,
+    ...(extraPayload && typeof extraPayload === 'object' ? extraPayload : {})
   };
 
   const reactivated = await ScheduledMessageJob.findOneAndUpdate(
@@ -648,6 +650,7 @@ module.exports = {
   hasAcceptedInitial,
   isEligibleBooking,
   ruleKeyForPropertyKind,
+  upsertArrivalJob,
   bumpScheduleGeneration,
   MRI_CATEGORY,
   CANCELABLE

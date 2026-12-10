@@ -5,6 +5,7 @@ const { PROPERTY_TIMEZONE, formatSofiaDisplayDate } = require('../../../utils/da
 const { htmlEscape } = require('../../../utils/htmlEscape');
 const { renderGmaEmailHtml } = require('../gmaEmailHtmlRenderer');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
+const { resolveStayAccessCredentials } = require('../stayAccessCredentialResolver');
 const {
   GUEST_CHECK_IN_FROM,
   GUEST_CHECK_OUT_BY,
@@ -408,9 +409,121 @@ async function composeGroupArrivalGuestEmail({ locationBooking } = {}) {
   };
 }
 
+/**
+ * T-24h access email: lock code, WiFi, arrival window and practical arrival
+ * details. Credentials are resolved at compose time, never cached on the job.
+ */
+async function composeAccessGuestEmail({ booking } = {}) {
+  if (!booking) {
+    return { ok: false, code: 'booking_missing', message: 'Booking is required' };
+  }
+  const guestFirstName =
+    (booking.guestInfo?.firstName && String(booking.guestInfo.firstName).trim()) || 'Guest';
+  const checkInDate = formatStayDate(booking.checkIn);
+  const checkOutDate = formatStayDate(booking.checkOut);
+  if (!checkInDate || !checkOutDate) {
+    return { ok: false, code: 'invalid_dates', message: 'Booking check-in/out dates are invalid' };
+  }
+
+  const stay = await resolveArrivalStayContext(booking);
+  if (!stay.ok) return stay;
+
+  const access = await resolveStayAccessCredentials({
+    booking,
+    stayTarget: stay.stayTarget,
+    propertyKind: stay.propertyKind
+  });
+  if (!access.ok) {
+    return {
+      ok: false,
+      code: 'access_credentials_missing',
+      message: access.blockReason || 'Access credentials are unavailable',
+      missing: access.missing || [],
+      resolutionSource: access.resolutionSource || null
+    };
+  }
+
+  const credentials = access.credentials || {};
+  const checkout = resolveGuestCheckoutDisplay(booking);
+  const checkoutTime = checkout.time;
+  const arrivalWindow =
+    (stay.stayTarget?.arrivalWindowDefault && String(stay.stayTarget.arrivalWindowDefault).trim()) ||
+    `From ${GUEST_CHECK_IN_FROM}`;
+  const meetingPoint = stay.stayTarget?.meetingPoint || null;
+  const guideUrl = absoluteUrl(stay.stayTarget?.arrivalGuideUrl || '');
+
+  const paragraphs = [
+    `Hi ${guestFirstName},`,
+    `You check in to ${stay.propertyName} on ${checkInDate}. Check-out is ${checkOutDate}.`,
+    '## Check-in',
+    arrivalWindow,
+    '## Access code',
+    credentials.lockCode,
+    ...(credentials.wifiAccessBlock
+      ? ['## WiFi', credentials.wifiAccessBlock.replace(/<[^>]+>/g, '')]
+      : []),
+    ...(stay.propertyKind === 'valley'
+      ? [
+          '## Route reminder',
+          `${VALLEY.routeLine}.`,
+          VALLEY.kraishteWarning,
+          '## Arrival point',
+          meetingPoint?.label || `${VALLEY.parkingLabel}: ${VALLEY.parkingCoordinatesDisplay}`,
+          ...(meetingPoint?.googleMapsUrl ? [meetingPoint.googleMapsUrl] : []),
+          `The last approach is ${VALLEY.finalApproachPhrase}.`,
+          'Walking is free.',
+          `Off-road transfer: ${valleyTransferOfferLine()}`,
+          'Arrange transfers in advance; availability is not guaranteed.'
+        ]
+      : [
+          '## Navigation',
+          'Google Earth is the source of truth for the final approach.',
+          CABIN.googleEarthUrl,
+          `Navigate to the “${CABIN.parkAndWalkName}” pin (${CABIN.parkAndWalkCoordinatesDisplay}).`,
+          'Park fully off the lane, then walk the last short section.',
+          'The final approach can be narrow and rough; daylight arrival is best.'
+        ]),
+    '## Full guide',
+    guideUrl,
+    `Questions? Reply to this email or call/WhatsApp ${SUPPORT_PHONE_DISPLAY}.`,
+    'Drift & Dwells'
+  ];
+
+  const subject =
+    stay.propertyKind === 'valley'
+      ? `Check-in details for ${stay.propertyName} - ${checkInDate}`
+      : `Check-in details for The Cabin - ${checkInDate}`;
+  const fragmentHtml = wrapFragment(paragraphs);
+  const text = paragraphsToText(paragraphs);
+  const html = renderGmaEmailHtml({
+    audience: 'guest',
+    subject,
+    fragmentHtml,
+    propertyName: stay.propertyName
+  });
+
+  return {
+    ok: true,
+    subject,
+    html,
+    text,
+    fragmentHtml,
+    templateKey:
+      stay.propertyKind === 'valley'
+        ? 'arrival_access_the_valley'
+        : 'arrival_access_the_cabin',
+    templateVersion: 1,
+    propertyKind: stay.propertyKind,
+    propertyName: stay.propertyName,
+    checkoutTime,
+    accessResolutionSource: access.resolutionSource || null
+  };
+}
+
 module.exports = {
   composeArrivalGuestEmail,
   composeGroupArrivalGuestEmail,
+  composeAccessGuestEmail,
   buildValleyConfirmationParagraphs,
   buildCabinConfirmationParagraphs,
   buildValleyArrivalParagraphs,

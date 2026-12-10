@@ -19,6 +19,9 @@ const CUTOFF_SOFIA_MINUTE = 0;
 const NOMINAL_OFFSET_HOURS = -72;
 const NOMINAL_SOFIA_HOUR = 17;
 const NOMINAL_SOFIA_MINUTE = 0;
+const ACCESS_OFFSET_HOURS = -24;
+const ACCESS_SOFIA_HOUR = 9;
+const ACCESS_SOFIA_MINUTE = 0;
 
 function computeNominalPreArrivalUtc(checkIn) {
   return computeScheduledSofiaInstant({
@@ -123,6 +126,65 @@ function resolveAutomaticArrivalSchedule({ checkIn, now = new Date() }) {
 }
 
 /**
+ * T-24h access schedule: 09:00 Europe/Sofia the day before check-in.
+ * Late bookings use now+5 minutes, never at/after the check-in-day cutoff.
+ */
+function resolveAccessArrivalSchedule({ checkIn, now = new Date() }) {
+  const nominal = computeScheduledSofiaInstant({
+    anchorDate: checkIn,
+    offsetHours: ACCESS_OFFSET_HOURS,
+    sofiaHour: ACCESS_SOFIA_HOUR,
+    sofiaMinute: ACCESS_SOFIA_MINUTE
+  });
+  const cutoff = computeCheckInDayCutoffUtc(checkIn);
+  if (!nominal || !cutoff) {
+    return { ok: false, code: 'invalid_check_in', message: 'Booking check-in is invalid' };
+  }
+  const nowMs = now.getTime();
+  if (nowMs >= cutoff.cutoffUtc.getTime()) {
+    return {
+      ok: false,
+      code: 'past_cutoff',
+      message: 'Automatic access send is past check-in day 12:00 Europe/Sofia cutoff',
+      cutoffUtc: cutoff.cutoffUtc,
+      nominalUtc: nominal.scheduledForUtc
+    };
+  }
+  if (nominal.scheduledForUtc.getTime() > nowMs) {
+    return {
+      ok: true,
+      mode: 'nominal',
+      scheduledForUtc: nominal.scheduledForUtc,
+      scheduledForSofiaIso: nominal.scheduledForSofiaIso,
+      nominalUtc: nominal.scheduledForUtc,
+      cutoffUtc: cutoff.cutoffUtc
+    };
+  }
+  let catchUp = new Date(nowMs + CATCH_UP_DELAY_MS);
+  if (catchUp.getTime() >= cutoff.cutoffUtc.getTime()) {
+    const safe = new Date(cutoff.cutoffUtc.getTime() - 60 * 1000);
+    if (safe.getTime() <= nowMs) {
+      return {
+        ok: false,
+        code: 'past_cutoff',
+        message: 'Automatic access catch-up cannot complete before cutoff',
+        cutoffUtc: cutoff.cutoffUtc,
+        nominalUtc: nominal.scheduledForUtc
+      };
+    }
+    catchUp = safe;
+  }
+  return {
+    ok: true,
+    mode: 'catch_up',
+    scheduledForUtc: catchUp,
+    scheduledForSofiaIso: moment.tz(catchUp, PROPERTY_TIMEZONE).format(),
+    nominalUtc: nominal.scheduledForUtc,
+    cutoffUtc: cutoff.cutoffUtc
+  };
+}
+
+/**
  * Apply 15-minute coalesce delay for correction sends (not for initial T-3).
  * Result is never scheduled past cutoff.
  */
@@ -147,5 +209,6 @@ module.exports = {
   computeNominalPreArrivalUtc,
   computeCheckInDayCutoffUtc,
   resolveAutomaticArrivalSchedule,
+  resolveAccessArrivalSchedule,
   applyCorrectionCoalesce
 };

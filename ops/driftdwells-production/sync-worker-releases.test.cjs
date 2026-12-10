@@ -45,6 +45,7 @@ function cleanApps() {
       flags: {
         ARRIVAL_EMAIL_V2: '1',
         ARRIVAL_AUTOMATION_V2: '1',
+        ARRIVAL_ACCESS_EMAIL_V2: '1',
         MESSAGE_SCHEDULER_WORKER_ENABLED: '1',
         MESSAGE_DISPATCHER_ENABLED: '0',
         MESSAGE_ORCHESTRATOR_ENABLED: '0'

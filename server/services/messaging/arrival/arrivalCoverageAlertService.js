@@ -30,7 +30,21 @@ function gapKey(row) {
 function collectGaps(report) {
   const rows = report?.rows || [];
   const groupRows = report?.group?.rows || [];
-  const gaps = [...rows, ...groupRows].filter((row) => row && row.action !== 'none');
+  const gaps = [];
+  for (const row of [...rows, ...groupRows]) {
+    if (!row) continue;
+    if (row.action && row.action !== 'none') gaps.push(row);
+    if (row.accessAction && row.accessAction !== 'none') {
+      gaps.push({
+        ...row,
+        classification: row.accessClassification,
+        action: row.accessAction,
+        reason: row.accessReason,
+        scheduledFor: row.accessScheduledFor,
+        jobId: row.accessJobId
+      });
+    }
+  }
   if (report?.truncated || report?.group?.truncated) {
     gaps.push({
       classification: 'scan_truncated',

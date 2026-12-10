@@ -727,6 +727,15 @@ const bookingSchema = new mongoose.Schema({
         coalesceUntil: { type: Date, default: null },
         pendingCorrectionRevision: { type: Number, default: null },
         /**
+         * T-24h access communication state (lock code / WiFi). Independent of
+         * the T-3 arrival stream so neither can suppress the other.
+         */
+        accessCommunicationRevision: { type: Number, default: 0, min: 0 },
+        lastAccessCommunicatedRevision: { type: Number, default: null },
+        lastAccessCommunicatedStateKey: { type: String, trim: true, default: null },
+        pendingAccessCorrectionRevision: { type: Number, default: null },
+        accessCoalesceUntil: { type: Date, default: null },
+        /**
          * Durable post-confirmation handoff intent. Written before the direct
          * scheduler call and cleared only after the scheduler ran. A resident
          * worker sweeps rows whose direct call was lost to a crash.
