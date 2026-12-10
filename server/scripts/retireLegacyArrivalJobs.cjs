@@ -24,6 +24,18 @@ const ScheduledMessageJob = require('../models/ScheduledMessageJob');
 const Booking = require('../models/Booking');
 const MessageDispatch = require('../models/MessageDispatch');
 const { ARRIVAL_AUTOMATION_RULE_KEYS } = require('../services/messaging/arrival/arrivalFeatureFlags');
+
+// Legacy day-before access rules are enabled in the DB but have no V2 owner.
+// The retirement proposal must classify and retire these rows too; the old
+// script only scanned the V2 T-3 allowlist, so they were invisible.
+const LEGACY_ACCESS_RULE_KEYS = Object.freeze([
+  'check_in_access_day_before_cabin',
+  'check_in_access_day_before_valley'
+]);
+const ALL_ARRIVAL_RULE_KEYS = Object.freeze([
+  ...ARRIVAL_AUTOMATION_RULE_KEYS,
+  ...LEGACY_ACCESS_RULE_KEYS
+]);
 const { buildInitialArrivalIdempotencyKey } = require('../services/messaging/arrival/arrivalDispatchIdentity');
 
 function redactEmail(e) {
@@ -77,6 +89,7 @@ async function main() {
   const args = new Set(process.argv.slice(2));
   const apply = args.has('--apply');
   const confirmed = args.has('--confirm-retire-legacy');
+  const includeFutureAccess = args.has('--include-future-access');
   if (apply && !confirmed) {
     console.error('Refusing --apply without --confirm-retire-legacy');
     process.exit(2);
@@ -87,7 +100,7 @@ async function main() {
   const now = new Date();
 
   const jobs = await ScheduledMessageJob.find({
-    ruleKey: { $in: [...ARRIVAL_AUTOMATION_RULE_KEYS] },
+    ruleKey: { $in: [...ALL_ARRIVAL_RULE_KEYS] },
     status: { $in: ['scheduled', 'claimed'] }
   })
     .sort({ scheduledFor: 1 })
@@ -101,14 +114,22 @@ async function main() {
   const toRetire = rows.filter((r) => r.retire);
   const keepV2 = rows.filter((r) => r.relevance === 'keep_v2_job');
   const futureLegacy = toRetire.filter((r) => r.relevance === 'future_legacy_gma_row');
+  const futureLegacyAccess = futureLegacy.filter((r) =>
+    LEGACY_ACCESS_RULE_KEYS.includes(r.ruleKey)
+  );
+  const futureAccessIds = new Set(futureLegacyAccess.map((r) => r.jobId));
+  const retireNow = toRetire.filter(
+    (r) => includeFutureAccess || !futureAccessIds.has(r.jobId)
+  );
 
   let modified = 0;
   if (apply) {
-    const ids = toRetire.map((r) => r.jobId);
+    const ids = retireNow.map((r) => r.jobId);
     if (ids.length) {
       const res = await ScheduledMessageJob.updateMany(
         {
           _id: { $in: ids },
+          ruleKey: { $in: [...ALL_ARRIVAL_RULE_KEYS] },
           status: { $in: ['scheduled', 'claimed'] },
           'payloadSnapshot.arrivalAutomationV2': { $ne: true }
         },
@@ -132,17 +153,29 @@ async function main() {
     at: now.toISOString(),
     scanned: rows.length,
     retireCandidates: toRetire.length,
+    retireCandidatesNow: retireNow.length,
+    includeFutureAccess,
+    futureAccessRetained: includeFutureAccess ? 0 : futureLegacyAccess.length,
     keepV2Jobs: keepV2.length,
     futureLegacyNeedingV2Replacement: futureLegacy.length,
+    futureLegacyAccessNeedsBusinessDecision: futureLegacyAccess.length,
     modified,
+    byRuleKey: rows.reduce((acc, row) => {
+      acc[row.ruleKey] = acc[row.ruleKey] || { scanned: 0, retire: 0 };
+      acc[row.ruleKey].scanned += 1;
+      if (row.retire) acc[row.ruleKey].retire += 1;
+      return acc;
+    }, {}),
     summaryByRelevance: rows.reduce((a, r) => {
       a[r.relevance] = (a[r.relevance] || 0) + 1;
       return a;
     }, {}),
     jobs: rows,
     note:
-      'Replacement V2 schedules are NOT created here. After path proof + owner approval, '
-      + 'run reconcileArrivalAutomationV2.cjs --apply --confirm-schedule-only with worker still off.'
+      'Replacement V2 schedules are NOT created here. T-3 rows may be replaced by the V2 scheduler; ' +
+      'legacy day-before access rows have no V2 owner. Future access rows are retained unless ' +
+      '--include-future-access is explicitly passed with the business decision. Apply only cancels ' +
+      'non-V2 scheduled/claimed rows; it never sends.'
   };
 
   console.log(JSON.stringify(report, null, 2));
