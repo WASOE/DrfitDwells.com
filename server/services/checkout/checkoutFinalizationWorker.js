@@ -36,6 +36,10 @@ const {
   runCheckoutFinalizeSideEffects
 } = require('./checkoutFinalizeSideEffects');
 const {
+  scheduleArrivalForConfirmedBookingSafely,
+  sweepPendingArrivalHandoffs
+} = require('../messaging/arrival/arrivalScheduleHandoffService');
+const {
   verifyPaymentLinkedToBooking
 } = require('../payments/paymentLinkingService');
 const {
@@ -74,6 +78,7 @@ const state = {
   lastTickFailedPermanentCount: 0,
   lastTickCancelledCount: 0,
   lastSweepRescheduledCount: 0,
+  lastArrivalHandoffsCompleted: 0,
   lastTickError: null,
   lastSweepError: null,
   lastEmailSendAttempted: false,
@@ -171,7 +176,18 @@ function maybeRunWorkerConfirmationSideEffects({
   const sendConfirmation = featureFlags.isFinalizeWorkerSendConfirmationEnabled();
   if (!sendConfirmation && !featureFlags.isFinalizeSideEffectsEnabled()) {
     state.lastEmailSendAttempted = false;
-    return Promise.resolve({ skipped: true, reason: 'side_effects_and_send_off' });
+    // Even when optional side effects and SMTP are off, the arrival-scheduling
+    // handoff is mandatory for a confirmed booking. It schedules only; it does
+    // not send email. Failure is audited and cannot fail the payment.
+    return scheduleArrivalForConfirmedBookingSafely({
+      booking,
+      source: 'webhook_worker',
+      now
+    }).then((arrivalSchedule) => ({
+      skipped: true,
+      reason: 'side_effects_and_send_off',
+      arrivalSchedule
+    }));
   }
 
   state.lastEmailSendAttempted = sendConfirmation === true;
@@ -500,7 +516,7 @@ async function tickOnce({ now = new Date() } = {}) {
 }
 
 async function sweepStaleClaimedOnce({ now = new Date() } = {}) {
-  const result = { reclaimed: 0, errors: 0 };
+  const result = { reclaimed: 0, arrivalHandoffsCompleted: 0, errors: 0 };
   if (!isExecuteEnabled()) {
     state.lastSweepAt = now instanceof Date ? now : new Date(now);
     state.lastSweepRescheduledCount = 0;
@@ -522,8 +538,33 @@ async function sweepStaleClaimedOnce({ now = new Date() } = {}) {
     logLine('error', 'sweep_failed', { error: state.lastSweepError });
   }
 
+  // Durable arrival handoff outbox: a crash between confirmation and the
+  // direct scheduler call leaves a persisted pending marker. Complete it here
+  // on the resident worker so no human action is required.
+  try {
+    const arrivalSweep = await sweepPendingArrivalHandoffs({
+      now: at,
+      olderThanMs: 60 * 1000,
+      limit: Math.max(10, state.batchSize)
+    });
+    result.arrivalHandoffsCompleted = arrivalSweep.completed || 0;
+    if (arrivalSweep.candidates > 0) {
+      logLine('log', 'arrival_handoff_sweep', {
+        candidates: arrivalSweep.candidates,
+        completed: arrivalSweep.completed,
+        retrying: arrivalSweep.retrying
+      });
+    }
+  } catch (err) {
+    result.errors += 1;
+    logLine('error', 'arrival_handoff_sweep_failed', {
+      error: err?.message || String(err)
+    });
+  }
+
   state.lastSweepAt = at;
   state.lastSweepRescheduledCount = result.reclaimed;
+  state.lastArrivalHandoffsCompleted = result.arrivalHandoffsCompleted;
   return result;
 }
 

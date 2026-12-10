@@ -204,7 +204,7 @@ async function tickOnce({ now = new Date() } = {}) {
       .find(dueFilter)
       .sort({ scheduledFor: 1 })
       .limit(state.batchSize)
-      .select('_id ruleKey bookingId payloadSnapshot')
+      .select('_id ruleKey bookingId locationBookingId payloadSnapshot')
       .lean();
     result.candidatesCount = candidates.length;
 
@@ -227,7 +227,14 @@ async function tickOnce({ now = new Date() } = {}) {
                 .select('guestInfo.email')
                 .lean();
             }
-            const gate = evaluateArrivalWorkerClaim({ job: cand, booking });
+            let locationBooking = null;
+            if (cand.locationBookingId) {
+              const LocationBooking = require('../../models/LocationBooking');
+              locationBooking = await LocationBooking.findById(cand.locationBookingId)
+                .select('guestInfo.email')
+                .lean();
+            }
+            const gate = evaluateArrivalWorkerClaim({ job: cand, booking, locationBooking });
             if (!gate.ok) {
               result.skippedByClaimGate += 1;
               continue;
@@ -402,7 +409,7 @@ async function sweepStaleClaimedOnce({ now = new Date() } = {}) {
     const stale = await ScheduledMessageJob
       .find(staleFilter)
       .limit(state.batchSize)
-      .select('_id attemptCount maxAttempts ruleKey bookingId payloadSnapshot')
+      .select('_id attemptCount maxAttempts ruleKey bookingId locationBookingId payloadSnapshot')
       .lean();
     result.staleCount = stale.length;
 
@@ -416,7 +423,14 @@ async function sweepStaleClaimedOnce({ now = new Date() } = {}) {
               .select('guestInfo.email')
               .lean();
           }
-          const gate = evaluateArrivalWorkerClaim({ job, booking });
+          let locationBooking = null;
+          if (job.locationBookingId) {
+            const LocationBooking = require('../../models/LocationBooking');
+            locationBooking = await LocationBooking.findById(job.locationBookingId)
+              .select('guestInfo.email')
+              .lean();
+          }
+          const gate = evaluateArrivalWorkerClaim({ job, booking, locationBooking });
           if (!gate.ok) {
             result.skippedOutOfScope += 1;
             continue;

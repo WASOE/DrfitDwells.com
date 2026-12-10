@@ -1,7 +1,8 @@
 const emailService = require('../emailService');
+const { PROPERTY_TIMEZONE } = require('../../utils/dateTime');
 
 function formatDateRange(checkIn, checkOut) {
-  const opts = { year: 'numeric', month: 'long', day: 'numeric' };
+  const opts = { timeZone: PROPERTY_TIMEZONE, year: 'numeric', month: 'long', day: 'numeric' };
   const inStr = checkIn ? new Date(checkIn).toLocaleDateString('en-GB', opts) : '';
   const outStr = checkOut ? new Date(checkOut).toLocaleDateString('en-GB', opts) : '';
   return `${inStr} – ${outStr}`;
