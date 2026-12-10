@@ -32,19 +32,32 @@ const ScheduledMessageJob = require('../../../models/ScheduledMessageJob');
 const MessageDispatch = require('../../../models/MessageDispatch');
 const {
   ARRIVAL_AUTOMATION_RULE_KEYS,
-  isArrivalAutomationRuleKey
+  isArrivalAutomationRuleKey,
+  isArrivalAccessRuleKey,
+  isArrivalAccessEmailEnabled
 } = require('./arrivalFeatureFlags');
 const {
   buildArrivalStateKey,
   readArrivalComms,
   stateMatchesLastCommunicated
 } = require('./arrivalCommunicationRevision');
-const { buildInitialArrivalIdempotencyKey } = require('./arrivalDispatchIdentity');
+const {
+  buildInitialArrivalIdempotencyKey,
+  buildInitialAccessArrivalIdempotencyKey
+} = require('./arrivalDispatchIdentity');
 const {
   buildInitialGroupArrivalIdempotencyKey
 } = require('./arrivalDispatchIdentity');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
-const { resolveAutomaticArrivalSchedule } = require('./arrivalSchedulePolicy');
+const {
+  resolveAutomaticArrivalSchedule,
+  resolveAccessArrivalSchedule
+} = require('./arrivalSchedulePolicy');
+const {
+  buildAccessStateKey,
+  readAccessComms,
+  accessStateMatchesLastCommunicated
+} = require('./arrivalAccessCommunicationRevision');
 const { ruleKeyForPropertyKind } = require('./arrivalAutomationScheduler');
 const {
   scheduleArrivalForConfirmedBooking,
@@ -316,6 +329,163 @@ function classificationFor({
   };
 }
 
+function accessClassificationFor({
+  booking,
+  stay,
+  schedule,
+  jobs,
+  dispatches,
+  comms,
+  now,
+  graceMs
+}) {
+  const accessStateKey = buildAccessStateKey(booking, stay.propertyKind);
+  const accessRuleKey =
+    stay.propertyKind === 'cabin'
+      ? 'arrival_access_day_before_cabin'
+      : 'arrival_access_day_before_valley';
+  const active = (jobs || []).filter(isActiveJob);
+  const current = active.filter(
+    (job) =>
+      job.payloadSnapshot?.arrivalAutomationV2 === true &&
+      String(job.payloadSnapshot?.stateKey || '') === String(accessStateKey)
+  );
+
+  const ambiguity = describeDispatchAmbiguity(dispatches);
+  if (ambiguity) {
+    return {
+      accessClassification: 'access_ambiguous_dispatch',
+      accessAction: 'operator_review',
+      accessReason: ambiguity.reason,
+      accessDispatchId: ambiguity.dispatchId,
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  const accepted = (dispatches || []).filter(
+    (dispatch) =>
+      dispatch.status === 'accepted' &&
+      dispatch.idempotencyKey === buildInitialAccessArrivalIdempotencyKey(booking._id)
+  );
+  if (accepted.length > 1) {
+    return {
+      accessClassification: 'access_duplicate_dispatch',
+      accessAction: 'operator_review',
+      accessReason: 'multiple_accepted_access_dispatches',
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  if (current.length > 1 || active.length > 1) {
+    return {
+      accessClassification: 'access_duplicate_jobs',
+      accessAction: 'operator_review',
+      accessReason: 'multiple_active_access_jobs',
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  if (current.length === 1) {
+    const job = current[0];
+    if (new Date(job.scheduledFor).getTime() <= now.getTime() - graceMs) {
+      return {
+        accessClassification: 'access_overdue',
+        accessAction: 'operator_review',
+        accessReason: 'access_job_past_grace',
+        accessScheduledFor: job.scheduledFor,
+        accessJobId: String(job._id),
+        accessRuleKey,
+        accessStateKey
+      };
+    }
+    return {
+      accessClassification: 'access_covered_scheduled',
+      accessAction: 'none',
+      accessReason: 'access_job_scheduled',
+      accessScheduledFor: job.scheduledFor,
+      accessJobId: String(job._id),
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  if (accepted.length === 1) {
+    if (accessStateMatchesLastCommunicated(comms, accessStateKey)) {
+      return {
+        accessClassification: 'access_covered_sent',
+        accessAction: 'none',
+        accessReason: 'access_state_matches_last',
+        accessRuleKey,
+        accessStateKey
+      };
+    }
+    if (comms.lastCommunicatedStateKey != null) {
+      return {
+        accessClassification: 'access_stale_itinerary_revision',
+        accessAction: 'repair',
+        accessReason: 'access_itinerary_changed_without_correction',
+        accessRuleKey,
+        accessStateKey
+      };
+    }
+    return {
+      accessClassification: 'access_covered_sent',
+      accessAction: 'none',
+      accessReason: 'access_initial_accepted_without_baseline',
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  const failed = (jobs || []).filter((job) => job.status === 'failed');
+  if (failed.length > 0) {
+    const job = failed[failed.length - 1];
+    return {
+      accessClassification: 'access_failed',
+      accessAction: 'operator_review',
+      accessReason: job.lastError || 'access_job_failed',
+      accessScheduledFor: job.scheduledFor,
+      accessJobId: String(job._id),
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  if (active.length > 0) {
+    return {
+      accessClassification: 'access_stale_itinerary_revision',
+      accessAction: 'repair',
+      accessReason: 'access_scheduled_job_state_mismatch',
+      accessScheduledFor: active[0].scheduledFor,
+      accessJobId: String(active[0]._id),
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  if (!schedule || schedule.ok !== true) {
+    return {
+      accessClassification: 'access_cutoff_passed',
+      accessAction: 'operator_review',
+      accessReason: schedule?.code || 'access_schedule_unavailable',
+      accessRuleKey,
+      accessStateKey
+    };
+  }
+
+  return {
+    accessClassification: 'access_missing',
+    accessAction: 'repair',
+    accessReason: 'no_access_job_or_accepted_send',
+    accessScheduledFor: schedule.scheduledForUtc,
+    accessRuleKey,
+    accessStateKey
+  };
+}
+
 async function loadCoverageBookings({
   now,
   horizonDays,
@@ -422,23 +592,52 @@ async function scanArrivalCoverage({
       now: at
     });
     const comms = readArrivalComms(booking);
+    const bookingJobs = jobsByBooking.get(String(booking._id)) || [];
+    const bookingDispatches = dispatchesByBooking.get(String(booking._id)) || [];
+    const arrivalJobs = bookingJobs.filter((job) => !isArrivalAccessRuleKey(job.ruleKey));
+    const accessJobs = bookingJobs.filter((job) => isArrivalAccessRuleKey(job.ruleKey));
+    const arrivalDispatches = bookingDispatches.filter(
+      (dispatch) =>
+        dispatch.idempotencyKey !== buildInitialAccessArrivalIdempotencyKey(booking._id) &&
+        dispatch.details?.arrivalEmailKind !== 'access' &&
+        !/^arrival_v2:email:.*:access:/.test(dispatch.idempotencyKey || '')
+    );
+    const accessDispatches = bookingDispatches.filter(
+      (dispatch) =>
+        dispatch.idempotencyKey === buildInitialAccessArrivalIdempotencyKey(booking._id) ||
+        dispatch.details?.arrivalEmailKind === 'access' ||
+        /^arrival_v2:email:.*:access:/.test(dispatch.idempotencyKey || '')
+    );
     const result = classificationFor({
       booking,
       stay,
       schedule,
-      jobs: jobsByBooking.get(String(booking._id)) || [],
-      dispatches: dispatchesByBooking.get(String(booking._id)) || [],
+      jobs: arrivalJobs,
+      dispatches: arrivalDispatches,
       comms,
       now: at,
       graceMs
     });
+    const access = isArrivalAccessEmailEnabled()
+      ? accessClassificationFor({
+          booking,
+          stay,
+          schedule: resolveAccessArrivalSchedule({ checkIn: booking.checkIn, now: at }),
+          jobs: accessJobs,
+          dispatches: accessDispatches,
+          comms: readAccessComms(booking),
+          now: at,
+          graceMs
+        })
+      : {};
     rows.push({
       bookingId: String(booking._id),
       checkIn: booking.checkIn,
       checkOut: booking.checkOut,
       propertyKind: stay.propertyKind,
       recipient: maskEmail(booking.guestInfo?.email),
-      ...result
+      ...result,
+      ...access
     });
   }
 
@@ -458,7 +657,13 @@ async function scanArrivalCoverage({
   for (const row of rows) {
     byClassification[row.classification] = (byClassification[row.classification] || 0) + 1;
     byAction[row.action] = (byAction[row.action] || 0) + 1;
+    if (row.accessClassification) {
+      byClassification[row.accessClassification] = (byClassification[row.accessClassification] || 0) + 1;
+    }
   }
+  const accessGapCount = rows.filter((row) => row.accessAction && row.accessAction !== 'none').length;
+  const accessRepairCount = rows.filter((row) => row.accessAction === 'repair').length;
+  const accessReviewCount = rows.filter((row) => row.accessAction === 'operator_review').length;
   return {
     now: at.toISOString(),
     horizonDays: horizonDays == null ? null : horizonDays,
@@ -468,9 +673,14 @@ async function scanArrivalCoverage({
     scanned: bookings.length,
     byClassification,
     byAction,
-    gapCount: rows.filter((row) => row.action !== 'none').length,
-    repairCount: rows.filter((row) => row.action === 'repair').length,
-    reviewCount: rows.filter((row) => row.action === 'operator_review').length,
+    gapCount:
+      rows.filter((row) => row.action !== 'none').length + accessGapCount,
+    repairCount: rows.filter((row) => row.action === 'repair').length + accessRepairCount,
+    reviewCount:
+      rows.filter((row) => row.action === 'operator_review').length + accessReviewCount,
+    accessGapCount,
+    accessRepairCount,
+    accessReviewCount,
     rows
   };
 }
@@ -714,8 +924,9 @@ async function repairMissingArrivalSchedules({
     limit,
     includeStaffStay
   });
-  const candidates = scan.rows.filter((row) =>
-    REPAIRABLE_CLASSIFICATIONS.has(row.classification)
+  const candidates = scan.rows.filter(
+    (row) =>
+      REPAIRABLE_CLASSIFICATIONS.has(row.classification) || row.accessAction === 'repair'
   );
   if (dryRun) {
     return {

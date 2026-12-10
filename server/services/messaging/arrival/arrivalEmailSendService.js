@@ -6,12 +6,15 @@ const emailService = require('../../emailService');
 const { classifyEmailDeliveryResult } = require('../../email/emailDeliveryResultContract');
 const {
   composeArrivalGuestEmail,
-  composeGroupArrivalGuestEmail
+  composeGroupArrivalGuestEmail,
+  composeAccessGuestEmail
 } = require('./arrivalEmailComposer');
 const {
   buildInitialArrivalIdempotencyKey,
   buildResendArrivalIdempotencyKey,
   buildCorrectionArrivalIdempotencyKey,
+  buildInitialAccessArrivalIdempotencyKey,
+  buildCorrectionAccessArrivalIdempotencyKey,
   buildInitialGroupArrivalIdempotencyKey,
   buildCorrectionGroupArrivalIdempotencyKey
 } = require('./arrivalDispatchIdentity');
@@ -191,7 +194,9 @@ async function sendArrivalEmailV2({
   revision = null,
   actor = {},
   scheduledMessageJobId = null,
-  lifecycleSource = null
+  lifecycleSource = null,
+  purpose = 'arrival',
+  ruleKey = null
 }) {
   if (!isArrivalEmailV2Enabled()) {
     const err = new Error('Arrival email V2 is disabled');
@@ -222,6 +227,7 @@ async function sendArrivalEmailV2({
     throw err;
   }
 
+  const isAccess = purpose === 'access';
   const isResend = kind === 'resend';
   const isCorrection = kind === 'correction';
   if (kind !== 'send' && kind !== 'resend' && kind !== 'correction') {
@@ -230,10 +236,20 @@ async function sendArrivalEmailV2({
     err.status = 400;
     throw err;
   }
+  if (isAccess && isResend) {
+    const err = new Error('Access email does not support resend kind');
+    err.code = 'validation';
+    err.status = 400;
+    throw err;
+  }
 
   let idempotencyKey;
   try {
-    if (isResend) {
+    if (isAccess && isCorrection) {
+      idempotencyKey = buildCorrectionAccessArrivalIdempotencyKey(booking._id, revision);
+    } else if (isAccess) {
+      idempotencyKey = buildInitialAccessArrivalIdempotencyKey(booking._id);
+    } else if (isResend) {
       idempotencyKey = buildResendArrivalIdempotencyKey(booking._id, operationId);
     } else if (isCorrection) {
       idempotencyKey = buildCorrectionArrivalIdempotencyKey(booking._id, revision);
@@ -250,13 +266,19 @@ async function sendArrivalEmailV2({
   const resolvedLifecycleSource =
     lifecycleSource ||
     (isResend ? 'manual_resend' : isCorrection ? 'automatic' : 'manual_first_send');
-  const resolvedRuleKey = isResend
-    ? 'manual_arrival_resend'
-    : isCorrection
-      ? 'arrival_correction'
-      : scheduledMessageJobId
-        ? 'arrival_instructions_auto'
-        : 'manual_arrival_send';
+  const resolvedRuleKey =
+    ruleKey ||
+    (isAccess
+      ? isCorrection
+        ? 'arrival_access_correction'
+        : 'arrival_access_day_before'
+      : isResend
+        ? 'manual_arrival_resend'
+        : isCorrection
+          ? 'arrival_correction'
+          : scheduledMessageJobId
+            ? 'arrival_instructions_auto'
+            : 'manual_arrival_send');
   const triggerKind = isResend ? 'resend' : isCorrection ? 'correction' : 'send';
 
   let existing = await MessageDispatch.findOne({ idempotencyKey }).lean();
@@ -325,12 +347,15 @@ async function sendArrivalEmailV2({
         recipient,
         triggerKind,
         actor,
-        recompose: true
+        recompose: true,
+        purpose
       });
     }
   }
 
-  const composed = await composeArrivalGuestEmail({ booking, purpose: 'arrival' });
+  const composed = isAccess
+    ? await composeAccessGuestEmail({ booking })
+    : await composeArrivalGuestEmail({ booking, purpose: 'arrival' });
   if (!composed.ok) {
     const err = new Error(composed.message || 'Unable to compose arrival email');
     err.code = composed.code || 'validation';
@@ -367,6 +392,7 @@ async function sendArrivalEmailV2({
         propertyKind: composed.propertyKind,
         propertyName: composed.propertyName,
         arrivalEmailV2: true,
+        arrivalEmailKind: purpose,
         kind,
         revision: isCorrection ? Number(revision) : null
       }
@@ -398,7 +424,8 @@ async function sendArrivalEmailV2({
               recipient,
               triggerKind,
               actor,
-              recompose: false
+              recompose: false,
+              purpose
             });
           }
         }
@@ -416,7 +443,8 @@ async function sendArrivalEmailV2({
     recipient,
     triggerKind,
     actor,
-    recompose: false
+    recompose: false,
+    purpose
   });
 }
 
@@ -957,11 +985,15 @@ async function finishSendWithDispatch({
   recipient,
   triggerKind,
   actor,
-  recompose
+  recompose,
+  purpose = 'arrival'
 }) {
   let body = composed;
   if (recompose || !body) {
-    body = await composeArrivalGuestEmail({ booking, purpose: 'arrival' });
+    body =
+      purpose === 'access'
+        ? await composeAccessGuestEmail({ booking })
+        : await composeArrivalGuestEmail({ booking, purpose: 'arrival' });
     if (!body.ok) {
       await MessageDispatch.updateOne(
         { _id: dispatchId },
@@ -1082,6 +1114,7 @@ async function finishSendWithDispatch({
             propertyKind: body.propertyKind,
             propertyName: body.propertyName,
             arrivalEmailV2: true,
+            arrivalEmailKind: purpose,
             classification: classified.classification
           }
         }

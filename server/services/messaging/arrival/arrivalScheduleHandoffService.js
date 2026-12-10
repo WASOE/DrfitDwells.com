@@ -31,6 +31,9 @@ const Booking = require('../../../models/Booking');
 const {
   syncArrivalAutomationForBooking
 } = require('./arrivalAutomationScheduler');
+const {
+  syncAccessArrivalAutomationForBooking
+} = require('./arrivalAccessScheduler');
 const { isArrivalAutomationAuthorized } = require('./arrivalFeatureFlags');
 
 const MRI_CATEGORY = 'comms_arrival_schedule_handoff_failed';
@@ -134,7 +137,14 @@ async function scheduleArrivalForConfirmedBooking({
     now,
     force: force === true
   });
-  return { ran: true, result };
+  const access = await syncAccessArrivalAutomationForBooking({
+    bookingId,
+    scheduleGeneration: result?.scheduleGeneration,
+    reason: source,
+    now,
+    force: force === true
+  });
+  return { ran: true, result, access };
 }
 
 /**

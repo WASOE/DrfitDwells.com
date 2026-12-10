@@ -12,7 +12,9 @@ const Booking = require('../../../models/Booking');
 const ScheduledMessageJob = require('../../../models/ScheduledMessageJob');
 const {
   isArrivalAutomationAuthorized,
-  isArrivalAutomationRuleKey
+  isArrivalAutomationRuleKey,
+  isArrivalAccessRuleKey,
+  isArrivalAccessEmailEnabled
 } = require('./arrivalFeatureFlags');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
 const {
@@ -20,7 +22,10 @@ const {
   readArrivalComms,
   stateMatchesLastCommunicated
 } = require('./arrivalCommunicationRevision');
-const { sendArrivalEmailV2, sendGroupArrivalEmailV2 } = require('./arrivalEmailSendService');
+const {
+  sendArrivalEmailV2,
+  sendGroupArrivalEmailV2
+} = require('./arrivalEmailSendService');
 const {
   markCommunicated,
   markInitialBaseline,
@@ -51,6 +56,166 @@ async function transitionJob(jobId, $set) {
     { $set },
     { new: true }
   );
+}
+
+/**
+ * T-24h access dispatch. Credentials are resolved at send time; a missing or
+ * mismatched credential fails closed and opens operator review.
+ */
+async function processAccessArrivalJob(job, { now = new Date() } = {}) {
+  const { buildAccessStateKey, readAccessComms } = require('./arrivalAccessCommunicationRevision');
+  const { markAccessCommunicated } = require('./arrivalAccessScheduler');
+
+  if (!isArrivalAccessEmailEnabled()) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'access_email_disabled',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'access_email_disabled' };
+  }
+
+  const booking = await Booking.findById(job.bookingId);
+  if (!booking) {
+    await transitionJob(job._id, { status: 'failed', lastError: 'booking_missing' });
+    return { ran: true, terminal: 'failed', reason: 'booking_missing' };
+  }
+  if (booking.status === 'cancelled') {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'booking_cancelled_at_dispatch',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'booking_cancelled' };
+  }
+  if (booking.status !== 'confirmed' && booking.status !== 'checked_in') {
+    await transitionJob(job._id, {
+      status: 'skipped_status_guard',
+      lastError: `status:${booking.status}`
+    });
+    return { ran: true, terminal: 'skipped_status_guard' };
+  }
+
+  const currentGeneration = Number(booking.arrivalCommsV2?.scheduleGeneration) || 0;
+  if (Number(job.payloadSnapshot?.scheduleGeneration) !== currentGeneration) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'superseded_generation',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'superseded_generation' };
+  }
+
+  const stay = await resolveArrivalStayContext(booking);
+  if (!stay.ok) {
+    await transitionJob(job._id, { status: 'failed', lastError: 'property_unresolved' });
+    await safeOpenMri({
+      category: 'comms_arrival_access_requires_review',
+      severity: 'high',
+      entityType: 'Booking',
+      entityId: String(booking._id),
+      title: 'Access email: property unresolved',
+      details: stay.message || 'Unable to resolve access stay context',
+      provenance: { source: 'arrival-access-v2', sourceReference: `job:${String(job._id)}` },
+      evidence: { code: stay.code || null }
+    });
+    return { ran: true, terminal: 'failed', reason: 'property_unresolved' };
+  }
+
+  const currentStateKey = buildAccessStateKey(booking, stay.propertyKind);
+  if (String(job.payloadSnapshot?.stateKey || '') !== currentStateKey) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'stale_access_state',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'stale_access_state' };
+  }
+
+  const payloadUnitId = job.payloadSnapshot?.unitId ? String(job.payloadSnapshot.unitId) : null;
+  const bookingUnitId = booking.unitId ? String(booking.unitId) : null;
+  if (payloadUnitId !== bookingUnitId) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: 'unit_changed_before_access_send',
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    return { ran: true, terminal: 'cancelled', reason: 'unit_changed' };
+  }
+
+  const kind = job.payloadSnapshot?.purpose === 'correction' ? 'correction' : 'send';
+  const revision =
+    job.payloadSnapshot?.revision != null ? Number(job.payloadSnapshot.revision) : null;
+  let sendResult;
+  try {
+    sendResult = await sendArrivalEmailV2({
+      booking,
+      kind,
+      revision,
+      purpose: 'access',
+      ruleKey: job.ruleKey,
+      scheduledMessageJobId: job._id,
+      lifecycleSource: 'automatic',
+      actor: { id: 'arrival-auto-dispatch', role: 'system' }
+    });
+  } catch (err) {
+    const code = err?.code || 'access_send_failed';
+    await transitionJob(job._id, {
+      status: 'failed',
+      lastError: `${code}:${err?.message || 'unknown'}`.slice(0, 200)
+    });
+    await safeOpenMri({
+      category: 'comms_arrival_access_requires_review',
+      severity: 'high',
+      entityType: 'Booking',
+      entityId: String(booking._id),
+      title: 'Access email requires review',
+      details: err?.message || String(err),
+      provenance: { source: 'arrival-access-v2', sourceReference: `job:${String(job._id)}` },
+      evidence: {
+        code,
+        missing: err?.details?.missing || err?.missing || null,
+        unitId: bookingUnitId
+      }
+    });
+    return { ran: true, terminal: 'failed', reason: code };
+  }
+
+  if (sendResult?.ok === true) {
+    await transitionJob(job._id, { status: 'sent', lastError: null });
+    const revisionValue = kind === 'correction' ? revision : 0;
+    await markAccessCommunicated({
+      bookingId: booking._id,
+      revision: revisionValue,
+      stateKey: currentStateKey
+    });
+    const comms = readAccessComms(booking);
+    if (comms.coalesceUntil) {
+      await Booking.updateOne(
+        { _id: booking._id },
+        { $set: { 'arrivalCommsV2.accessCoalesceUntil': null } }
+      );
+    }
+    return { ran: true, terminal: 'sent', dispatchId: sendResult.dispatchId || null };
+  }
+
+  if (sendResult?.uncertain || sendResult?.duplicate) {
+    await transitionJob(job._id, {
+      status: 'claimed',
+      lastError: `access_dispatch_uncertain:${sendResult?.code || 'unknown'}`.slice(0, 200)
+    });
+    return { ran: true, terminal: 'operator_review', reason: sendResult?.code || 'uncertain' };
+  }
+
+  if (sendResult?.retriable) {
+    return { ran: true, retry: true, sendResult };
+  }
+
+  await transitionJob(job._id, {
+    status: 'failed',
+    lastError: sendResult?.code || 'access_send_failed'
+  });
+  return { ran: true, terminal: 'failed', reason: sendResult?.code || 'access_send_failed' };
 }
 
 /**
@@ -238,6 +403,10 @@ async function processArrivalAutomationJob(jobOrId, options = {}) {
       cancelActor: 'arrival-auto-dispatch'
     });
     return { ran: true, terminal: 'cancelled', reason: 'missing_generation' };
+  }
+
+  if (isArrivalAccessRuleKey(job.ruleKey)) {
+    return processAccessArrivalJob(job, { now });
   }
 
   if (job.locationBookingId) {
@@ -492,5 +661,6 @@ async function processArrivalAutomationJob(jobOrId, options = {}) {
 
 module.exports = {
   processArrivalAutomationJob,
-  processGroupArrivalAutomationJob
+  processGroupArrivalAutomationJob,
+  processAccessArrivalJob
 };
