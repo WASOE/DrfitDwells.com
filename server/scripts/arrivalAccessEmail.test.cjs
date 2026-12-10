@@ -452,3 +452,112 @@ test('coverage reports and repairs the access stream independently of T-3', asyn
     1
   );
 });
+
+
+test('dispatch-time cutoff prevents a late access email', async () => {
+  const cabinId = await insertCabin();
+  const booking = await insertBooking({
+    cabinId,
+    checkIn: atDays(1),
+    checkOut: atDays(3)
+  });
+  const beforeCutoff = moment
+    .tz(booking.checkIn, PROPERTY_TIMEZONE)
+    .startOf('day')
+    .hour(9)
+    .minute(0)
+    .second(0)
+    .millisecond(0)
+    .toDate();
+  await scheduleArrivalForConfirmedBooking({
+    bookingId: booking._id,
+    source: 'unit_test',
+    now: beforeCutoff
+  });
+  const job = await ScheduledMessageJob.findOne({
+    bookingId: booking._id,
+    ruleKey: 'arrival_access_day_before_valley'
+  }).lean();
+  await ScheduledMessageJob.updateOne({ _id: job._id }, { $set: { status: 'claimed' } });
+
+  const afterCutoff = moment
+    .tz(booking.checkIn, PROPERTY_TIMEZONE)
+    .startOf('day')
+    .hour(12)
+    .minute(1)
+    .second(0)
+    .millisecond(0)
+    .toDate();
+  const sends = [];
+  const original = emailService.sendEmail;
+  emailService.sendEmail = async (params) => {
+    sends.push(params);
+    return { success: true, method: 'sent', messageId: 'late' };
+  };
+  try {
+    const result = await processAccessArrivalJob(job, { now: afterCutoff });
+    assert.equal(result.terminal, 'cancelled');
+    assert.equal(result.reason, 'past_cutoff');
+  } finally {
+    emailService.sendEmail = original;
+  }
+  assert.equal(sends.length, 0);
+  assert.equal(await MessageDispatch.countDocuments({ bookingId: booking._id }), 0);
+  assert.ok(
+    await ManualReviewItem.findOne({
+      category: 'comms_arrival_access_requires_review',
+      entityId: String(booking._id)
+    }).lean()
+  );
+});
+
+test('concurrent handoffs create one access job and one correction', async () => {
+  const cabinId = await insertCabin();
+  const booking = await insertBooking({
+    cabinId,
+    checkIn: atDays(5),
+    checkOut: atDays(8)
+  });
+  await Promise.all([
+    scheduleArrivalForConfirmedBooking({ bookingId: booking._id, source: 'c1' }),
+    scheduleArrivalForConfirmedBooking({ bookingId: booking._id, source: 'c2' }),
+    scheduleArrivalForConfirmedBooking({ bookingId: booking._id, source: 'c3' })
+  ]);
+  assert.equal(
+    await ScheduledMessageJob.countDocuments({
+      bookingId: booking._id,
+      ruleKey: 'arrival_access_day_before_valley',
+      status: 'scheduled'
+    }),
+    1
+  );
+  assert.equal(
+    await ScheduledMessageJob.countDocuments({
+      bookingId: booking._id,
+      ruleKey: 'arrival_instructions_pre_arrival_valley',
+      status: 'scheduled'
+    }),
+    1
+  );
+
+  await insertAcceptedAccessDispatch(
+    booking._id,
+    buildAccessStateKey(booking, 'valley')
+  );
+  await Booking.collection.updateOne(
+    { _id: booking._id },
+    { $set: { checkIn: atDays(7), checkOut: atDays(10) } }
+  );
+  const now = new Date();
+  await Promise.all([
+    scheduleArrivalForConfirmedBooking({ bookingId: booking._id, source: 'r1', now }),
+    scheduleArrivalForConfirmedBooking({ bookingId: booking._id, source: 'r2', now })
+  ]);
+  const active = await ScheduledMessageJob.find({
+    bookingId: booking._id,
+    ruleKey: 'arrival_access_day_before_valley',
+    status: 'scheduled'
+  }).lean();
+  assert.equal(active.length, 1);
+  assert.equal(active[0].payloadSnapshot.purpose, 'correction');
+});

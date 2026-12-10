@@ -333,6 +333,7 @@ function applyPlan(plan, { apps = [] } = {}) {
       // orchestrator as off; other roles must not carry them at all.
       env.MESSAGE_DISPATCHER_ENABLED = '0';
       env.MESSAGE_ORCHESTRATOR_ENABLED = '0';
+      env.ARRIVAL_ACCESS_EMAIL_V2 = '1';
     }
     // Preserve the live process name (production names differ from ecosystem
     // names for the finalize worker and reconciler) and pin the executable.

@@ -17,6 +17,7 @@ const {
   isArrivalAccessEmailEnabled
 } = require('./arrivalFeatureFlags');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
+const { resolveAccessArrivalSchedule } = require('./arrivalSchedulePolicy');
 const {
   buildArrivalStateKey,
   readArrivalComms,
@@ -130,6 +131,36 @@ async function processAccessArrivalJob(job, { now = new Date() } = {}) {
       cancelActor: 'arrival-auto-dispatch'
     });
     return { ran: true, terminal: 'cancelled', reason: 'stale_access_state' };
+  }
+
+  // Re-check the cutoff at dispatch time, not only at scheduling time. A job
+  // claimed after check-in day 12:00 Sofia must not send a late access email.
+  const accessSchedule = resolveAccessArrivalSchedule({
+    checkIn: booking.checkIn,
+    now
+  });
+  if (!accessSchedule.ok) {
+    await transitionJob(job._id, {
+      status: 'cancelled',
+      cancelReason: `access_cutoff:${accessSchedule.code}`,
+      cancelActor: 'arrival-auto-dispatch'
+    });
+    await safeOpenMri({
+      category: 'comms_arrival_access_requires_review',
+      severity: 'medium',
+      entityType: 'Booking',
+      entityId: String(booking._id),
+      title: 'Access email past cutoff',
+      details:
+        'The access job was claimed after the check-in day cutoff; no late email was sent.',
+      provenance: { source: 'arrival-access-v2', sourceReference: `job:${String(job._id)}` },
+      evidence: {
+        code: accessSchedule.code,
+        cutoffUtc: accessSchedule.cutoffUtc || null,
+        scheduledFor: job.scheduledFor || null
+      }
+    });
+    return { ran: true, terminal: 'cancelled', reason: accessSchedule.code };
   }
 
   const payloadUnitId = job.payloadSnapshot?.unitId ? String(job.payloadSnapshot.unitId) : null;
