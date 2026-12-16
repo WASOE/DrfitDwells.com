@@ -1,0 +1,141 @@
+'use strict';
+/**
+ * P1 B3.0 — terminalization service: Stripe financial verification + atomicity.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+const { MongoMemoryReplSet } = require('mongodb-memory-server');
+
+const CheckoutSession = require('../models/CheckoutSession');
+const CheckoutFinalizationJob = require('../models/CheckoutFinalizationJob');
+const PaymentResolutionIssue = require('../models/PaymentResolutionIssue');
+const {
+  verifyDuplicateRefundTarget,
+  terminalizeDuplicateCheckout
+} = require('../services/checkout/terminalizeDuplicateCheckoutService');
+
+let replSet;
+
+function buildStripe({ piOverrides = {}, chargeOverrides = {} } = {}) {
+  const pi = {
+    id: 'pi_dup', status: 'succeeded', amount: 15000, currency: 'eur',
+    latest_charge: 'ch_dup', ...piOverrides
+  };
+  const charge = {
+    id: 'ch_dup', payment_intent: 'pi_dup', captured: true, status: 'succeeded',
+    refunded: false, amount_refunded: 0, amount: 15000, currency: 'eur', ...chargeOverrides
+  };
+  return {
+    paymentIntents: { retrieve: async () => pi },
+    charges: { retrieve: async (id) => (id === charge.id ? charge : null) }
+  };
+}
+
+async function seed() {
+  const session = await CheckoutSession.create({
+    checkoutId: 'dup_checkout', flowVersion: 'v2', status: 'paid', paymentStatus: 'paid',
+    finalizeStatus: 'open', canonicalPaymentIntentId: 'pi_dup', stripeAmountCents: 15000,
+    currency: 'eur', bookingId: null,
+    expiresAt: new Date(Date.now() + 3600e3)
+  });
+  const job = await CheckoutFinalizationJob.create({
+    checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', status: 'failed_permanent',
+    stage: 'acquire_lock', lastErrorCode: 'DUPLICATE_STAY_CONFLICT', createdReason: 'webhook'
+  });
+  return { session, job };
+}
+
+test.before(async () => {
+  replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  await mongoose.connect(replSet.getUri());
+  await Promise.all([
+    CheckoutSession.syncIndexes(), CheckoutFinalizationJob.syncIndexes(), PaymentResolutionIssue.syncIndexes()
+  ]);
+});
+
+test.beforeEach(async () => {
+  await Promise.all([
+    CheckoutSession.deleteMany({}), CheckoutFinalizationJob.deleteMany({}), PaymentResolutionIssue.deleteMany({})
+  ]);
+});
+
+test.after(async () => {
+  await mongoose.disconnect();
+  if (replSet) await replSet.stop();
+});
+
+test('verification accepts a captured, unrefunded, correctly-owned charge', async () => {
+  const { session } = await seed();
+  const r = await verifyDuplicateRefundTarget({ session: session.toObject(), stripe: buildStripe() });
+  assert.equal(r.charge.id, 'ch_dup');
+});
+
+test('verification rejects non-succeeded PI', async () => {
+  const { session } = await seed();
+  await assert.rejects(
+    () => verifyDuplicateRefundTarget({ session: session.toObject(), stripe: buildStripe({ piOverrides: { status: 'requires_payment_method' } }) }),
+    /not succeeded/
+  );
+});
+
+test('verification rejects amount mismatch', async () => {
+  const { session } = await seed();
+  await assert.rejects(
+    () => verifyDuplicateRefundTarget({ session: session.toObject(), stripe: buildStripe({ piOverrides: { amount: 9999 } }) }),
+    /Amount mismatch/
+  );
+});
+
+test('verification rejects already-refunded charge', async () => {
+  const { session } = await seed();
+  await assert.rejects(
+    () => verifyDuplicateRefundTarget({ session: session.toObject(), stripe: buildStripe({ chargeOverrides: { refunded: true, amount_refunded: 15000 } }) }),
+    /already.*refunded/
+  );
+});
+
+test('verification rejects wrong ownership (charge belongs to a different PI)', async () => {
+  const { session } = await seed();
+  await assert.rejects(
+    () => verifyDuplicateRefundTarget({ session: session.toObject(), stripe: buildStripe({ chargeOverrides: { payment_intent: 'pi_other' } }) }),
+    /does not belong/
+  );
+});
+
+test('terminalization is atomic + idempotent and leaves an actively-monitored issue', async () => {
+  const { session, job } = await seed();
+  const stripe = buildStripe();
+
+  const first = await terminalizeDuplicateCheckout({
+    checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe
+  });
+  assert.equal(first.chargeId, 'ch_dup');
+  assert.equal(first.amountCents, 15000);
+
+  let s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentDisposition, 'refund_required');
+  let j = await CheckoutFinalizationJob.findById(job._id).lean();
+  assert.equal(j.resolutionStatus, 'terminal');
+  assert.ok(j.terminalAt);
+  let issue = await PaymentResolutionIssue.findOne({ paymentIntentId: 'pi_dup' }).lean();
+  assert.equal(issue.status, 'needs_review', 'pending refund must remain an open, actively-monitored issue');
+
+  // Idempotent: re-running does not change state or bump occurrenceCount.
+  await terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe });
+  s = await CheckoutSession.findById(session._id).lean();
+  j = await CheckoutFinalizationJob.findById(job._id).lean();
+  issue = await PaymentResolutionIssue.findOne({ paymentIntentId: 'pi_dup' }).lean();
+  assert.equal(s.paymentDisposition, 'refund_required');
+  assert.equal(j.resolutionStatus, 'terminal');
+  assert.equal(issue.occurrenceCount, 1, 're-run must not bump occurrenceCount');
+});
+
+test('terminalization refuses a linked (non-orphan) session', async () => {
+  const { session } = await seed();
+  await CheckoutSession.updateOne({ _id: session._id }, { $set: { bookingId: new mongoose.Types.ObjectId() } });
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe() }),
+    /not an orphan/
+  );
+});

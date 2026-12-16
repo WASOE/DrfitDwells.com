@@ -1,0 +1,166 @@
+'use strict';
+
+/**
+ * B3.0 — Terminalize a duplicate/orphan paid checkout for controlled refund.
+ *
+ * Safety-first: before marking a session `refund_required` + its job `terminal`,
+ * this verifies the Stripe financial evidence (PaymentIntent succeeded, charge
+ * captured/succeeded, exact amount + currency, not already refunded, and payment
+ * ownership — the charge belongs to the session's canonical PaymentIntent).
+ *
+ * Terminalization is atomic (single Mongo transaction) and idempotent (re-runs
+ * are no-ops). It never refunds, never touches the original booking/payment.
+ */
+const mongoose = require('mongoose');
+const CheckoutSession = require('../../models/CheckoutSession');
+const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
+const PaymentResolutionIssue = require('../../models/PaymentResolutionIssue');
+
+const DEFAULT_REASON = 'duplicate_stay_conflict_terminalized_for_controlled_refund';
+
+function normalizeCurrency(value) {
+  return String(value || 'eur').trim().toLowerCase();
+}
+
+/**
+ * Verify the duplicate is a captured, unrefunded, correctly-owned Stripe charge.
+ * Throws on any mismatch (never terminalizes on unverified evidence).
+ */
+async function verifyDuplicateRefundTarget({ session, stripe }) {
+  if (!stripe || typeof stripe.paymentIntents?.retrieve !== 'function') {
+    throw new Error('Stripe client is required for financial verification');
+  }
+  const piId = String(session.canonicalPaymentIntentId || '').trim();
+  if (!piId) throw new Error('Session has no canonical PaymentIntent');
+
+  const pi = await stripe.paymentIntents.retrieve(piId);
+  if (String(pi.status || '').toLowerCase() !== 'succeeded') {
+    throw new Error(`PaymentIntent ${piId} is not succeeded (status=${pi.status})`);
+  }
+  if (Number(pi.amount) !== Number(session.stripeAmountCents)) {
+    throw new Error(`Amount mismatch: PI ${pi.amount} != session ${session.stripeAmountCents}`);
+  }
+  if (normalizeCurrency(pi.currency) !== normalizeCurrency(session.currency)) {
+    throw new Error(`Currency mismatch: PI ${pi.currency} != session ${session.currency}`);
+  }
+
+  const chargeId = pi.latest_charge || (pi.charges?.data?.[0]?.id);
+  if (!chargeId) throw new Error('PaymentIntent has no charge');
+  const charge = await stripe.charges.retrieve(chargeId);
+  if (String(charge.payment_intent || '') !== piId) {
+    throw new Error('Charge does not belong to the canonical PaymentIntent');
+  }
+  if (charge.captured !== true) throw new Error('Charge is not captured');
+  if (String(charge.status || '') !== 'succeeded') throw new Error('Charge is not succeeded');
+  if (charge.refunded === true || Number(charge.amount_refunded || 0) > 0) {
+    throw new Error('Charge is already (partially) refunded');
+  }
+  if (Number(charge.amount) !== Number(session.stripeAmountCents)) {
+    throw new Error(`Charge amount ${charge.amount} != session ${session.stripeAmountCents}`);
+  }
+  if (normalizeCurrency(charge.currency) !== normalizeCurrency(session.currency)) {
+    throw new Error(`Charge currency ${charge.currency} != session ${session.currency}`);
+  }
+  return { pi, charge };
+}
+
+/**
+ * Atomic + idempotent terminalization of a verified duplicate.
+ */
+async function terminalizeDuplicateCheckout({
+  checkoutId = null,
+  paymentIntentId = null,
+  reason = DEFAULT_REASON,
+  stripe = null,
+  now = new Date()
+} = {}) {
+  const query = {};
+  if (paymentIntentId) query.canonicalPaymentIntentId = String(paymentIntentId).trim();
+  if (checkoutId) query.checkoutId = String(checkoutId).trim();
+  if (Object.keys(query).length === 0) {
+    throw new Error('Provide checkoutId or paymentIntentId');
+  }
+
+  const session = await CheckoutSession.findOne(query).lean();
+  if (!session) throw new Error('No CheckoutSession matched the supplied identifiers');
+
+  if (session.bookingId) {
+    throw new Error(`Session ${session.checkoutId} already links booking ${session.bookingId}; not an orphan`);
+  }
+  if (String(session.paymentStatus || '') !== 'paid') {
+    throw new Error(`Session ${session.checkoutId} is not paid (paymentStatus=${session.paymentStatus})`);
+  }
+
+  // Financial evidence + ownership.
+  const { charge } = await verifyDuplicateRefundTarget({ session, stripe });
+
+  const job = await CheckoutFinalizationJob.findOne({
+    checkoutId: session.checkoutId,
+    status: { $in: ['succeeded', 'failed_permanent', 'failed_retryable'] }
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  const terminalReason = String(reason).slice(0, 500);
+  const at = now instanceof Date ? now : new Date(now);
+
+  // Atomic: session disposition + job terminal + issue stays needs_review (active OPS signal).
+  const mongoSession = await mongoose.startSession();
+  try {
+    await mongoSession.withTransaction(async () => {
+      await CheckoutSession.updateOne(
+        { _id: session._id, bookingId: null },
+        { $set: { paymentDisposition: 'refund_required' } },
+        { session: mongoSession }
+      );
+
+      if (job) {
+        await CheckoutFinalizationJob.updateOne(
+          { _id: job._id },
+          { $set: { resolutionStatus: 'terminal', terminalAt: at, terminalReason } },
+          { session: mongoSession }
+        );
+      }
+
+      // Keep (or create) the PaymentResolutionIssue so a pending refund stays an
+      // actively-monitored, open OPS case — not merely a session field.
+      await PaymentResolutionIssue.updateOne(
+        { paymentIntentId: session.canonicalPaymentIntentId },
+        {
+          $setOnInsert: {
+            paymentIntentId: session.canonicalPaymentIntentId,
+            status: 'needs_review',
+            issueType: 'paid_booking_conflict',
+            errorCode: 'DUPLICATE_STAY_CONFLICT',
+            occurrenceCount: 1,
+            firstFailedAt: at
+          },
+          $set: {
+            lastFailedAt: at,
+            errorSummary: 'Duplicate/orphan captured payment; refund required (B3.0 terminalized)'
+          }
+        },
+        { upsert: true, session: mongoSession }
+      );
+    });
+  } finally {
+    await mongoSession.endSession();
+  }
+
+  return {
+    checkoutId: session.checkoutId,
+    canonicalPaymentIntentId: session.canonicalPaymentIntentId,
+    chargeId: charge.id,
+    amountCents: Number(charge.amount),
+    currency: charge.currency,
+    refunded: false,
+    terminalReason,
+    terminalizedAt: at.toISOString()
+  };
+}
+
+module.exports = {
+  DEFAULT_REASON,
+  verifyDuplicateRefundTarget,
+  terminalizeDuplicateCheckout
+};
