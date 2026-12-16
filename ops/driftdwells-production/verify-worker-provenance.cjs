@@ -69,7 +69,7 @@ const ROLES = Object.freeze([
     id: 'hold-expiry',
     required: true,
     match: /accommodation-hold-expiry|runAccommodationCheckoutHoldExpiryWorker/i,
-    expectedFlags: {}
+    expectedFlags: { ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE: '0' }
   },
   {
     id: 'ops-push',
