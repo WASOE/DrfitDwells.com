@@ -900,6 +900,21 @@ async function ensureCanonicalPaymentIntentLegacy({
   let session = sessionResult.session;
   assertSessionUsable(session);
 
+  // B2: pre-payment commercial-stay guard. Blocks a duplicate stay before any
+  // PaymentIntent is created/reused. Only paid checkouts are guarded — a
+  // duplicate charge is only possible when there is an amount to charge;
+  // zero-due promo / full-voucher checkouts (no charge) are exempt.
+  const guardAmountCents = Number(session.stripeAmountCents) || 0;
+  if (guardAmountCents > 0) {
+    const {
+      assertNoCommercialStayConflict
+    } = require('./commercialStayGuardService');
+    await assertNoCommercialStayConflict({
+      commercialStayFingerprint: session.stayFingerprint,
+      checkoutId: session.checkoutId
+    });
+  }
+
   // Refuse voucher attach / quote drift after a payment already succeeded on this session.
   // Otherwise we reserve a voucher against a full-amount paid PI and booking finalization opens MRI.
   if (session.canonicalPaymentIntentId && stripe?.paymentIntents?.retrieve) {
