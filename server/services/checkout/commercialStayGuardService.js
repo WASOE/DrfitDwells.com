@@ -20,6 +20,28 @@ function normalizeFingerprint(commercialStayFingerprint) {
   return String(commercialStayFingerprint || '').trim();
 }
 
+/**
+ * B2 — normalized cross-checkout commercial-stay coordination key.
+ * `guest email + entity type + entity id + Sofia date-only stay`. Exempts OPS/manual/
+ * group reservations and multi-unit quantity products (caller passes null to skip the
+ * claim while still running the read-only conflict check).
+ */
+function deriveCommercialStayKey({
+  guestEmail,
+  entityType,
+  entityId,
+  checkInDateOnly,
+  checkOutDateOnly
+} = {}) {
+  const email = String(guestEmail || '').trim().toLowerCase();
+  const type = String(entityType || '').trim().toLowerCase();
+  const id = String(entityId || '').trim();
+  const checkIn = String(checkInDateOnly || '').trim();
+  const checkOut = String(checkOutDateOnly || '').trim();
+  if (!email || !type || !id || !checkIn || !checkOut) return null;
+  return `commercial|${type}|${id}|${email}|${checkIn}|${checkOut}`;
+}
+
 function requireCommercialStayFingerprint(commercialStayFingerprint) {
   const fp = normalizeFingerprint(commercialStayFingerprint);
   if (!fp) {
@@ -218,5 +240,6 @@ module.exports = {
   BLOCKING_COMMERCIAL_STAY_SESSION_FINALIZE_STATUSES,
   buildCommercialStayConflictQuery,
   findCommercialStayConflicts,
-  assertNoCommercialStayConflict
+  assertNoCommercialStayConflict,
+  deriveCommercialStayKey
 };
