@@ -98,7 +98,8 @@ function cleanApps() {
     app({
       id: 4,
       name: 'driftdwells-accommodation-hold-expiry-worker',
-      exec: `${release('hold-expiry', ARRIVAL_SHA)}/server/scripts/runAccommodationCheckoutHoldExpiryWorker.js`
+      exec: `${release('hold-expiry', ARRIVAL_SHA)}/server/scripts/runAccommodationCheckoutHoldExpiryWorker.js`,
+      flags: { ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE: '0' }
     })
   ];
 }
@@ -180,6 +181,24 @@ test('finalize worker release that differs from the API is flagged', () => {
         issue.role === 'finalize' &&
         issue.workerSha === FINALIZE_SHA &&
         issue.apiSha === API_SHA
+    )
+  );
+});
+
+test('hold-expiry worker with execute flag enabled is flagged', () => {
+  const apps = cleanApps();
+  const holdExpiry = apps.find((item) => item.name.includes('accommodation-hold-expiry'));
+  holdExpiry.pm2_env.ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE = '1';
+  const report = evaluateWorkerProvenance({ apps, readSha });
+  assert.equal(report.ok, false);
+  assert.ok(
+    report.issues.some(
+      (issue) =>
+        issue.code === 'WORKER_FLAG_MISMATCH' &&
+        issue.role === 'hold-expiry' &&
+        issue.key === 'ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE' &&
+        issue.expected === '0' &&
+        issue.actual === '1'
     )
   );
 });
