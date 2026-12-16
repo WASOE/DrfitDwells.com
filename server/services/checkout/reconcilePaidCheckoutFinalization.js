@@ -19,6 +19,8 @@ const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
 const Booking = require('../../models/Booking');
 const Payment = require('../../models/Payment');
 const EmailDeliveryState = require('../../models/EmailDeliveryState');
+const PaymentResolutionIssue = require('../../models/PaymentResolutionIssue');
+const { SUPPRESSED_PAYMENT_DISPOSITIONS } = require('../../models/CheckoutSession');
 const {
   verifyAccommodationPaymentSuccess,
   markCheckoutSessionPaid,
@@ -71,7 +73,8 @@ const RECONCILE_CLASSIFICATIONS = Object.freeze({
   CONFIRMATION_AMBIGUOUS: 'CONFIRMATION_AMBIGUOUS',
   GIFT_VOUCHER_OR_LOCATION_EXCLUSION: 'GIFT_VOUCHER_OR_LOCATION_EXCLUSION',
   ALREADY_FULLY_CONSISTENT: 'ALREADY_FULLY_CONSISTENT',
-  FINALIZED_PAYMENT_REFUNDED: 'FINALIZED_PAYMENT_REFUNDED'
+  FINALIZED_PAYMENT_REFUNDED: 'FINALIZED_PAYMENT_REFUNDED',
+  TERMINAL_RECONCILIATION_SUPPRESSED: 'TERMINAL_RECONCILIATION_SUPPRESSED'
 });
 
 const UNSAFE_MISMATCH_CODES = new Set([
@@ -86,6 +89,11 @@ const UNSAFE_MISMATCH_CODES = new Set([
 ]);
 
 const ACTIVE_JOB_STATUSES = new Set(['scheduled', 'claimed', 'failed_retryable']);
+
+// B3.0 terminal reconciliation. A subject is terminal (reconciler no-op) when any
+// of its job resolutionStatus, session paymentDisposition, or issue status is terminal.
+const SUPPRESSED_PAYMENT_DISPOSITION_SET = new Set(SUPPRESSED_PAYMENT_DISPOSITIONS);
+const TERMINAL_ISSUE_STATUSES = new Set(['resolved', 'refunded', 'booking_created', 'void']);
 
 function isReconcileEnqueueEnabled() {
   return featureFlags.isFinalizeReconcileEnqueueEnabled();
@@ -317,6 +325,7 @@ async function inspectPaidCheckoutSubject({
       ? {
           paymentStatus: session.paymentStatus,
           finalizeStatus: session.finalizeStatus,
+          paymentDisposition: session.paymentDisposition || 'none',
           status: session.status,
           flowVersion: session.flowVersion,
           expiresAt: session.expiresAt || null,
@@ -336,6 +345,7 @@ async function inspectPaidCheckoutSubject({
       ? {
           id: String(job._id),
           status: job.status,
+          resolutionStatus: job.resolutionStatus || 'open',
           stage: job.stage,
           attemptCount: job.attemptCount,
           lastErrorCode: job.lastErrorCode || null
@@ -363,6 +373,33 @@ async function inspectPaidCheckoutSubject({
     safeToMutate: false,
     repairAction: 'none'
   };
+
+  // B3.0 — terminal reconciliation suppression. Once a paid case has a durable
+  // terminal disposition (job resolutionStatus=terminal, session paymentDisposition
+  // terminal, or issue already resolved/refunded/void/booking_created), the
+  // reconciler must no-op instead of re-opening the issue and bumping its
+  // occurrenceCount every tick. Ordering: check terminal state before any
+  // exclusion or repair classification so a suppressed case stays suppressed.
+  const terminalJob = job && String(job.resolutionStatus || '') === 'terminal';
+  const terminalSession =
+    session && SUPPRESSED_PAYMENT_DISPOSITION_SET.has(String(session.paymentDisposition || 'none'));
+  const issue = piId ? await PaymentResolutionIssue.findOne({ paymentIntentId: piId }).lean() : null;
+  const terminalIssue =
+    issue && TERMINAL_ISSUE_STATUSES.has(String(issue.status || ''));
+  if (terminalJob || terminalSession || terminalIssue) {
+    return {
+      ...base,
+      classification: RECONCILE_CLASSIFICATIONS.TERMINAL_RECONCILIATION_SUPPRESSED,
+      reason: [
+        terminalJob ? 'job resolutionStatus=terminal' : null,
+        terminalSession ? 'session paymentDisposition terminal' : null,
+        terminalIssue ? `issue status=${issue.status}` : null
+      ].filter(Boolean).join('; '),
+      failureStage: null,
+      safeToMutate: false,
+      repairAction: 'none'
+    };
+  }
 
   // 17 — exclusions
   if (paymentLooksGiftOrLocation(payment, pi)) {
@@ -1209,6 +1246,7 @@ async function discoverReconcileCandidates({
 
   const sessionQuery = {
     flowVersion: 'v2',
+    paymentDisposition: { $nin: SUPPRESSED_PAYMENT_DISPOSITIONS },
     $or: [
       { paymentStatus: 'paid', finalizeStatus: { $ne: 'finalized' } },
       {
@@ -1253,7 +1291,8 @@ async function discoverReconcileCandidates({
 
   if (subjects.size < capped) {
     const jobQuery = {
-      status: { $in: ['scheduled', 'claimed', 'failed_retryable', 'failed_permanent'] }
+      status: { $in: ['scheduled', 'claimed', 'failed_retryable', 'failed_permanent'] },
+      resolutionStatus: { $ne: 'terminal' }
     };
     if (hasDate) jobQuery.createdAt = createdAt;
     const jobs = await CheckoutFinalizationJob.find(jobQuery)
