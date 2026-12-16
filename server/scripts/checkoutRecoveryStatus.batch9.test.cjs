@@ -69,6 +69,7 @@ async function seedSession({
   finalizeStatus = 'open',
   bookingId = null
 } = {}) {
+  // Each call creates a server-issued checkoutId + recovery token.
   const created = await createCheckoutSession({
     input: {
       cabinId: String(cabin._id),
@@ -97,7 +98,11 @@ async function seedSession({
     },
     { new: true }
   );
-  return { session: updated, paymentIntentId: piId };
+  return { session: updated, paymentIntentId: piId, recoveryToken: created.recoveryToken };
+}
+
+function withToken(req, token) {
+  return token ? req.set('X-Checkout-Recovery-Token', token) : req;
 }
 
 test.before(async () => {
@@ -133,10 +138,13 @@ test('flag CHECKOUT_RECOVERY_UX defaults off', () => {
   if (prev !== undefined) process.env.CHECKOUT_RECOVERY_UX = prev;
 });
 
-test('1) Unauthorized / invalid status request is rejected', async () => {
+test('1) Unauthorized / invalid status request is rejected with uniform not-found', async () => {
   const res = await request(app).get('/api/bookings/checkout-sessions/bad/status');
-  assert.equal(res.status, 400);
+  assert.equal(res.status, 404);
   assert.equal(res.body.success, false);
+  assert.equal(res.body.code, 'CHECKOUT_SESSION_NOT_FOUND');
+  assert.equal(res.body.bookingId, undefined);
+  assert.equal(res.body.bookingReference, undefined);
 });
 
 test('2) A checkout credential cannot access another checkout', async () => {
@@ -177,32 +185,45 @@ test('2) A checkout credential cannot access another checkout', async () => {
     { $set: { bookingId: bookingB._id, finalizeStatus: FINALIZE_STATUS.FINALIZED } }
   );
 
-  const resA = await request(app).get(
-    `/api/bookings/checkout-sessions/${a.session.checkoutId}/status`
+  const resA = await withToken(
+    request(app).get(`/api/bookings/checkout-sessions/${a.session.checkoutId}/status`),
+    a.recoveryToken
   );
   assert.equal(resA.status, 200);
   assert.equal(resA.body.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.FINALIZING);
-  assert.notEqual(resA.body.bookingId, String(bookingB._id));
+  assert.equal(resA.body.bookingId, undefined);
+  assert.equal(resA.body.bookingReference, undefined);
 
-  const resB = await request(app).get(
-    `/api/bookings/checkout-sessions/${b.session.checkoutId}/status`
+  const resB = await withToken(
+    request(app).get(`/api/bookings/checkout-sessions/${b.session.checkoutId}/status`),
+    b.recoveryToken
   );
-  assert.equal(resB.body.bookingId, String(bookingB._id));
+  assert.equal(resB.status, 200);
+  assert.equal(resB.body.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.CONFIRMED);
+  assert.equal(resB.body.bookingId, undefined);
+  assert.equal(resB.body.bookingReference, undefined);
+
+  const cross = await withToken(
+    request(app).get(`/api/bookings/checkout-sessions/${b.session.checkoutId}/status`),
+    a.recoveryToken
+  );
+  assert.equal(cross.status, 404);
+  assert.equal(cross.body.code, 'CHECKOUT_SESSION_NOT_FOUND');
 });
 
 test('3) Paid session without Booking returns finalizing', async () => {
   const cabin = await createCabin();
-  const { session } = await seedSession({ cabin, paymentStatus: 'paid' });
-  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId);
+  const { session, recoveryToken } = await seedSession({ cabin, paymentStatus: 'paid' });
+  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken });
   assert.equal(status.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.FINALIZING);
   assert.equal(status.paymentReceived, true);
   assert.equal(status.canRetryPayment, false);
-  assert.equal(status.bookingId, null);
+  assert.equal(status.bookingId, undefined);
 });
 
 test('4) Booking linked by checkoutId returns confirmed', async () => {
   const cabin = await createCabin();
-  const { session, paymentIntentId } = await seedSession({ cabin, paymentStatus: 'paid' });
+  const { session, paymentIntentId, recoveryToken } = await seedSession({ cabin, paymentStatus: 'paid' });
   const booking = await Booking.create({
     checkIn: normalizeDateToSofiaDayStart('2030-11-10'),
     checkOut: normalizeDateToSofiaDayStart('2030-11-12'),
@@ -232,15 +253,15 @@ test('4) Booking linked by checkoutId returns confirmed', async () => {
     },
     cabinId: cabin._id
   });
-  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId);
+  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken });
   assert.equal(status.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.CONFIRMED);
-  assert.equal(status.bookingId, String(booking._id));
-  assert.ok(status.bookingReference);
+  assert.equal(status.bookingId, undefined);
+  assert.equal(status.bookingReference, undefined);
 });
 
 test('5) Booking linked by paymentIntentId returns confirmed', async () => {
   const cabin = await createCabin();
-  const { session, paymentIntentId } = await seedSession({ cabin, paymentStatus: 'paid' });
+  const { session, paymentIntentId, recoveryToken } = await seedSession({ cabin, paymentStatus: 'paid' });
   const booking = await Booking.create({
     checkIn: normalizeDateToSofiaDayStart('2030-11-10'),
     checkOut: normalizeDateToSofiaDayStart('2030-11-12'),
@@ -270,22 +291,22 @@ test('5) Booking linked by paymentIntentId returns confirmed', async () => {
     },
     cabinId: cabin._id
   });
-  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId);
+  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken });
   assert.equal(status.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.CONFIRMED);
-  assert.equal(status.bookingId, String(booking._id));
+  assert.equal(status.bookingId, undefined);
 });
 
 test('6) Unknown payment delay returns checking_payment, not payment_failed', async () => {
   const cabin = await createCabin();
-  const { session } = await seedSession({ cabin, paymentStatus: 'unpaid' });
-  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId);
+  const { session, recoveryToken } = await seedSession({ cabin, paymentStatus: 'unpaid' });
+  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken });
   assert.equal(status.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.CHECKING_PAYMENT);
   assert.equal(status.canRetryPayment, false);
 });
 
 test('7) Permanent safe review state returns needs_review', async () => {
   const cabin = await createCabin();
-  const { session, paymentIntentId } = await seedSession({
+  const { session, paymentIntentId, recoveryToken } = await seedSession({
     cabin,
     paymentStatus: 'paid',
     finalizeStatus: FINALIZE_STATUS.NEEDS_REVIEW
@@ -299,7 +320,7 @@ test('7) Permanent safe review state returns needs_review', async () => {
     source: 'webhook',
     metadata: { checkoutId: session.checkoutId }
   });
-  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId);
+  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken });
   assert.equal(status.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.NEEDS_REVIEW);
   assert.equal(status.paymentReceived, true);
   assert.equal(status.canRetryPayment, false);
@@ -307,9 +328,9 @@ test('7) Permanent safe review state returns needs_review', async () => {
 
 test('8) Definitive failed payment returns payment_failed', async () => {
   const cabin = await createCabin();
-  const { session, paymentIntentId } = await seedSession({
+  const { session, paymentIntentId, recoveryToken } = await seedSession({
     cabin,
-    paymentStatus: 'failed'
+    paymentStatus: 'failed',
   });
   await Payment.create({
     provider: 'stripe',
@@ -320,25 +341,25 @@ test('8) Definitive failed payment returns payment_failed', async () => {
     source: 'webhook',
     metadata: { checkoutId: session.checkoutId }
   });
-  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId);
+  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken });
   assert.equal(status.status, PUBLIC_CHECKOUT_RECOVERY_STATUSES.PAYMENT_FAILED);
   assert.equal(status.canRetryPayment, true);
 });
 
 test('9) Succeeded/captured payment can never return canRetryPayment=true', async () => {
   const cabin = await createCabin();
-  const { session } = await seedSession({ cabin, paymentStatus: 'paid' });
-  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId);
+  const { session, recoveryToken } = await seedSession({ cabin, paymentStatus: 'paid' });
+  const status = await getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken });
   assert.equal(status.paymentReceived, true);
   assert.equal(status.canRetryPayment, false);
 });
 
 test('10) Response contains no PII, client_secret or raw Stripe object', async () => {
   const cabin = await createCabin();
-  const { session } = await seedSession({ cabin, paymentStatus: 'paid' });
-  const res = await request(app).get(
+  const { session, recoveryToken } = await seedSession({ cabin, paymentStatus: 'paid' });
+  const res = await withToken(request(app).get(
     `/api/bookings/checkout-sessions/${session.checkoutId}/status`
-  );
+  ), recoveryToken);
   const text = JSON.stringify(res.body);
   assert.doesNotMatch(text, /batch9@example\.com/);
   assert.doesNotMatch(text, /client_secret/i);
@@ -349,10 +370,10 @@ test('10) Response contains no PII, client_secret or raw Stripe object', async (
 
 test('11) Status endpoint performs no Booking creation or payment mutation', async () => {
   const cabin = await createCabin();
-  const { session } = await seedSession({ cabin, paymentStatus: 'paid' });
+  const { session, recoveryToken } = await seedSession({ cabin, paymentStatus: 'paid' });
   const beforeBookings = await Booking.countDocuments({});
   const beforeSessions = await CheckoutSession.findOne({ checkoutId: session.checkoutId }).lean();
-  await request(app).get(`/api/bookings/checkout-sessions/${session.checkoutId}/status`);
+  await withToken(request(app).get(`/api/bookings/checkout-sessions/${session.checkoutId}/status`), recoveryToken);
   assert.equal(await Booking.countDocuments({}), beforeBookings);
   const after = await CheckoutSession.findOne({ checkoutId: session.checkoutId }).lean();
   assert.equal(String(after.paymentStatus), String(beforeSessions.paymentStatus));
@@ -367,7 +388,7 @@ test('11) Status endpoint performs no Booking creation or payment mutation', asy
 
 test('12) Gift-voucher/location flows are not incorrectly treated as accommodation recovery', async () => {
   const cabin = await createCabin();
-  const { session, paymentIntentId } = await seedSession({ cabin, paymentStatus: 'paid' });
+  const { session, paymentIntentId, recoveryToken } = await seedSession({ cabin, paymentStatus: 'paid' });
   await Payment.create({
     provider: 'stripe',
     providerReference: paymentIntentId,
@@ -378,7 +399,7 @@ test('12) Gift-voucher/location flows are not incorrectly treated as accommodati
     metadata: { type: 'gift_voucher', checkoutId: session.checkoutId }
   });
   await assert.rejects(
-    () => getPublicCheckoutRecoveryStatus(session.checkoutId),
+    () => getPublicCheckoutRecoveryStatus(session.checkoutId, { recoveryToken }),
     (err) => err.code === 'NOT_ACCOMMODATION_CHECKOUT'
   );
 });

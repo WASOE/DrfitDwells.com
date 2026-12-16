@@ -10,14 +10,14 @@ const serverContract = {
   finalizeIntentPersist: true,
   finalizeIntentRequiredForPi: true,
   requiresFinalizeIntentPayload: true,
-  paymentContractVersion: 'checkout-payment-v2-finalize-1'
+  paymentContractVersion: 'checkout-payment-v2-recovery-2'
 };
 
 const alignedClient = {
   checkoutSessionV2: true,
   finalizeIntentPersist: true,
   finalizeIntentRequiredForPi: true,
-  paymentContractVersion: 'checkout-payment-v2-finalize-1'
+  paymentContractVersion: 'checkout-payment-v2-recovery-2'
 };
 
 describe('checkout capability handshake', () => {
@@ -58,7 +58,7 @@ describe('checkout capability handshake', () => {
       checkoutSessionV2: false,
       finalizeIntentPersist: false,
       finalizeIntentRequiredForPi: false,
-      paymentContractVersion: 'checkout-payment-v2-finalize-1'
+      paymentContractVersion: 'checkout-payment-v2-recovery-2'
     });
     expect(legacy.reason).toBe('stale_client_missing_finalize_support');
     expect(legacy.shouldReload).toBe(true);

@@ -613,7 +613,7 @@ test('HTTP gates are GET-only, validate DB health and require existing Ops auth'
       body = {
         success: true,
         contractVersion: 2,
-        paymentContractVersion: 'checkout-payment-v2-finalize-1',
+        paymentContractVersion: 'checkout-payment-v2-recovery-2',
         checkoutSessionV2: true,
         finalizeIntentPersist: true,
         finalizeIntentRequiredForPi: true,
@@ -645,7 +645,7 @@ test('HTTP capabilities gate refuses missing finalize flags', async () => {
       body = {
         success: true,
         contractVersion: 2,
-        paymentContractVersion: 'checkout-payment-v2-finalize-1',
+        paymentContractVersion: 'checkout-payment-v2-recovery-2',
         checkoutSessionV2: true,
         finalizeIntentPersist: false,
         finalizeIntentRequiredForPi: true,

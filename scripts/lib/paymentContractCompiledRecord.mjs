@@ -6,7 +6,7 @@
  * not count, even when they contain the same tokens.
  */
 
-export const EXPECTED_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-finalize-1';
+export const EXPECTED_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-recovery-2';
 
 const RECORD_KEYS = [
   'paymentContractVersion',

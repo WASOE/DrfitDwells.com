@@ -35,7 +35,7 @@ function compiledReturn(record) {
 }
 
 const alignedRecord = {
-  paymentContractVersion: 'checkout-payment-v2-finalize-1',
+  paymentContractVersion: 'checkout-payment-v2-recovery-2',
   checkoutSessionV2: true,
   finalizeIntentPersist: true,
   finalizeIntentRequiredForPi: true,
@@ -46,7 +46,7 @@ test('stale September-style bundle with production flags enabled fails and write
   const distDir = writeFixture(`
     function on(e){return!1}
     function ts(){return on()}
-    "checkout-payment-v2-finalize-1"
+    "checkout-payment-v2-recovery-2"
     ${MARKERS}
   `);
   const manifestPath = path.join(distDir, 'release-manifest.json');
@@ -64,7 +64,7 @@ test('compatible compiled bundle and aligned flags pass and the manifest copies 
   assert.equal(result.ok, true, result.errors.join('\n'));
   const written = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assert.equal(written.ok, true);
-  assert.equal(written.paymentContractVersion, 'checkout-payment-v2-finalize-1');
+  assert.equal(written.paymentContractVersion, 'checkout-payment-v2-recovery-2');
   assert.equal(written.checkoutSessionV2, true);
   assert.equal(written.finalizeIntentPersist, true);
   assert.equal(written.finalizeIntentRequiredForPi, true);
@@ -82,7 +82,7 @@ test('contract strings and a stringified true record do not override incompatibl
   });
   const distDir = writeFixture(`
     const decoy = ${quotedTrue};
-    /* checkout-payment-v2-finalize-1 checkoutSessionV2 finalizeIntentPersist */
+    /* checkout-payment-v2-recovery-2 checkoutSessionV2 finalizeIntentPersist */
     ${incompatible}
     ${MARKERS}
   `);
@@ -110,7 +110,7 @@ test('missing or incorrect contract version fails', () => {
   assert.match(wrong.errors.join('\n'), /checkout-payment-v1/);
 
   const missingVersion = writeFixture(`
-    const label = "checkout-payment-v2-finalize-1";
+    const label = "checkout-payment-v2-recovery-2";
     function readPaymentContractCompiled(){return{checkoutSessionV2:!0,finalizeIntentPersist:!0,finalizeIntentRequiredForPi:!0,frontendRelease:"frontend-2026-10-28"}}
     ${MARKERS}
   `);
@@ -127,7 +127,7 @@ test('missing or incorrect contract version fails', () => {
 test('an unreferenced asset or a regex literal cannot certify the bundle', () => {
   const distDir = writeFixture(`
     ${MARKERS}
-    var forged = /function xa(){return{paymentContractVersion:"checkout-payment-v2-finalize-1",checkoutSessionV2:!0,finalizeIntentPersist:!0,finalizeIntentRequiredForPi:!0,frontendRelease:"frontend-2026-10-28"}}/;
+    var forged = /function xa(){return{paymentContractVersion:"checkout-payment-v2-recovery-2",checkoutSessionV2:!0,finalizeIntentPersist:!0,finalizeIntentRequiredForPi:!0,frontendRelease:"frontend-2026-10-28"}}/;
   `);
   fs.writeFileSync(
     path.join(distDir, 'assets', 'extra.js'),

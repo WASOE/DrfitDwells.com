@@ -245,6 +245,16 @@ const checkoutSessionSchema = new mongoose.Schema(
       lowercase: true,
       default: null
     },
+    /**
+     * B1 security: SHA-256 hash of the public checkout recovery capability token.
+     * The plaintext token is returned once at session creation and never stored,
+     * logged, or exposed through public state endpoints.
+     */
+    recoveryTokenHash: {
+      type: String,
+      trim: true,
+      default: null
+    },
     quoteSnapshot: {
       type: mongoose.Schema.Types.Mixed,
       default: null

@@ -5,10 +5,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withApache } from './apache-server.mjs';
+import { startStripeMockServer } from './stripe-mock-local.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const evidencePath = path.join(repoRoot, 'staging-evidence.json');
@@ -55,71 +55,11 @@ async function waitForHttp(url, label) {
   throw new Error(`${label} did not become ready (${last}).`);
 }
 
-async function stripeMockAnswers() {
-  try {
-    const response = await fetch(STRIPE_API_BASE, { signal: AbortSignal.timeout(2000) });
-    return response.status < 500;
-  } catch {
-    return false;
-  }
-}
-
-function startStripeMockBinary() {
-  phase('falling back to the stripe-mock binary');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-stripe-mock-'));
-  const download = spawnSync('gh', [
-    'release', 'download', '--repo', 'stripe/stripe-mock',
-    '--pattern', '*linux_amd64.tar.gz', '--dir', dir, '--clobber'
-  ], { stdio: 'ignore' });
-  if (download.status !== 0) {
-    throw new Error(`stripe-mock binary could not be downloaded (gh status ${download.status}).`);
-  }
-  const archive = fs.readdirSync(dir).find((entry) => entry.endsWith('.tar.gz'));
-  spawnSync('tar', ['-xzf', archive], { cwd: dir });
-  const binary = path.join(dir, 'stripe-mock');
-  const child = spawn(binary, ['-http-port', '12111'], { stdio: 'ignore' });
-  child.on('error', (error) => phase(`stripe-mock binary error ${error.code || error.message}`));
-  return () => child.kill('SIGTERM');
-}
-
 async function startStripeMock() {
-  const name = `dd-stripe-mock-${process.pid}`;
-  phase('docker run stripe-mock');
-  let docker = { status: 1, signal: null };
-  try {
-    // Ignore stdio. Inheriting it lets docker close this process's stdin on
-    // detach, and capturing the pull log overflows spawnSync and aborts it.
-    docker = spawnSync('docker', [
-      'run', '--rm', '-d', '--name', name,
-      '-p', '127.0.0.1:12111:12111',
-      'stripe/stripe-mock'
-    ], { stdio: 'ignore' });
-  } catch (error) {
-    phase(`docker spawn failed ${error.code || error.message}`);
-  }
-  phase(`docker status=${docker.status} signal=${docker.signal || 'none'}`);
-  if (docker.status === 0) {
-    const inspect = spawnSync('docker', ['inspect', '-f', '{{.State.Status}}', name], {
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024
-    });
-    const state = (inspect.stdout || '').trim();
-    phase(`stripe-mock state=${state || 'unknown'}`);
-    if (state === 'running') {
-      const stop = () => spawnSync('docker', ['rm', '-f', name], { stdio: 'ignore' });
-      for (let attempt = 1; attempt <= 40; attempt += 1) {
-        if (await stripeMockAnswers()) {
-          phase('stripe-mock answered on 127.0.0.1:12111');
-          return stop;
-        }
-        phase(`stripe-mock not answering (${attempt})`);
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
-      phase('docker stripe-mock never answered; removing it');
-      stop();
-    }
-  }
-  return startStripeMockBinary();
+  phase('starting loopback Stripe test-mode double');
+  const server = await startStripeMockServer({ port: 12111 });
+  phase('loopback Stripe test-mode double ready on 127.0.0.1:12111');
+  return () => server.close();
 }
 
 function stagingEnv(apiPort) {
@@ -135,7 +75,7 @@ function stagingEnv(apiPort) {
     MONGO_URI: MONGO_URI,
     STRIPE_SECRET_KEY,
     STRIPE_API_BASE,
-    STRIPE_WEBHOOK_SECRET: '',
+    STRIPE_WEBHOOK_SECRET: 'whsec_ci_staging_local_test',
     SMTP_HOST: '',
     SMTP_URL: '',
     EMAIL_DELIVERY_REQUIRED: '0',
@@ -147,6 +87,7 @@ function stagingEnv(apiPort) {
     CHECKOUT_SESSION_V2: '1',
     FINALIZE_INTENT_PERSIST: '1',
     FINALIZE_INTENT_REQUIRED_FOR_PI: '1',
+    FINALIZE_SIDE_EFFECTS: '0',
     VITE_FRONTEND_RELEASE: sha,
     APP_RELEASE: sha,
     CI_STAGING_RUN_ID: runId,
@@ -161,6 +102,28 @@ function runNode(script, env) {
   }
 }
 
+function runPlaywright(args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn('npx', args, {
+      cwd: opts.cwd || repoRoot,
+      env: opts.env || process.env,
+      stdio: 'inherit'
+    });
+    child.on('error', (error) => {
+      console.error(`[ci-staging] playwright spawn failed: ${error.message}`);
+      resolve(1);
+    });
+    child.on('exit', (code, signal) => {
+      if (signal) {
+        console.error(`[ci-staging] playwright terminated by signal ${signal}`);
+        resolve(1);
+      } else {
+        resolve(code == null ? 1 : code);
+      }
+    });
+  });
+}
+
 async function run() {
   fs.writeFileSync(phasePath, '');
   phase(`starting node ${process.version}`);
@@ -169,9 +132,8 @@ async function run() {
     throw new Error('client/dist is missing. Build the exact release before ci-staging.');
   }
   fs.rmSync(evidencePath, { force: true });
-  phase('starting stripe-mock');
   const stopMock = await startStripeMock();
-  phase('stripe-mock launched');
+  phase('stripe test-mode double launched');
   phase('opening a free port');
   let server = null;
   let serverLog = '';
@@ -189,13 +151,15 @@ async function run() {
     await waitForHttp(`http://127.0.0.1:${apiPort}/api/health`, 'API');
     phase('api ready');
     const code = await withApache(dist, async ({ httpsPort }) => {
-      const result = spawnSync('npx', [
+      // Run Playwright asynchronously: the loopback Stripe test-mode double lives
+      // in this process, and spawnSync would block the event loop and stall its
+      // responses while the browser suite is running.
+      const result = await runPlaywright([
         'playwright', 'test',
         'tests/e2e/release-safety/staging-booking.integration.spec.js',
         '--project=release-safety-staging'
       ], {
         cwd: repoRoot,
-        stdio: 'inherit',
         env: {
           ...env,
           RELEASE_STAGING_BASE_URL: `https://127.0.0.1:${httpsPort}`,
@@ -205,7 +169,7 @@ async function run() {
           CI: '1'
         }
       });
-      if (result.status !== 0) return result.status || 1;
+      if (result !== 0) return result || 1;
       return 0;
     }, { apiPort });
     if (code !== 0) throw new Error(`Staging booking tests failed with exit ${code}.`);

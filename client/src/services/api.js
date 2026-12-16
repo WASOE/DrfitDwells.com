@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { getFunnelIdentityPayload } from '../tracking/funnel';
+import { getStoredCheckoutRecoveryToken } from '../utils/checkoutSessionV2Storage';
 
 const api = axios.create({
   baseURL: '/api',
@@ -24,6 +25,15 @@ api.interceptors.request.use(
       const token = localStorage.getItem('adminToken');
       if (token) {
         config.headers.Authorization = `Bearer ${token}`;
+      }
+    }
+    if (
+      u.startsWith('/bookings/checkout-sessions/') ||
+      u.startsWith('/bookings/create-payment-intent')
+    ) {
+      const recoveryToken = getStoredCheckoutRecoveryToken();
+      if (recoveryToken) {
+        config.headers['X-Checkout-Recovery-Token'] = recoveryToken;
       }
     }
     return config;
@@ -90,6 +100,11 @@ export const bookingAPI = {
   quote: (data) => api.post('/bookings/quote', { ...data, ...getFunnelIdentityPayload() }),
   createPaymentIntent: (data) => api.post('/bookings/create-payment-intent', data),
   getCheckoutCapabilities: () => api.get('/bookings/checkout-capabilities'),
+  claimLegacyCheckoutRecoveryToken: (checkoutId, paymentIntentId) =>
+    api.post(
+      `/bookings/checkout-sessions/${encodeURIComponent(String(checkoutId ?? '').trim())}/recovery-token`,
+      { paymentIntentId: String(paymentIntentId ?? '').trim() }
+    ),
   persistFinalizeIntent: (checkoutId, data) =>
     api.put(
       `/bookings/checkout-sessions/${encodeURIComponent(String(checkoutId ?? '').trim())}/finalize-intent`,
@@ -119,8 +134,6 @@ export const bookingAPI = {
       checkoutId: res.data?.checkoutId ?? id,
       status: res.data?.status ?? null,
       paymentReceived: res.data?.paymentReceived === true,
-      bookingId: res.data?.bookingId ?? null,
-      bookingReference: res.data?.bookingReference ?? null,
       updatedAt: res.data?.updatedAt ?? null,
       canRetryPayment: res.data?.canRetryPayment === true
     };

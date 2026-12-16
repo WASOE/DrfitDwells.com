@@ -10,7 +10,10 @@ const {
   getCheckoutSessionState,
   loadSessionOrThrow,
   assertSessionUsable,
-  CHECKOUT_SESSION_ERROR_CODES
+  CHECKOUT_SESSION_ERROR_CODES,
+  getRecoveryTokenFromRequest,
+  verifyCheckoutRecoveryToken,
+  takeIssuedRecoveryToken
 } = require('../services/checkout/checkoutSessionService');
 const { isCheckoutSessionError, CheckoutSessionError } = require('../services/checkout/checkoutSessionErrors');
 const {
@@ -102,6 +105,14 @@ function mapCheckoutSessionErrorToHttp(err) {
   // Always surface checkoutId when the server already minted a session for this attempt.
   if (!safeDetails.checkoutId && err?.details?.checkoutId) {
     safeDetails.checkoutId = err.details.checkoutId;
+  }
+  // If session creation succeeded but later preparation failed before the
+  // normal success DTO was built, release the one-time recovery token here so
+  // the client can continue with the server-issued checkoutId instead of
+  // being locked out by its own capability token.
+  if (safeDetails.checkoutId && safeDetails.recoveryToken == null) {
+    const issuedToken = takeIssuedRecoveryToken(safeDetails.checkoutId);
+    if (issuedToken) safeDetails.recoveryToken = issuedToken;
   }
 
   const correlationId = mintPaymentPrepCorrelationId();
@@ -280,8 +291,28 @@ function formatV2CreatePaymentIntentResponse(dto) {
     voucherRedemptionId: dto.voucherRedemptionId ?? null,
     idempotentReplay: Boolean(dto.idempotentReplay),
     noPaymentRequired: Boolean(dto.noPaymentRequired),
+    recoveryToken: dto.recoveryToken || null,
     splitPaymentOffer: dto.splitPaymentOffer || null
   };
+}
+
+async function assertPublicCheckoutSessionAccess(req, checkoutId) {
+  const normalized = typeof checkoutId === 'string' ? checkoutId.trim() : '';
+  if (!normalized) {
+    throw new CheckoutSessionError(
+      CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+      'Checkout session not found'
+    );
+  }
+  const session = await loadSessionOrThrow(normalized);
+  const token = getRecoveryTokenFromRequest(req);
+  if (!verifyCheckoutRecoveryToken(session, token)) {
+    throw new CheckoutSessionError(
+      CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+      'Checkout session not found'
+    );
+  }
+  return session;
 }
 
 /**
@@ -498,16 +529,38 @@ async function handleCreatePaymentIntentV2(req, stripeClient) {
       ? req.body.checkoutId.trim()
       : null;
 
+  // Existing public checkout sessions require the recovery capability token.
+  // New sessions omit checkoutId and are server-issued with a fresh token.
+  if (checkoutId) {
+    await assertPublicCheckoutSessionAccess(req, checkoutId);
+  }
+
   const { buildRequestMetaFromReq } = require('../services/checkout/finalizeIntentService');
-  const dto = await ensureCanonicalPaymentIntentFn({
-    checkoutId,
-    input: {
-      ...(req.body || {}),
-      __requestMeta: buildRequestMetaFromReq(req)
-    },
-    quote: buildEnsureQuoteFromPublicResult(quoteResult),
-    stripe: stripeClient
-  });
+  let dto;
+  try {
+    dto = await ensureCanonicalPaymentIntentFn({
+      checkoutId,
+      input: {
+        ...(req.body || {}),
+        __requestMeta: buildRequestMetaFromReq(req)
+      },
+      quote: buildEnsureQuoteFromPublicResult(quoteResult),
+      stripe: stripeClient
+    });
+  } catch (err) {
+    const failedCheckoutId =
+      err?.checkoutId ||
+      err?.details?.checkoutId ||
+      null;
+    if (failedCheckoutId && err && typeof err === 'object') {
+      err.details = {
+        ...(err.details && typeof err.details === 'object' ? err.details : {}),
+        checkoutId: String(failedCheckoutId)
+      };
+      if (!err.checkoutId) err.checkoutId = String(failedCheckoutId);
+    }
+    throw err;
+  }
 
   try {
     const {
@@ -651,6 +704,7 @@ module.exports = {
   validateV2QuoteAmountsBeforeEnsure,
   cardPaymentRequiredFromQuote,
   handleGetCheckoutSession,
+  assertPublicCheckoutSessionAccess,
   getCheckoutPaymentCapabilities,
   handleCreatePaymentIntentV2,
   handlePersistFinalizeIntent,

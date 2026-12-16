@@ -7,7 +7,7 @@
  * not contact Stripe or the database.
  */
 
-export const PRODUCTION_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-finalize-1';
+export const PRODUCTION_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-recovery-2';
 
 export const PRODUCTION_PAYMENT_CONTRACT = Object.freeze({
   version: PRODUCTION_PAYMENT_CONTRACT_VERSION,

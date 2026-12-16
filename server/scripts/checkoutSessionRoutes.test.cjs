@@ -22,6 +22,10 @@ const bookingRoutes = require('../routes/bookingRoutes');
 const bookingQuoteService = require('../services/bookingQuoteService');
 const checkoutSessionRouteAdapter = require('../routes/checkoutSessionRouteAdapter');
 const { ensureCanonicalPaymentIntent } = require('../services/checkout/checkoutCanonicalPaymentIntentService');
+const {
+  hashCheckoutRecoveryToken
+} = require('../services/checkout/checkoutSessionService');
+const TEST_RECOVERY_TOKEN = 'route_test_recovery_token_0123456789abcdef';
 const { CheckoutSessionError, CHECKOUT_SESSION_ERROR_CODES } = require('../services/checkout/checkoutSessionErrors');
 const { seedDefaultCancellationPolicies } = require('./testHelpers/cancellationPolicyFixture.cjs');
 
@@ -67,11 +71,16 @@ async function createCabin() {
   });
 }
 
-function postPaymentIntent(agent, body, ipSuffix = 1) {
-  return agent
+function postPaymentIntent(agent, body, ipSuffix = 1, recoveryToken = null) {
+  let req = agent
     .post('/api/bookings/create-payment-intent')
-    .set('X-Forwarded-For', `10.88.0.${ipSuffix}`)
-    .send(body);
+    .set('X-Forwarded-For', `10.88.0.${ipSuffix}`);
+  if (recoveryToken) req = req.set('X-Checkout-Recovery-Token', recoveryToken);
+  return req.send(body);
+}
+
+function withRecoveryToken(req, token = TEST_RECOVERY_TOKEN) {
+  return req.set('X-Checkout-Recovery-Token', token);
 }
 
 function createMockStripeWithCreateSpy() {
@@ -106,6 +115,8 @@ async function seedV2Session(overrides = {}) {
     flowVersion: 'v2',
     status: overrides.status || 'payment_required',
     paymentStatus: overrides.paymentStatus || 'unpaid',
+    recoveryTokenHash:
+      overrides.recoveryTokenHash || hashCheckoutRecoveryToken(TEST_RECOVERY_TOKEN),
     stayFingerprint: 'fp_stay_route_1',
     replayFingerprint: 'fp_replay_route_1',
     quoteSnapshotHash: 'hash_route_1',
@@ -286,7 +297,8 @@ test('existing V2 checkoutId uses V2 even when CHECKOUT_SESSION_V2 is off', asyn
       adults: 2,
       checkoutId
     },
-    3
+    3,
+    TEST_RECOVERY_TOKEN
   );
 
   assert.equal(res.status, 200);
@@ -303,7 +315,9 @@ test('GET checkout session returns safe DTO without secrets', async () => {
     giftVoucherAppliedCents: 5000
   });
 
-  const res = await request(app).get(`/api/bookings/checkout-sessions/${checkoutId}`);
+  const res = await withRecoveryToken(
+    request(app).get(`/api/bookings/checkout-sessions/${checkoutId}`)
+  );
   assert.equal(res.status, 200);
   assert.equal(res.body.success, true);
   const dto = res.body.checkoutSession;
@@ -398,7 +412,9 @@ test('typed CheckoutSessionError maps to expected HTTP code and body', async () 
     expiresAt: new Date(Date.now() - 60 * 1000)
   });
 
-  const res = await request(app).get(`/api/bookings/checkout-sessions/${checkoutId}`);
+  const res = await withRecoveryToken(
+    request(app).get(`/api/bookings/checkout-sessions/${checkoutId}`)
+  );
   assert.equal(res.status, 410);
   assert.equal(res.body.success, false);
   assert.equal(res.body.code, CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_EXPIRED);
