@@ -38,7 +38,7 @@ function fixture(t, commit = COMMIT) {
   fs.writeFileSync(path.join(root, 'assets', 'app.js'), `
     const stripeKey = "${KEY}";
     const markers = ["guestInfo", "legalAcceptance", "acceptedTermsAndCancellation"];
-    function contract(){return {paymentContractVersion:"checkout-payment-v2-finalize-1",
+    function contract(){return {paymentContractVersion:"checkout-payment-v2-recovery-2",
       checkoutSessionV2:true,finalizeIntentPersist:true,finalizeIntentRequiredForPi:true,
       frontendRelease:"${commit}"}}
   `);

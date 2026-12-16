@@ -365,6 +365,34 @@ async function computeQuoteFromEntity(
   resolvedRatePlan = null,
   deps = {}
 ) {
+  // P1 B1: every accommodation quote must use the same authoritative seasonal
+  // RatePlan resolution as the public quote. Legacy/preview callers that do
+  // not pass resolvedRatePlan previously fell back to base nightly pricing,
+  // producing a different total from the persisted checkout quote.
+  let effectiveRatePlan = resolvedRatePlan;
+  if (!deps.seasonalPlanResolved && effectiveRatePlan == null) {
+    const accommodationKey =
+      entity && entity.slug != null ? String(entity.slug).trim().toLowerCase() : '';
+    if (accommodationKey) {
+      const loadActiveSeasonalRatePlans =
+        deps.loadActiveSeasonalRatePlans || defaultLoadActiveSeasonalRatePlans;
+      const seasonal = await resolveSeasonalRatePlanForQuote({
+        checkInDate,
+        checkOutDate,
+        accommodationKey,
+        loadActiveSeasonalRatePlans
+      });
+      if (!seasonal.ok) {
+        const err = new Error(seasonal.message || 'Seasonal rate plan resolution failed');
+        err.code = seasonal.code || 'RATE_PLAN_RESOLUTION_FAILED';
+        err.status = seasonal.status || 400;
+        err.details = seasonal.details;
+        throw err;
+      }
+      effectiveRatePlan = seasonal.resolved;
+    }
+  }
+
   const extrasBreakdown = pricingService.calculateCabinPriceBreakdown(
     entity,
     checkInDate,
@@ -376,20 +404,20 @@ async function computeQuoteFromEntity(
   );
 
   let nightlyRateOverrides = [];
-  if (resolvedRatePlan && ['nightly_per_unit', 'nightly_base_plus_extra_guest'].includes(
-    resolvedRatePlan.pricing?.pricingMethod
+  if (effectiveRatePlan && ['nightly_per_unit', 'nightly_base_plus_extra_guest'].includes(
+    effectiveRatePlan.pricing?.pricingMethod
   )) {
     const mongoose = require('mongoose');
     const loadOverrides = deps.loadNightlyRateOverrides ||
       (mongoose.connection.readyState === 1 ? loadNightlyRateOverrides : null);
     if (loadOverrides) {
       nightlyRateOverrides = await loadOverrides({
-        ratePlanCode: resolvedRatePlan.code,
-        ratePlanVersion: resolvedRatePlan.version,
-        entityType: resolvedRatePlan.accommodation?.entityType || 'cabin',
-        accommodationKey: resolvedRatePlan.accommodation?.accommodationKey,
-        checkIn: resolvedRatePlan.dates.checkIn,
-        checkOut: resolvedRatePlan.dates.checkOut
+        ratePlanCode: effectiveRatePlan.code,
+        ratePlanVersion: effectiveRatePlan.version,
+        entityType: effectiveRatePlan.accommodation?.entityType || 'cabin',
+        accommodationKey: effectiveRatePlan.accommodation?.accommodationKey,
+        checkIn: effectiveRatePlan.dates.checkIn,
+        checkOut: effectiveRatePlan.dates.checkOut
       });
     }
   }
@@ -401,14 +429,14 @@ async function computeQuoteFromEntity(
     children,
     experienceKeys,
     opts: { transportMethod, romanticSetup },
-    resolvedRatePlan,
+    resolvedRatePlan: effectiveRatePlan,
     nightlyRateOverrides
   });
 
   const canonical = toCanonicalLodgingBreakdown({
     authoritative,
     extrasBreakdown,
-    resolvedRatePlan
+    resolvedRatePlan: effectiveRatePlan
   });
 
   const applyPromo = deps.applyPromoToBreakdown || promoService.applyPromoToBreakdown.bind(promoService);
@@ -487,7 +515,7 @@ async function buildQuoteForResolvedEntity(
     romanticSetup,
     promoCode,
     seasonal.resolved,
-    deps
+    { ...deps, seasonalPlanResolved: true }
   );
 
   let voucherAppliedCents = 0;

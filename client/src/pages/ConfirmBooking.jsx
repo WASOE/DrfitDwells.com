@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, useNavigate, useLocation, useSearchParams, Link } from 'react-router-dom';
 import { X } from 'lucide-react';
@@ -61,6 +61,7 @@ import CheckoutRecoveryPanel from '../components/booking/CheckoutRecoveryPanel';
 import {
   buildCheckoutSessionV2BoundaryKey,
   clearCheckoutSessionV2Storage,
+  getStoredCheckoutRecoveryToken,
   isSameCheckoutSessionV2Identity,
   readCheckoutSessionV2Storage,
   writeCheckoutSessionV2Storage
@@ -235,12 +236,18 @@ export function validateV2CreatePaymentIntentResponse(data) {
   if (!checkoutId) {
     return { ok: false, error: V2_CHECKOUT_CONFIG_MISMATCH_MESSAGE };
   }
-  return { ok: true, checkoutId };
+  const recoveryToken =
+    typeof data.recoveryToken === 'string' && data.recoveryToken.trim()
+      ? data.recoveryToken.trim()
+      : null;
+  return recoveryToken
+    ? { ok: true, checkoutId, recoveryToken }
+    : { ok: true, checkoutId };
 }
 
 export function buildV2StorageRecordFromPaymentResponse(data, commercialBoundaryKey) {
   const noPaymentRequired = Boolean(data.noPaymentRequired);
-  return {
+  const record = {
     checkoutId: String(data.checkoutId).trim(),
     commercialBoundaryKey,
     quoteSnapshotHash: String(data.quoteSnapshotHash || '').trim(),
@@ -251,6 +258,10 @@ export function buildV2StorageRecordFromPaymentResponse(data, commercialBoundary
     stripeAmountCents: Number(data.stripeAmountCents) || 0,
     noPaymentRequired
   };
+  if (typeof data.recoveryToken === 'string' && data.recoveryToken.trim()) {
+    record.recoveryToken = data.recoveryToken.trim();
+  }
+  return record;
 }
 
 export function shouldBlockCardPaymentPrecheck(
@@ -562,7 +573,8 @@ export function restoreV2SessionFieldsFromStorage(stored) {
       sessionVersion: 1,
       voucherRedemptionId: null,
       stripeAmountCents: 0,
-      noPaymentRequired: false
+      noPaymentRequired: false,
+      recoveryToken: null
     };
   }
   return {
@@ -572,7 +584,8 @@ export function restoreV2SessionFieldsFromStorage(stored) {
     sessionVersion: stored.sessionVersion || 1,
     voucherRedemptionId: stored.voucherRedemptionId,
     stripeAmountCents: stored.stripeAmountCents || 0,
-    noPaymentRequired: Boolean(stored.noPaymentRequired)
+    noPaymentRequired: Boolean(stored.noPaymentRequired),
+    recoveryToken: stored.recoveryToken || null
   };
 }
 
@@ -822,11 +835,17 @@ export function adoptCheckoutIdentityFromError(err, current = {}) {
     null;
   const rawVersion = details.sessionVersion ?? current.sessionVersion ?? null;
   const nextSessionVersion = Number.isFinite(Number(rawVersion)) ? Number(rawVersion) : current.sessionVersion;
-  return {
+  const recoveryToken =
+    typeof details.recoveryToken === 'string' && details.recoveryToken.trim()
+      ? details.recoveryToken.trim()
+      : null;
+  const result = {
     checkoutId: nextCheckoutId,
     sessionVersion: nextSessionVersion,
     adopted: Boolean(nextCheckoutId && nextCheckoutId !== current.checkoutId)
   };
+  if (recoveryToken) result.recoveryToken = recoveryToken;
+  return result;
 }
 
 /** Map FINALIZE_INTENT_INVALID field paths to confirm-booking form element ids. */
@@ -1170,7 +1189,9 @@ const ConfirmBooking = () => {
   const [lockedPromoCode, setLockedPromoCode] = useState(promoSeed);
   const [promoDraft, setPromoDraft] = useState(promoSeed || '');
   const [promoMessage, setPromoMessage] = useState(null);
-  const [checkoutId, setCheckoutId] = useState(() => createCheckoutId());
+  // B1: V2 checkoutId/token are server-issued on first create-payment-intent.
+  // Legacy (non-V2) flow still mints its own id when needed below.
+  const [checkoutId, setCheckoutId] = useState(() => null);
   const [canonicalPaymentIntentId, setCanonicalPaymentIntentId] = useState(null);
   const [quoteSnapshotHash, setQuoteSnapshotHash] = useState('');
   const [sessionVersion, setSessionVersion] = useState(1);
@@ -1191,6 +1212,9 @@ const ConfirmBooking = () => {
   const [paymentElementReady, setPaymentElementReady] = useState(false);
   const [paymentElementLoadError, setPaymentElementLoadError] = useState(null);
   const [stripeSlowHint, setStripeSlowHint] = useState(false);
+  const [legacyRecoveryClaimState, setLegacyRecoveryClaimState] = useState('idle');
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const legacyClaimRef = useRef({ key: null, promise: null });
 
   const handleFormChange = useCallback((field, value) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
@@ -1278,6 +1302,66 @@ const ConfirmBooking = () => {
     checkOut
   }), [bookingEntityType, bookingEntityId, checkIn, checkOut]);
 
+  const claimLegacyRecoveryTokenIfNeeded = useCallback(async () => {
+    if (!checkoutSessionV2Enabled || !checkoutId) return true;
+    if (legacyRecoveryClaimState === 'blocked') return false;
+    if (legacyRecoveryClaimState !== 'needs_claim' && legacyRecoveryClaimState !== 'claiming') {
+      return true;
+    }
+    if (getStoredCheckoutRecoveryToken()) return true;
+    if (!canonicalPaymentIntentId) return true;
+    const key = `${checkoutId}|${canonicalPaymentIntentId}`;
+    if (legacyClaimRef.current.key !== key || !legacyClaimRef.current.promise) {
+      setLegacyRecoveryClaimState('claiming');
+      const promise = (async () => {
+        try {
+          const res = await bookingAPI.claimLegacyCheckoutRecoveryToken(
+            checkoutId,
+            canonicalPaymentIntentId
+          );
+          const token =
+            typeof res?.data?.recoveryToken === 'string' && res.data.recoveryToken.trim()
+              ? res.data.recoveryToken.trim()
+              : '';
+          if (!res?.data?.success || !token) throw new Error('legacy_recovery_claim_failed');
+          writeCheckoutSessionV2Storage({
+            checkoutId,
+            commercialBoundaryKey: checkoutSessionV2BoundaryKey,
+            quoteSnapshotHash: quoteSnapshotHash || '',
+            sessionVersion: sessionVersion || 1,
+            canonicalPaymentIntentId,
+            recoveryToken: token,
+            clientSecretPresent: false,
+            voucherRedemptionId: voucherRedemptionId ?? null,
+            stripeAmountCents: stripeAmountCents || 0,
+            noPaymentRequired: Boolean(noPaymentRequired)
+          });
+          setLegacyRecoveryClaimState('claimed');
+          return true;
+        } catch {
+          setLegacyRecoveryClaimState('blocked');
+          setCheckoutInitError(
+            'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+          );
+          return false;
+        }
+      })();
+      legacyClaimRef.current = { key, promise };
+    }
+    return legacyClaimRef.current.promise;
+  }, [
+    checkoutSessionV2Enabled,
+    checkoutId,
+    canonicalPaymentIntentId,
+    checkoutSessionV2BoundaryKey,
+    quoteSnapshotHash,
+    sessionVersion,
+    voucherRedemptionId,
+    stripeAmountCents,
+    noPaymentRequired,
+    legacyRecoveryClaimState
+  ]);
+
   useEffect(() => {
     try {
       sessionStorage.setItem('dd_payment_flow_active', '1');
@@ -1307,27 +1391,30 @@ const ConfirmBooking = () => {
 
   useEffect(() => {
     if (!checkoutSessionV2Enabled) return;
+    // Wait until the stay entity is resolved. On direct /stays/:slug/confirm
+    // reloads the boundary key is briefly empty while the slug resolves, and
+    // reading storage with an empty entityId would clear a valid saved session.
+    if (!bookingEntityId) return;
     const stored = readCheckoutSessionV2Storage(checkoutSessionV2BoundaryKey);
     const restored = restoreV2SessionFieldsFromStorage(stored);
     if (restored.checkoutId) {
       setCheckoutId(restored.checkoutId);
       setSessionVersion(restored.sessionVersion || 1);
+      if (restored.canonicalPaymentIntentId && !restored.recoveryToken) {
+        // Pre-B1 in-flight session: do not blindly restart a checkout that may
+        // already have a PaymentIntent. Claim a token using the stored PI id.
+        setLegacyRecoveryClaimState('needs_claim');
+      } else if (restored.recoveryToken) {
+        setLegacyRecoveryClaimState('claimed');
+      } else {
+        setLegacyRecoveryClaimState('idle');
+      }
     } else {
-      // Mint a stable V2 identity before the first payment-preparation request.
-      const minted = createCheckoutId();
-      setCheckoutId(minted);
+      // B1: do not mint a client checkoutId. First payment preparation omits
+      // checkoutId; server creates a session + recovery token and returns both.
+      setCheckoutId(null);
       setSessionVersion(1);
-      writeCheckoutSessionV2Storage({
-        commercialBoundaryKey: checkoutSessionV2BoundaryKey,
-        checkoutId: minted,
-        canonicalPaymentIntentId: null,
-        quoteSnapshotHash: '',
-        sessionVersion: 1,
-        voucherRedemptionId: null,
-        stripeAmountCents: 0,
-        noPaymentRequired: false,
-        clientSecretPresent: false
-      });
+      setLegacyRecoveryClaimState('idle');
     }
     setCanonicalPaymentIntentId(restored.canonicalPaymentIntentId);
     setQuoteSnapshotHash(restored.quoteSnapshotHash);
@@ -1339,7 +1426,24 @@ const ConfirmBooking = () => {
       setFullVoucherCoverage(false);
       setVoucherAppliedCents(0);
     }
-  }, [checkoutSessionV2BoundaryKey]);
+  }, [checkoutSessionV2BoundaryKey, bookingEntityId]);
+
+  useEffect(() => {
+    if (!checkoutSessionV2Enabled || !checkoutId) return;
+    if (legacyRecoveryClaimState !== 'needs_claim') return;
+    if (getStoredCheckoutRecoveryToken()) {
+      setLegacyRecoveryClaimState('claimed');
+      return;
+    }
+    if (!canonicalPaymentIntentId) return;
+    void claimLegacyRecoveryTokenIfNeeded();
+  }, [
+    checkoutSessionV2Enabled,
+    checkoutId,
+    canonicalPaymentIntentId,
+    legacyRecoveryClaimState,
+    claimLegacyRecoveryTokenIfNeeded
+  ]);
 
   const checkoutAttemptKey = useMemo(() => buildCheckoutAttemptKey({
     bookingEntityType,
@@ -1599,8 +1703,7 @@ const ConfirmBooking = () => {
 
   const clearV2CheckoutPaymentState = useCallback(() => {
     clearCheckoutSessionV2Storage();
-    const minted = createCheckoutId();
-    setCheckoutId(minted);
+    setCheckoutId(null);
     setCanonicalPaymentIntentId(null);
     setQuoteSnapshotHash('');
     setSessionVersion(1);
@@ -1637,18 +1740,17 @@ const ConfirmBooking = () => {
 
   const finalizeRedirectBooking = useCallback((pending, paymentIntentIdForBooking) => {
     const fd = pending.formData || {};
-    if (checkoutRecoveryUxEnabled) {
-      const cid = String(pending?.checkoutId || checkoutId || '').trim();
-      if (cid) {
-        writeCheckoutRecoveryState(cid, {
-          paymentMayHaveSucceeded: true,
-          startedAt: new Date().toISOString(),
-          guestEmail: fd.email || ''
-        });
-        setPaymentMayHaveSucceeded(true);
-        setRecoveryActive(true);
-        setError(null);
-      }
+    const cid = String(pending?.checkoutId || checkoutId || '').trim();
+    if (cid) {
+      writeCheckoutRecoveryState(cid, {
+        paymentMayHaveSucceeded: true,
+        startedAt: new Date().toISOString(),
+        guestEmail: fd.email || ''
+      });
+      setPaymentMayHaveSucceeded(true);
+      setRecoveryActive(true);
+      setRecoveryConfirmed(false);
+      setError(null);
     }
     const attr = getAttributionPayload();
     const bookingData = buildRedirectBookingPayloadFromPending(pending, paymentIntentIdForBooking, {
@@ -1684,7 +1786,7 @@ const ConfirmBooking = () => {
           if (d.adults != null) refundParams.set('adults', String(d.adults));
           if (d.children != null) refundParams.set('children', String(d.children));
           navigate(`/booking-refund?${refundParams.toString()}`, { replace: true });
-        } else if (checkoutRecoveryUxEnabled) {
+        } else {
           const cid = String(pending?.checkoutId || checkoutId || '').trim();
           if (cid) {
             writeCheckoutRecoveryState(cid, {
@@ -1694,12 +1796,11 @@ const ConfirmBooking = () => {
             });
             setPaymentMayHaveSucceeded(true);
             setRecoveryActive(true);
+            setRecoveryConfirmed(false);
             setError(null);
           } else {
             setError(mapCreateBookingErrorMessage(err, t('confirm.bookingFailed')));
           }
-        } else {
-          setError(mapCreateBookingErrorMessage(err, t('confirm.bookingFailed')));
         }
       })
       .finally(() => setSubmitLoading(false));
@@ -1864,6 +1965,20 @@ const ConfirmBooking = () => {
         );
         return;
       }
+      if (legacyRecoveryClaimState === 'blocked') {
+        setCheckoutInitError(
+          'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+        );
+        return;
+      }
+      if (
+        checkoutId &&
+        !getStoredCheckoutRecoveryToken() &&
+        canonicalPaymentIntentId
+      ) {
+        const claimed = await claimLegacyRecoveryTokenIfNeeded();
+        if (!claimed) return;
+      }
     }
     setCheckoutInitLoading(true);
     setCheckoutInitError(null);
@@ -1997,6 +2112,20 @@ const ConfirmBooking = () => {
             payload.checkoutId = adopted.checkoutId;
             if (adopted.checkoutId !== checkoutId) {
               setCheckoutId(adopted.checkoutId);
+            }
+            if (adopted.recoveryToken) {
+              writeCheckoutSessionV2Storage({
+                checkoutId: adopted.checkoutId,
+                commercialBoundaryKey: checkoutSessionV2BoundaryKey,
+                quoteSnapshotHash: '',
+                sessionVersion: adopted.sessionVersion || 1,
+                canonicalPaymentIntentId: null,
+                recoveryToken: adopted.recoveryToken,
+                clientSecretPresent: false,
+                voucherRedemptionId: null,
+                stripeAmountCents: 0,
+                noPaymentRequired: false
+              });
             }
           }
           if (adopted.sessionVersion != null && Number.isFinite(Number(adopted.sessionVersion))) {
@@ -2138,6 +2267,19 @@ const ConfirmBooking = () => {
         }
         const handling = getV2CheckoutInitErrorHandling(code);
         if (handling.clearAll) {
+          const paymentEvidence = Boolean(
+            paymentMayHaveSucceeded ||
+            recoveryActive ||
+            recoveryConfirmed ||
+            (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('confirm-booking-pending'))
+          );
+          if (paymentEvidence) {
+            setLegacyRecoveryClaimState('blocked');
+            setCheckoutInitError(
+              'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+            );
+            return;
+          }
           clearV2CheckoutPaymentState();
         } else {
           if (handling.clearPaymentIdentity) {
@@ -2186,6 +2328,11 @@ const ConfirmBooking = () => {
     clearV2PaymentIdentityState,
     persistV2StoragePaymentCleared,
     emitCheckoutStartedFunnel,
+    legacyRecoveryClaimState,
+    claimLegacyRecoveryTokenIfNeeded,
+    paymentMayHaveSucceeded,
+    recoveryActive,
+    recoveryConfirmed,
     formData.email,
     formData.firstName,
     formData.lastName,
@@ -2227,8 +2374,13 @@ const ConfirmBooking = () => {
     const code = extractCheckoutApiErrorCode(err);
     const handling = getV2CheckoutInitErrorHandling(code);
     if (handling.clearAll) {
+      const paymentEvidence = Boolean(paymentMayHaveSucceeded || recoveryActive || recoveryConfirmed);
+      if (paymentEvidence) {
+        setLegacyRecoveryClaimState('blocked');
+        return true;
+      }
       clearV2CheckoutPaymentState();
-      return;
+      return false;
     }
     if (handling.clearPaymentIdentity) {
       clearV2PaymentIdentityState();
@@ -2240,17 +2392,21 @@ const ConfirmBooking = () => {
           noPaymentRequired: false
         });
       }
-      return;
+      return false;
     }
     if (handling.clearClientSecret) {
       setClientSecret(null);
     }
+    return false;
   }, [
     checkoutId,
     voucherRedemptionId,
     clearV2CheckoutPaymentState,
     clearV2PaymentIdentityState,
-    persistV2StoragePaymentCleared
+    persistV2StoragePaymentCleared,
+    paymentMayHaveSucceeded,
+    recoveryActive,
+    recoveryConfirmed
   ]);
 
   const resetV2NoPaymentSubmitState = useCallback(() => {
@@ -2270,7 +2426,6 @@ const ConfirmBooking = () => {
   }, [checkoutId, clearV2PaymentIdentityState, persistV2StoragePaymentCleared]);
 
   const enterCheckoutRecovery = useCallback((cid, guestEmail = '') => {
-    if (!checkoutRecoveryUxEnabled) return false;
     const id = String(cid || checkoutId || '').trim();
     if (!id) return false;
     writeCheckoutRecoveryState(id, {
@@ -2280,36 +2435,45 @@ const ConfirmBooking = () => {
     });
     setPaymentMayHaveSucceeded(true);
     setRecoveryActive(true);
+    setRecoveryConfirmed(false);
     setError(null);
     setStripeError(null);
     setSubmitLoading(false);
     return true;
   }, [checkoutId, formData.email]);
 
-  const handleRecoveryConfirmed = useCallback((payload) => {
-    const bid = payload?.bookingId;
-    if (!bid) return;
+  const handleRecoveryConfirmed = useCallback(() => {
     const em =
       (formData.email || '').trim().toLowerCase() ||
-      readCheckoutRecoveryState(checkoutId)?.guestEmail ||
+      (checkoutId ? readCheckoutRecoveryState(checkoutId)?.guestEmail : '') ||
       '';
-    if (em) {
-      try {
-        sessionStorage.setItem(`dd_booking_guest_${bid}`, em);
-      } catch (e) { /* ignore */ }
-    }
-    clearCheckoutRecoveryState(checkoutId);
+    setRecoveryActive(true);
+    setPaymentMayHaveSucceeded(true);
+    setRecoveryConfirmed(true);
+    setSubmitLoading(false);
+    setError(null);
+    if (checkoutId) clearCheckoutRecoveryState(checkoutId);
     clearCheckoutStorageAfterSuccessfulBooking();
-    navigate(`/booking-success/${bid}`, { replace: true, state: { guestEmail: em } });
-  }, [checkoutId, formData.email, navigate]);
+    // Confirmed recovery must not disclose a booking identifier. The guest is
+    // shown a truthful confirmed state and reads details via email/success link.
+    if (em && typeof sessionStorage !== 'undefined') {
+      try {
+        sessionStorage.setItem('dd_checkout_recovery_confirmed_email', em);
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [checkoutId, formData.email]);
 
   const handleRecoveryNeedsReview = useCallback(() => {
     setRecoveryActive(true);
+    setRecoveryConfirmed(false);
     setSubmitLoading(false);
   }, []);
 
   const handleRecoveryPaymentFailed = useCallback((payload) => {
     setRecoveryActive(true);
+    setRecoveryConfirmed(false);
     setPaymentMayHaveSucceeded(false);
     if (payload?.canRetryPayment) {
       setError(t('confirm.paymentFailed'));
@@ -2322,26 +2486,28 @@ const ConfirmBooking = () => {
     networkError: recoveryNetworkError
   } = useCheckoutRecoveryPolling({
     checkoutId,
-    enabled: checkoutRecoveryUxEnabled && (recoveryActive || paymentMayHaveSucceeded) && Boolean(checkoutId),
+    enabled: (recoveryActive || paymentMayHaveSucceeded) && Boolean(checkoutId),
     onConfirmed: handleRecoveryConfirmed,
     onNeedsReview: handleRecoveryNeedsReview,
     onPaymentFailed: handleRecoveryPaymentFailed
   });
 
-  const recoveryPanelPhase = mapStatusToPanelPhase({
-    status: recoveryStatus?.status,
-    delayed: recoveryDelayed
-  });
+  const recoveryPanelPhase = recoveryConfirmed
+    ? 'confirmed'
+    : mapStatusToPanelPhase({
+        status: recoveryStatus?.status,
+        delayed: recoveryDelayed
+      });
 
   const hidePaymentControls = shouldHidePaymentControls({
     flagEnabled: checkoutRecoveryUxEnabled,
     recoveryActive,
     paymentMayHaveSucceeded
   });
-  const recoveryVisible = checkoutRecoveryUxEnabled && hidePaymentControls;
+  const recoveryVisible = hidePaymentControls;
 
   useEffect(() => {
-    if (!checkoutRecoveryUxEnabled || !checkoutId) return;
+    if (!checkoutId) return;
     const stored = readCheckoutRecoveryState(checkoutId);
     if (stored?.paymentMayHaveSucceeded) {
       setPaymentMayHaveSucceeded(true);
@@ -2372,6 +2538,10 @@ const ConfirmBooking = () => {
     });
     const response = await bookingAPI.create(bookingData);
     if (response.data.success) {
+      if (checkoutId) clearCheckoutRecoveryState(checkoutId);
+      setRecoveryActive(false);
+      setPaymentMayHaveSucceeded(false);
+      setRecoveryConfirmed(false);
       clearCheckoutStorageAfterSuccessfulBooking();
       const bookingId = response.data.data?.booking?._id;
       if (bookingId) {
@@ -2535,6 +2705,19 @@ const ConfirmBooking = () => {
         return;
       }
     }
+    if (legacyRecoveryClaimState === 'blocked') {
+      setError(
+        'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+      );
+      return;
+    }
+    const legacyClaimed = await claimLegacyRecoveryTokenIfNeeded();
+    if (!legacyClaimed) {
+      setError(
+        'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+      );
+      return;
+    }
     setSubmitLoading(true);
     setError(null);
     try {
@@ -2549,10 +2732,15 @@ const ConfirmBooking = () => {
       }
       await createBooking(null);
     } catch (err) {
+      let preservedPayment = false;
       if (checkoutSessionV2Enabled) {
-        applyV2CreateBookingErrorState(err);
+        preservedPayment = applyV2CreateBookingErrorState(err) === true;
       }
-      setError(mapCreateBookingErrorMessage(err, t('confirm.bookingFailed')));
+      setError(
+        preservedPayment
+          ? 'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+          : mapCreateBookingErrorMessage(err, t('confirm.bookingFailed'))
+      );
     } finally {
       setSubmitLoading(false);
     }
@@ -2575,7 +2763,9 @@ const ConfirmBooking = () => {
     emitCheckoutStartedFunnel,
     resetV2NoPaymentSubmitState,
     applyV2CreateBookingErrorState,
-    persistFinalizeIntentAndSyncPayment
+    persistFinalizeIntentAndSyncPayment,
+    legacyRecoveryClaimState,
+    claimLegacyRecoveryTokenIfNeeded
   ]);
 
   const handleStripeSubmit = useCallback(async (stripe, elements) => {
@@ -2595,6 +2785,19 @@ const ConfirmBooking = () => {
     }
     if (appliedVoucherCode && !voucherRedemptionId) {
       setError('Please continue to payment first so we can reserve your voucher.');
+      return;
+    }
+    if (legacyRecoveryClaimState === 'blocked') {
+      setError(
+        'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+      );
+      return;
+    }
+    const legacyClaimedForStripe = await claimLegacyRecoveryTokenIfNeeded();
+    if (!legacyClaimedForStripe) {
+      setError(
+        'We could not verify your previous payment session. Please do not make another payment; check your email or contact support.'
+      );
       return;
     }
     setSubmitLoading(true);
@@ -2659,9 +2862,7 @@ const ConfirmBooking = () => {
         return;
       }
       if (paymentIntent?.status === 'succeeded') {
-        if (checkoutRecoveryUxEnabled) {
-          enterCheckoutRecovery(checkoutId, formData.email);
-        }
+        enterCheckoutRecovery(checkoutId, formData.email);
         try {
           await createBooking(paymentIntent.id);
         } catch (bookErr) {
@@ -2732,7 +2933,9 @@ const ConfirmBooking = () => {
     t,
     persistFinalizeIntentAndSyncPayment,
     checkoutId,
-    clientSecret
+    clientSecret,
+    legacyRecoveryClaimState,
+    claimLegacyRecoveryTokenIfNeeded
   ]);
 
   const hasGuestInfo =
@@ -2798,6 +3001,8 @@ const ConfirmBooking = () => {
     checkoutInitLoading ||
     !pricing ||
     precheckDisabled ||
+    legacyRecoveryClaimState === 'claiming' ||
+    legacyRecoveryClaimState === 'blocked' ||
     (paymentChoice === 'split' && (!splitPaymentOffer || !futureChargeConsentAccepted));
 
   const handlePaymentElementReady = useCallback(() => {
@@ -3269,14 +3474,14 @@ const ConfirmBooking = () => {
                 return (
             <div className="mb-6">
               <CheckoutRecoveryPanel
-                phase={recoveryPanelPhase === 'confirmed' ? 'finalizing' : recoveryPanelPhase}
+                phase={recoveryPanelPhase}
                 checkoutId={checkoutId || ''}
                 bookingReference={recoveryStatus?.bookingReference || null}
                 onCheckStatus={async () => {
                   if (!checkoutId) return;
                   try {
                     const result = await bookingAPI.getCheckoutRecoveryStatus(checkoutId);
-                    if (result?.status === 'confirmed' && result.bookingId) {
+                    if (result?.status === 'confirmed') {
                       handleRecoveryConfirmed(result);
                     }
                   } catch (e) {
@@ -3290,6 +3495,7 @@ const ConfirmBooking = () => {
                 onRetryPayment={() => {
                   clearCheckoutRecoveryState(checkoutId);
                   setRecoveryActive(false);
+                  setRecoveryConfirmed(false);
                   setPaymentMayHaveSucceeded(false);
                   setError(null);
                 }}

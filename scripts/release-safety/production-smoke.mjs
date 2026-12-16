@@ -144,7 +144,7 @@ export async function smokeProduction({ origin = 'https://driftdwells.com', toke
       (!expectedApiRelease || x.applicationRelease === expectedApiRelease)],
     ['/api/bookings/config', x => x.success === true],
     ['/api/bookings/checkout-capabilities', x => x.success === true && x.contractVersion === 2 &&
-      x.paymentContractVersion === 'checkout-payment-v2-finalize-1' && x.checkoutSessionV2 === true &&
+      x.paymentContractVersion === 'checkout-payment-v2-recovery-2' && x.checkoutSessionV2 === true &&
       x.finalizeIntentPersist === true && x.finalizeIntentRequiredForPi === true],
     ['/api/ops/session', x => x.success === true && x.data?.authenticated === true],
     ['/api/ops/readiness/summary', x => x.success === true && Boolean(x.data?.readinessByModule)]

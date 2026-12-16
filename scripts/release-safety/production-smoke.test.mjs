@@ -15,7 +15,7 @@ function fake({ broken, redirect } = {}) {
       '/api/health': { status: 'OK', database: 'connected' },
       '/api/bookings/config': { success: true },
       '/api/bookings/checkout-capabilities': { success: true, contractVersion: 2,
-        paymentContractVersion: 'checkout-payment-v2-finalize-1', checkoutSessionV2: true,
+        paymentContractVersion: 'checkout-payment-v2-recovery-2', checkoutSessionV2: true,
         finalizeIntentPersist: true, finalizeIntentRequiredForPi: true },
       '/api/ops/session': { success: true, data: { authenticated: true } },
       '/api/ops/corporate-gift-leads': { success: true, data: { items: [], total: 0 } },

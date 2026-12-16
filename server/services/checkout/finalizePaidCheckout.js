@@ -704,6 +704,48 @@ function assertConfirmBodyMatchesPersisted({ confirmBody, session }) {
     mismatches.push('checkOut');
   }
 
+  // Price-bearing client fields are confirmation hints only; when supplied
+  // they must match the persisted snapshot. They never override snapshot.
+  const bodyTotalPrice = confirmBody.totalPrice;
+  if (bodyTotalPrice != null && confirmBody.totalPrice !== '') {
+    const snapshotTotalEuros = (Number(snapshot.totalValueCents) || 0) / 100;
+    if (!Number.isFinite(Number(bodyTotalPrice)) || Number(bodyTotalPrice) !== snapshotTotalEuros) {
+      mismatches.push('totalPrice');
+    }
+  }
+  const bodySubtotalPrice = confirmBody.subtotalPrice;
+  if (bodySubtotalPrice != null && confirmBody.subtotalPrice !== '') {
+    const snapshotSubtotalEuros = (Number(snapshot.subtotalCents) || 0) / 100;
+    if (!Number.isFinite(Number(bodySubtotalPrice)) || Number(bodySubtotalPrice) !== snapshotSubtotalEuros) {
+      mismatches.push('subtotalPrice');
+    }
+  }
+  const bodyDiscountAmount = confirmBody.discountAmount;
+  if (bodyDiscountAmount != null && confirmBody.discountAmount !== '') {
+    const snapshotDiscountEuros = (Number(snapshot.discountAmountCents) || 0) / 100;
+    if (!Number.isFinite(Number(bodyDiscountAmount)) || Number(bodyDiscountAmount) !== snapshotDiscountEuros) {
+      mismatches.push('discountAmount');
+    }
+  }
+  if (confirmBody.currency != null && confirmBody.currency !== '') {
+    const bodyCurrency = String(confirmBody.currency).trim().toLowerCase();
+    const snapCurrency = String(snapshot.currency || 'eur').trim().toLowerCase();
+    if (bodyCurrency !== snapCurrency) mismatches.push('currency');
+  }
+  if (confirmBody.ratePlan && typeof confirmBody.ratePlan === 'object') {
+    const snapRatePlan = snapshot.ratePlan && typeof snapshot.ratePlan === 'object' ? snapshot.ratePlan : null;
+    if (confirmBody.ratePlan.code != null) {
+      if (!snapRatePlan || String(confirmBody.ratePlan.code) !== String(snapRatePlan.code || '')) {
+        mismatches.push('ratePlan.code');
+      }
+    }
+    if (confirmBody.ratePlan.version != null) {
+      if (!snapRatePlan || Number(confirmBody.ratePlan.version) !== Number(snapRatePlan.version)) {
+        mismatches.push('ratePlan.version');
+      }
+    }
+  }
+
   if (mismatches.length > 0) {
     throw new CheckoutSessionError(
       CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_INVALID,

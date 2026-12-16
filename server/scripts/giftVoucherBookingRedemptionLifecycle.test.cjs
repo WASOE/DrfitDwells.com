@@ -259,10 +259,9 @@ test('€50 voucher -> create-payment-intent charges only residual', async () =>
     }
   });
 
-  const response = await request(app).post('/api/bookings/create-payment-intent').send(withFinalizeDetails({
-    ...bookingQuoteBody(cabin, voucher),
-    checkoutId: 'chk_lifecycle_residual_50'
-  }));
+  const response = await request(app).post('/api/bookings/create-payment-intent').send(withFinalizeDetails(
+    bookingQuoteBody(cabin, voucher)
+  ));
 
   assert.equal(response.status, 200);
   assert.equal(response.body.giftVoucherAppliedCents, 5000);
@@ -302,12 +301,12 @@ test('create-payment-intent creates one hold', async () => {
   setCheckoutSessionV2Flag('1');
   const cabin = await createCabin();
   const voucher = await createPurchasedActiveVoucher(5000);
-  const response = await request(app).post('/api/bookings/create-payment-intent').send(withFinalizeDetails({
-    ...bookingQuoteBody(cabin, voucher),
-    checkoutId: 'chk_lifecycle_one_hold'
-  }));
-  assert.equal(response.status, 200);
-  assert.equal(await GiftVoucherRedemption.countDocuments({ checkoutId: 'chk_lifecycle_one_hold' }), 1);
+  const response = await request(app).post('/api/bookings/create-payment-intent').send(withFinalizeDetails(
+    bookingQuoteBody(cabin, voucher)
+  ));
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.ok(response.body.checkoutId);
+  assert.equal(await GiftVoucherRedemption.countDocuments({ checkoutId: response.body.checkoutId }), 1);
   const reloaded = await GiftVoucher.findById(voucher._id).lean();
   assert.equal(reloaded.balanceRemainingCents, 0);
 });
@@ -316,16 +315,18 @@ test('repeated create-payment-intent for same checkout does not double-hold', as
   setCheckoutSessionV2Flag('1');
   const cabin = await createCabin();
   const voucher = await createPurchasedActiveVoucher(5000);
-  const body = withFinalizeDetails({
-    ...bookingQuoteBody(cabin, voucher),
-    checkoutId: 'chk_lifecycle_idempotent'
-  });
+  const body = withFinalizeDetails(bookingQuoteBody(cabin, voucher));
   const first = await request(app).post('/api/bookings/create-payment-intent').send(body);
-  const second = await request(app).post('/api/bookings/create-payment-intent').send(body);
-  assert.equal(first.status, 200);
-  assert.equal(second.status, 200);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.ok(first.body.checkoutId);
+  assert.ok(first.body.recoveryToken);
+  const second = await request(app)
+    .post('/api/bookings/create-payment-intent')
+    .set('X-Checkout-Recovery-Token', first.body.recoveryToken)
+    .send({ ...body, checkoutId: first.body.checkoutId });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
   assert.equal(first.body.voucherRedemptionId, second.body.voucherRedemptionId);
-  assert.equal(await GiftVoucherRedemption.countDocuments({ checkoutId: 'chk_lifecycle_idempotent' }), 1);
+  assert.equal(await GiftVoucherRedemption.countDocuments({ checkoutId: first.body.checkoutId }), 1);
 });
 
 test('expired hold released before quote', async () => {
@@ -362,11 +363,11 @@ test('expired hold released before new payment-intent reservation', async () => 
   const held = await GiftVoucher.findById(voucher._id).lean();
   assert.equal(held.balanceRemainingCents, 0);
 
-  const response = await request(app).post('/api/bookings/create-payment-intent').send(withFinalizeDetails({
-    ...bookingQuoteBody(cabin, voucher),
-    checkoutId: 'chk_lifecycle_stale_pi_new'
-  }));
-  assert.equal(response.status, 200);
+  const response = await request(app).post('/api/bookings/create-payment-intent').send(withFinalizeDetails(
+    bookingQuoteBody(cabin, voucher)
+  ));
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.notEqual(response.body.checkoutId, 'chk_lifecycle_stale_pi');
   assert.equal(response.body.giftVoucherAppliedCents, 5000);
 });
 

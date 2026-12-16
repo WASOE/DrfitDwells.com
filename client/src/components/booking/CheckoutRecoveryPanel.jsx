@@ -20,8 +20,14 @@ export default function CheckoutRecoveryPanel({
   let body = 'Your payment has been received. We are now confirming your stay.';
   let important = 'Please keep this page open and do not make another payment.';
   let secondary = null;
+  const isConfirmed = phase === 'confirmed';
 
-  if (isDelayed) {
+  if (isConfirmed) {
+    title = 'Your reservation is confirmed';
+    body = 'Your booking is confirmed and your confirmation email is on its way. Please check your email for your booking details.';
+    important = null;
+    secondary = 'You do not need to make another payment.';
+  } else if (isDelayed) {
     title = 'Your payment was received';
     body =
       'Your reservation is taking a little longer than usual to confirm. You do not need to make another payment.';

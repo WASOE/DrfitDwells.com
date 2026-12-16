@@ -3,10 +3,11 @@
  */
 
 export function shouldEnterRecoveryAfterPayment({
-  flagEnabled = false,
   paymentMayHaveSucceeded = false
 } = {}) {
-  return flagEnabled === true && paymentMayHaveSucceeded === true;
+  // Truthful post-payment recovery is a safety requirement, not an optional
+  // feature: once payment may have succeeded we must never show pay-again copy.
+  return paymentMayHaveSucceeded === true;
 }
 
 export function mapStatusToPanelPhase({ status = null, delayed = false } = {}) {
@@ -22,17 +23,14 @@ export function mapStatusToPanelPhase({ status = null, delayed = false } = {}) {
 }
 
 export function shouldHidePaymentControls({
-  flagEnabled = false,
   recoveryActive = false,
   paymentMayHaveSucceeded = false
 } = {}) {
-  if (!flagEnabled) return false;
   return recoveryActive === true || paymentMayHaveSucceeded === true;
 }
 
 export function shouldStartPollingAfterBookingCreateFailure({
-  flagEnabled = false,
   paymentMayHaveSucceeded = false
 } = {}) {
-  return shouldEnterRecoveryAfterPayment({ flagEnabled, paymentMayHaveSucceeded });
+  return shouldEnterRecoveryAfterPayment({ paymentMayHaveSucceeded });
 }

@@ -99,6 +99,7 @@ module.exports = defineConfig({
     {
       name: 'release-safety-staging',
       testMatch: ['**/release-safety/staging-booking.integration.spec.js'],
+      retries: 0,
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 1440, height: 900 },

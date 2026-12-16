@@ -468,7 +468,7 @@ async function checkHttp(port, token, expectedSha = null) {
     ['/api/bookings/config', body => body.success === true],
     ['/api/bookings/checkout-capabilities', body =>
       body.success === true && body.contractVersion === 2 &&
-      body.paymentContractVersion === 'checkout-payment-v2-finalize-1' &&
+      body.paymentContractVersion === 'checkout-payment-v2-recovery-2' &&
       body.checkoutSessionV2 === true &&
       body.finalizeIntentPersist === true &&
       body.finalizeIntentRequiredForPi === true &&

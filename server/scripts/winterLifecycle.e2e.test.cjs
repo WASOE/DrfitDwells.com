@@ -111,6 +111,7 @@ function buildStripeMock() {
           id: `pi_winter_lifecycle_${seq}`,
           client_secret: `cs_winter_lifecycle_${seq}`,
           amount: payload.amount,
+          currency: payload.currency || 'eur',
           metadata: { ...(payload.metadata || {}) },
           status: 'requires_payment_method'
         };
@@ -191,6 +192,18 @@ async function createAframeInventory() {
   return cabinType;
 }
 
+const recoveryTokenByCheckoutId = new Map();
+
+function recoveryTokenFor(checkoutId) {
+  const token = recoveryTokenByCheckoutId.get(String(checkoutId || ''));
+  if (!token) throw new Error(`missing recovery token for ${checkoutId}`);
+  return token;
+}
+
+function withCheckoutRecoveryToken(req, checkoutId) {
+  return req.set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId));
+}
+
 async function startCheckout(body, ip) {
   const prep = await request(app)
     .post('/api/bookings/create-payment-intent')
@@ -199,7 +212,10 @@ async function startCheckout(body, ip) {
   assert.equal(prep.status, 409, JSON.stringify(prep.body));
   assert.equal(prep.body.code, 'FINALIZE_INTENT_REQUIRED');
   const checkoutId = prep.body.details?.checkoutId;
+  const recoveryToken = prep.body.details?.recoveryToken;
   assert.ok(checkoutId);
+  assert.ok(recoveryToken, 'server must release the issued recovery token on the first error response');
+  recoveryTokenByCheckoutId.set(String(checkoutId), recoveryToken);
   return checkoutId;
 }
 
@@ -207,6 +223,7 @@ async function finalizeAndBook({ body, checkoutId, guest, legal, ipPrefix }) {
   const session = await CheckoutSession.findOne({ checkoutId }).lean();
   const finalizeRes = await request(app)
     .put(`/api/bookings/checkout-sessions/${checkoutId}/finalize-intent`)
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', `${ipPrefix}.3`)
     .send({
       guestInfo: guest,
@@ -218,6 +235,7 @@ async function finalizeAndBook({ body, checkoutId, guest, legal, ipPrefix }) {
 
   const createRes = await request(app)
     .post('/api/bookings/create-payment-intent')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', `${ipPrefix}.1`)
     .send({ ...body, checkoutId });
   assert.equal(createRes.status, 200, JSON.stringify(createRes.body));
@@ -248,12 +266,14 @@ async function finalizeViaService({ body, checkoutId, guest, legal, stripe, ipPr
   const sessionBefore = await CheckoutSession.findOne({ checkoutId }).lean();
   const finalizeRes = await request(app)
     .put(`/api/bookings/checkout-sessions/${checkoutId}/finalize-intent`)
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', `${ipPrefix}.3`)
     .send({ guestInfo: guest, legalAcceptance: legal, experienceKeys: [], sessionVersion: sessionBefore.sessionVersion });
   assert.equal(finalizeRes.status, 200, JSON.stringify(finalizeRes.body));
 
   const createRes = await request(app)
     .post('/api/bookings/create-payment-intent')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', `${ipPrefix}.1`)
     .send({ ...body, checkoutId });
   assert.equal(createRes.status, 200, JSON.stringify(createRes.body));
@@ -500,6 +520,7 @@ test('split payment winter lifecycle persists frozen evidence and v3 policy', as
   const guest = { firstName: 'Split', lastName: 'Winter', email: 'split-winter@example.com', phone: '+359811111113' };
   const persistRes = await request(app)
     .put(`/api/bookings/checkout-sessions/${checkoutId}/finalize-intent`)
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.64.1.3')
     .send({ guestInfo: guest, legalAcceptance: legalV3(), experienceKeys: [], sessionVersion: sessionBefore.sessionVersion });
   assert.equal(persistRes.status, 200, JSON.stringify(persistRes.body));
@@ -508,6 +529,7 @@ test('split payment winter lifecycle persists frozen evidence and v3 policy', as
   const contract = buildFutureChargeConsentContract(afterFinalize.splitPaymentOfferSnapshot, afterFinalize.splitPaymentOfferSnapshotHash);
   const choiceRes = await request(app)
     .put(`/api/bookings/checkout-sessions/${checkoutId}/payment-choice`)
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.64.1.4')
     .send({
       paymentChoice: 'split',
@@ -519,6 +541,7 @@ test('split payment winter lifecycle persists frozen evidence and v3 policy', as
 
   const createRes = await request(app)
     .post('/api/bookings/create-payment-intent')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.64.1.1')
     .send({ ...body, checkoutId });
   assert.equal(createRes.status, 200, JSON.stringify(createRes.body));

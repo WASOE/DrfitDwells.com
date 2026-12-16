@@ -6,7 +6,8 @@ const {
   refreshCheckoutSessionQuote,
   loadSessionOrThrow,
   assertSessionUsable,
-  normalizeCheckoutSessionInput
+  normalizeCheckoutSessionInput,
+  takeIssuedRecoveryToken
 } = require('./checkoutSessionService');
 const {
   getPaymentChoice,
@@ -251,6 +252,7 @@ function buildEnsureDto(session, extras = {}) {
     requiresPaymentIntentRefresh: Boolean(extras.requiresPaymentIntentRefresh),
     noPaymentRequired: Boolean(extras.noPaymentRequired),
     canonicalPaymentIntentSucceeded: Boolean(extras.canonicalPaymentIntentSucceeded),
+    recoveryToken: extras.recoveryToken || takeIssuedRecoveryToken(session.checkoutId) || null,
     splitPaymentOffer: (() => {
       try {
         const { formatPublicSplitOffer } = require('../splitPaymentChoiceService');
@@ -433,7 +435,17 @@ async function createStripePaymentIntent(
   }
   // DB claim prevents two canonicals on the session document.
   // Stripe idempotency key prevents two real Stripe PIs when concurrent callers race before DB claim completes.
-  return stripe.paymentIntents.create(params, { idempotencyKey: economicKey });
+  try {
+    return await stripe.paymentIntents.create(params, { idempotencyKey: economicKey });
+  } catch (err) {
+    // Preserve the server-issued checkout id so the client can safely recover
+    // the created session (with its one-time recovery token) after an
+    // ambiguous/failed Stripe create response.
+    if (err && typeof err === 'object' && !err.checkoutId) {
+      err.checkoutId = checkoutId;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -730,8 +742,13 @@ async function ensureSessionFromQuote({
     if (err?.code !== CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND) {
       throw err;
     }
-    // Client-minted cold-start identity: adopt the supplied checkoutId.
-    return createCheckoutSession({ input, quote, metadata, checkoutId });
+    // P1 B1: public sessions are server-issued. Never adopt an arbitrary
+    // client-minted checkoutId on cold start; a stale client identity must
+    // restart cleanly instead of creating an attacker-chosen session id.
+    throw new CheckoutSessionError(
+      CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+      'Checkout session not found'
+    );
   }
 
   return refreshCheckoutSessionQuote({ checkoutId, input, quote, expectedSessionVersion });
@@ -858,6 +875,21 @@ async function ensureCanonicalPaymentIntentLegacy({
   });
   let session = sessionResult.session;
   assertSessionUsable(session);
+
+  // B2: pre-payment commercial-stay guard. Blocks a duplicate stay before any
+  // PaymentIntent is created/reused. Only paid checkouts are guarded — a
+  // duplicate charge is only possible when there is an amount to charge;
+  // zero-due promo / full-voucher checkouts (no charge) are exempt.
+  const guardAmountCents = Number(session.stripeAmountCents) || 0;
+  if (guardAmountCents > 0) {
+    const {
+      assertNoCommercialStayConflict
+    } = require('./commercialStayGuardService');
+    await assertNoCommercialStayConflict({
+      commercialStayFingerprint: session.stayFingerprint,
+      checkoutId: session.checkoutId
+    });
+  }
 
   // Refuse voucher attach / quote drift after a payment already succeeded on this session.
   // Otherwise we reserve a voucher against a full-amount paid PI and booking finalization opens MRI.
