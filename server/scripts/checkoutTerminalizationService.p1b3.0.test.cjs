@@ -328,3 +328,40 @@ test('terminalization refuses while a paid-orphan recovery owns the job', async 
     /outside an active recovery/
   );
 });
+
+test('genuine transactional race: a concurrent transactional booking-link aborts terminalization', async () => {
+  const { session } = await seed();
+  const stripe = buildStripe();
+  const originalRetrieve = stripe.paymentIntents.retrieve;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  stripe.paymentIntents.retrieve = async (id) => {
+    await gate;
+    return originalRetrieve(id);
+  };
+
+  // Terminalization begins, then blocks inside its Stripe verification.
+  const terminalizationPromise = terminalizeDuplicateCheckout({
+    checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe
+  }).then(() => null, (err) => err);
+
+  // A second, genuine Mongo transaction links a booking while terminalization
+  // is blocked — this is the concurrent writer the conditional update guards
+  // against (matchedCount === 0 → abort).
+  const finalizationSession = await mongoose.startSession();
+  await finalizationSession.withTransaction(async () => {
+    await CheckoutSession.updateOne(
+      { _id: session._id },
+      { $set: { bookingId: new mongoose.Types.ObjectId() } },
+      { session: finalizationSession }
+    );
+  });
+  await finalizationSession.endSession();
+  release();
+
+  const result = await terminalizationPromise;
+  assert.ok(result instanceof Error, 'terminalization must abort against a committed concurrent link');
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentDisposition, 'none', 'terminalization wrote nothing');
+  assert.ok(s.bookingId, 'the concurrent link is preserved');
+});

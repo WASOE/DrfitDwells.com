@@ -4,34 +4,37 @@
  * B3.0 — Complete a terminalized duplicate refund after verified Stripe success.
  *
  * Read-only (verification) unless --execute. Verifies the duplicate charge is
- * fully refunded in Stripe before advancing the session disposition to
- * `refunded` and resolving the issue / manual-review item atomically. Pending,
- * partial or failed refunds are left actionable.
+ * fully refunded in Stripe AND the local ledger has converged (Payment refunded,
+ * job terminal) before advancing the session disposition to `refunded` and
+ * resolving the issue / manual-review item atomically. Pending, partial or
+ * failed refunds are left actionable.
  *
- * This script does NOT issue a refund; it only converges records after an
- * already-issued refund has been verified.
+ * Requires an authenticated Ops operator JWT (--token); the actor identity is
+ * derived from the verified token, never from a free-text argument.
  *
  * Usage:
  *   node server/scripts/completeDuplicateRefund.cjs \
  *     --payment-intent-id pi_... [--checkout-id chk_...] \
- *     [--actor ops.operator] [--note "..."] [--dry-run|--execute] \
+ *     --token <ops-jwt> [--note "..."] [--dry-run|--execute] \
  *     [--env-file /path/to/server/.env]
  */
 const mongoose = require('mongoose');
 const Stripe = require('stripe');
 const {
   completeDuplicateRefund,
-  verifyDuplicateRefundSucceeded
+  verifyDuplicateRefundSucceeded,
+  verifyOperatorAuthorization
 } = require('../services/checkout/completeDuplicateRefundService');
 const CheckoutSession = require('../models/CheckoutSession');
+const authDefaults = require('../config/defaults');
 
 function parseArgs(argv) {
-  const args = { execute: false, actor: 'ops' };
+  const args = { execute: false };
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--payment-intent-id') args.paymentIntentId = argv[++i];
     else if (arg === '--checkout-id') args.checkoutId = argv[++i];
-    else if (arg === '--actor') args.actor = argv[++i];
+    else if (arg === '--token') args.token = argv[++i];
     else if (arg === '--note') args.note = argv[++i];
     else if (arg === '--env-file') args.envFile = argv[++i];
     else if (arg === '--dry-run') args.execute = false;
@@ -63,8 +66,16 @@ async function main() {
   const env = args.envFile ? loadEnvFile(args.envFile) : process.env;
   const mongoUri = env.MONGODB_URI || env.MONGO_URI || env.MONGODB_URL;
   const stripeKey = env.STRIPE_SECRET_KEY;
+  const jwtSecret = env.ADMIN_JWT_SECRET || authDefaults.adminJwtSecret;
   if (!mongoUri) { console.error('Set MONGODB_URI (or --env-file).'); process.exit(2); }
   if (!stripeKey) { console.error('Set STRIPE_SECRET_KEY (or --env-file).'); process.exit(2); }
+
+  // Actual operator authorization: the actor identity comes from a verified JWT.
+  const operator = verifyOperatorAuthorization({ token: args.token, secret: jwtSecret });
+  if (!operator) {
+    console.error('Authorization required: provide a valid admin/operator --token.');
+    process.exit(4);
+  }
 
   await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 10000 });
   const stripe = new Stripe(stripeKey, { apiVersion: '2025-08-27.basil' });
@@ -80,6 +91,7 @@ async function main() {
   }
 
   console.log('--- B3.0 refund completion', args.execute ? 'EXECUTE' : 'DRY-RUN', '---');
+  console.log('operator:', operator.actorId, '(', operator.role, ')');
   console.log('checkoutId:', session.checkoutId);
   console.log('canonicalPaymentIntentId:', session.canonicalPaymentIntentId || '(none)');
   console.log('paymentDisposition:', session.paymentDisposition || 'none');
@@ -99,7 +111,7 @@ async function main() {
     checkoutId: session.checkoutId,
     paymentIntentId: session.canonicalPaymentIntentId,
     stripe,
-    actor: args.actor,
+    actor: operator.actorId,
     note: args.note,
     now: new Date()
   });

@@ -170,21 +170,23 @@ A pending `refund.created` does **not** advance `PaymentFinalization` to `refund
 After the refund is verified successful in Stripe, run the completion action — it advances the session disposition to `refunded` **only on verified financial success** and resolves the issue + its linked manual-review item with the operator identity and a note:
 
 ```bash
-# Read-only verification (no mutation):
+# Read-only verification (no mutation; still requires an Ops token):
 node server/scripts/completeDuplicateRefund.cjs \
   --payment-intent-id pi_3UmrjYITK7w1tlgb0fBODIpN \
   --env-file /home/illoc/releases/api-"$SHA"/server/.env \
+  --token "$OPS_JWT" \
   --dry-run
 
-# Apply (authenticated operator, auditable note):
+# Apply (authenticated Ops operator — actor identity is derived from the verified JWT):
 node server/scripts/completeDuplicateRefund.cjs \
   --payment-intent-id pi_3UmrjYITK7w1tlgb0fBODIpN \
   --env-file /home/illoc/releases/api-"$SHA"/server/.env \
-  --actor ops.<operator> --note "verified full refund of duplicate pi_3UmrjY…" \
+  --token "$OPS_JWT" \
+  --note "verified full refund of duplicate pi_3UmrjY…" \
   --execute
 ```
 
-This sets `CheckoutSession.paymentDisposition` → `refunded` (conditional on `refund_required` + canonical PI), `PaymentResolutionIssue.status` → `refunded` (+ `resolvedAt`, `resolutionNote`), and the linked `ManualReviewItem.status` → `resolved` (+ `resolution.resolvedBy = actor`), in one Mongo transaction. It is idempotent (re-run reports `alreadyCompleted`). If the charge is still pending, partially refunded or failed, it **throws and leaves the session at `refund_required`** so the refund remains actionable. (Note: `resolveManualReviewItem` only resolves a `ManualReviewItem`; it does not touch `PaymentResolutionIssue`. The completion action above is the exact procedure for converging all three.)
+The `--token` is an Ops operator JWT (role `admin`/`operator`); the actor identity is the verified token subject — a free-text `--actor` is not accepted. The action verifies, before any write: PaymentIntent `succeeded` with the session's exact amount + currency, the charge belongs to the canonical PI and is **fully** refunded, the Payment ledger row has converged to `refunded`, and the finalization job is `terminal`. It then advances `CheckoutSession.paymentDisposition` → `refunded` (conditional on `refund_required` + canonical PI), `PaymentResolutionIssue.status` → `refunded` (+ `resolvedAt`, `resolutionNote`), and the linked `ManualReviewItem.status` → `resolved` (+ `resolution.resolvedBy = actor`), in one Mongo transaction. It is idempotent (re-run reports `alreadyCompleted`). If the charge is still pending, partially refunded or failed, it **throws and leaves the session at `refund_required`** so the refund remains actionable. (Note: `resolveManualReviewItem` only resolves a `ManualReviewItem`; it does not touch `PaymentResolutionIssue`. The completion action above is the exact procedure for converging all three.)
 
 ### Final ledger verification (read-only)
 
@@ -205,16 +207,23 @@ node server/scripts/reportUnfinalizedCheckoutPayments.js   # read-only (rejects 
 
 **API rollback first, then worker rollback.** `sync-worker-releases.cjs` enforces `API_RELEASE_NOT_TARGET` (the API must already be on the target release), so the API must be rolled back before the workers can be re-pinned.
 
-**Step 1 — API rollback:** B3.0 is additive and rollback-safe. Rollback is a **separate guarded cutover with a new plan**, not a re-run of the forward-cutover plan: `deploy-api-guarded.cjs` always promotes the plan's **candidate** role to production, so the rollback plan must set `candidate` = the prior release (and `rollback` = the currently-live B3.0 release, to restore on a cutover failure). Old code ignores `resolutionStatus`/`paymentDisposition`. No flag change.
+**Step 1 — API rollback:** B3.0 is additive and rollback-safe. Rollback is a **separate guarded cutover with a new plan**, not a re-run of the forward plan. `deploy-api-guarded.cjs` always promotes the plan's **candidate** role to production, and a composite attestation is only valid in its declared roles — `cb1b11e3-arrival-hotfix` is scoped `['current','rollback']`, so the hotfixed `api-cb1b11e3-arrival` release **cannot be the candidate**. Instead:
+
+- **`candidate`** = a **fresh pure package of the prior release** (packaged after PR #105, so its manifest already contains the arrival-hotfix blob `2179480b`). No attestation → it may be promoted.
+- **`rollback`** = the attested `api-cb1b11e3-arrival` (composite `cb1b11e3-arrival-hotfix`, scope `['current','rollback']`) — the restore-on-failure net.
+- **`current`** = the live B3.0 release.
+
+Three distinct PM2 IDs are required (current = live B3.0, candidate = prior-release probe, rollback = attested-release probe).
 
 ```json
 {
   "current":   { "id": <live-b3.0-pm2-id>, "root": "/home/illoc/releases/api-<b3.0-sha>", "sha": "<b3.0-sha>", "manifest": "..." },
-  "candidate": { "id": <old-candidate-pm2-id>, "root": "/home/illoc/releases/api-cb1b11e3-arrival",
+  "candidate": { "id": <prior-pure-pm2-id>, "root": "/home/illoc/releases/api-cb1b11e3-rollback",
+                 "sha": "<prior-release-sha>", "manifest": "/home/illoc/releases/api-cb1b11e3-rollback/release.manifest.json" },
+  "rollback":  { "id": <attested-pm2-id>, "root": "/home/illoc/releases/api-cb1b11e3-arrival",
                  "sha": "cb1b11e3ad7d35e4190c148217fa1f520041894d",
                  "manifest": "/home/illoc/releases/api-cb1b11e3-arrival/release.manifest.json",
-                 "attestation": "cb1b11e3-arrival-hotfix" },
-  "rollback":  { "id": <live-b3.0-pm2-id>, "root": "/home/illoc/releases/api-<b3.0-sha>", "sha": "<b3.0-sha>", "manifest": "..." }
+                 "attestation": "cb1b11e3-arrival-hotfix" }
 }
 ```
 
@@ -222,7 +231,7 @@ node server/scripts/reportUnfinalizedCheckoutPayments.js   # read-only (rejects 
 node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --candidate   # probe
 node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --rollback    # probe
 node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json                # preflight
-node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --cutover       # promote candidate (cb1b11e3)
+node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --cutover       # promote candidate (pure prior release)
 ```
 
 **Step 2 — worker rollback:** with the API back on `cb1b11e3`, re-pin the workers to the same prior release the same guarded way:

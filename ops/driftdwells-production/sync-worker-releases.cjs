@@ -343,6 +343,20 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
     return env;
   };
 
+  // Exact original worker configuration, for restore: every uppercase env key of
+  // the live PM2 entry is preserved verbatim (only NODE_APP_INSTANCE and PM2
+  // internals are dropped), so a restored worker carries its original config.
+  const rawEnvFor = (action) => {
+    const current = apps.find((app) => app.name === action.name);
+    const out = {};
+    for (const [key, value] of Object.entries(current?.pm2_env || {})) {
+      if (!/^[A-Z][A-Z0-9_]*$/.test(key)) continue;
+      if (key === 'NODE_APP_INSTANCE') continue;
+      out[key] = value;
+    }
+    return out;
+  };
+
   // Start the target executable and verify it reaches online on the exact path.
   const startWorker = (name, exec, cwd, env) => {
     pm2Exec(
@@ -411,11 +425,11 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
     } catch (err) {
       const restorationFailures = [];
       restorationFailures.push(
-        ...restoreWorker(action.name, action.currentExec, action.currentCwd, env)
+        ...restoreWorker(action.name, action.currentExec, action.currentCwd, rawEnvFor(action))
       );
       for (const done of repointed.reverse()) {
         restorationFailures.push(
-          ...restoreWorker(done.name, done.currentExec, done.currentCwd, envFor(done))
+          ...restoreWorker(done.name, done.currentExec, done.currentCwd, rawEnvFor(done))
         );
       }
       if (restorationFailures.length) {
@@ -478,8 +492,10 @@ function main() {
     return;
   }
   const results = applyPlan(plan, { apps });
+  // Persist the accepted worker topology so a PM2 restart reproduces it.
+  pm2(['save']);
   console.log(
-    JSON.stringify({ source: 'worker-release-sync', dryRun: false, ...plan, results }, null, 2)
+    JSON.stringify({ source: 'worker-release-sync', dryRun: false, pm2Saved: true, ...plan, results }, null, 2)
   );
 }
 

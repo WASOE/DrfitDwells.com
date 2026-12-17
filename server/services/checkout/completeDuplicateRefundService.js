@@ -6,23 +6,32 @@
  * The refund itself is a manual Stripe action. This service advances the
  * terminalized records (CheckoutSession.paymentDisposition `refund_required` →
  * `refunded`, PaymentResolutionIssue → `refunded`, and the linked
- * ManualReviewItem → `resolved`) ONLY after the Stripe charge is verified fully
- * refunded. Pending, partial or failed refunds are never advanced — they stay
- * `refund_required` / `needs_review` so the operator can keep acting on them.
+ * ManualReviewItem → `resolved`) ONLY after:
+ *   - the Stripe PaymentIntent + charge are verified (identity, succeeded
+ *     status, exact amount + currency, fully refunded), and
+ *   - the Payment ledger row has converged to `refunded` and the finalization
+ *     job is terminal.
  *
+ * Pending, partial or failed refunds are never advanced — they stay actionable.
  * The write is a single Mongo transaction, conditional on the session still
- * being `refund_required` with the same canonical PaymentIntent, and idempotent
- * (re-runs are no-ops).
+ * being `refund_required` with the same canonical PaymentIntent, and idempotent.
  */
 const mongoose = require('mongoose');
 const CheckoutSession = require('../../models/CheckoutSession');
 const PaymentResolutionIssue = require('../../models/PaymentResolutionIssue');
 const ManualReviewItem = require('../../models/ManualReviewItem');
+const Payment = require('../../models/Payment');
+const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
+const { verifyToken } = require('../../middleware/adminAuth');
+
+function normalizeCurrency(value) {
+  return String(value || 'eur').trim().toLowerCase();
+}
 
 /**
- * Verify the duplicate charge is fully refunded in Stripe. Throws unless the
- * charge belongs to the session's canonical PaymentIntent and is fully refunded
- * (refunded === true and amount_refunded === amount).
+ * Verify the duplicate PaymentIntent/charge is a fully refunded, correctly-owned
+ * Stripe transaction with the exact amount and currency of the session. Throws
+ * on any mismatch — a pending/partial/failed refund never advances.
  */
 async function verifyDuplicateRefundSucceeded({ session, stripe }) {
   if (!stripe || typeof stripe.paymentIntents?.retrieve !== 'function') {
@@ -32,12 +41,28 @@ async function verifyDuplicateRefundSucceeded({ session, stripe }) {
   if (!piId) throw new Error('Session has no canonical PaymentIntent');
 
   const pi = await stripe.paymentIntents.retrieve(piId);
+  if (String(pi.status || '').toLowerCase() !== 'succeeded') {
+    throw new Error(`PaymentIntent ${piId} is not succeeded (status=${pi.status})`);
+  }
+  if (Number(pi.amount) !== Number(session.stripeAmountCents)) {
+    throw new Error(`PaymentIntent amount ${pi.amount} != session ${session.stripeAmountCents}`);
+  }
+  if (normalizeCurrency(pi.currency) !== normalizeCurrency(session.currency)) {
+    throw new Error(`PaymentIntent currency ${pi.currency} != session ${session.currency}`);
+  }
+
   const chargeId = pi.latest_charge || (pi.charges?.data?.[0]?.id);
   if (!chargeId) throw new Error('PaymentIntent has no charge');
   const charge = await stripe.charges.retrieve(chargeId);
 
   if (String(charge.payment_intent || '') !== piId) {
     throw new Error('Charge does not belong to the canonical PaymentIntent');
+  }
+  if (Number(charge.amount) !== Number(session.stripeAmountCents)) {
+    throw new Error(`Charge amount ${charge.amount} != session ${session.stripeAmountCents}`);
+  }
+  if (normalizeCurrency(charge.currency) !== normalizeCurrency(session.currency)) {
+    throw new Error(`Charge currency ${charge.currency} != session ${session.currency}`);
   }
   if (charge.refunded !== true || Number(charge.amount_refunded || 0) <= 0) {
     throw new Error(`Charge ${charge.id} is not refunded; refund not yet complete`);
@@ -48,6 +73,49 @@ async function verifyDuplicateRefundSucceeded({ session, stripe }) {
     );
   }
   return { pi, charge };
+}
+
+/**
+ * Verify the local ledger has converged: the canonical Payment row is `refunded`
+ * and the finalization job is `terminal`. Throws otherwise, so completion never
+ * advances a session whose ledger/job have not caught up.
+ */
+async function verifyDuplicateRefundLedgerAndJob({ session }) {
+  const piId = String(session.canonicalPaymentIntentId || '').trim();
+
+  const payment = await Payment.findOne({ provider: 'stripe', providerReference: piId }).lean();
+  if (!payment) {
+    throw new Error(`No Payment ledger row for ${piId}; ledger not converged`);
+  }
+  if (String(payment.status || '') !== 'refunded') {
+    throw new Error(`Payment ${piId} is not refunded (status=${payment.status}); ledger not converged`);
+  }
+
+  const job = await CheckoutFinalizationJob.findOne({
+    checkoutId: session.checkoutId,
+    paymentIntentId: piId
+  }).lean();
+  if (!job || String(job.resolutionStatus || '') !== 'terminal') {
+    throw new Error(`Job for ${session.checkoutId} is not terminal; terminal ownership not established`);
+  }
+
+  return { payment, job };
+}
+
+/**
+ * Verify an Ops operator JWT and return the authenticated actor identity. The
+ * `actor` must come from a signed token (role admin/operator), not a free-text
+ * argument.
+ */
+function verifyOperatorAuthorization({ token, secret }) {
+  if (!token || !secret) return null;
+  const payload = verifyToken(String(token), String(secret));
+  if (!payload) return null;
+  if (!['admin', 'operator'].includes(payload.role)) return null;
+  return {
+    actorId: payload.sub ? String(payload.sub) : payload.role,
+    role: payload.role
+  };
 }
 
 /**
@@ -89,8 +157,9 @@ async function completeDuplicateRefund({
     );
   }
 
-  // Verified financial success gates the disposition advancement.
+  // Verified financial success + ledger/job convergence gate the advancement.
   const { charge } = await verifyDuplicateRefundSucceeded({ session, stripe });
+  await verifyDuplicateRefundLedgerAndJob({ session });
 
   const at = now instanceof Date ? now : new Date(now);
   const resolutionNote = String(note).slice(0, 500);
@@ -159,5 +228,7 @@ async function completeDuplicateRefund({
 
 module.exports = {
   verifyDuplicateRefundSucceeded,
+  verifyDuplicateRefundLedgerAndJob,
+  verifyOperatorAuthorization,
   completeDuplicateRefund
 };

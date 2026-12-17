@@ -50,7 +50,10 @@ function mapPaymentStatusFromStripeEvent(event) {
   if (type === 'refund.created' || type === 'refund.updated' || type === 'refund.failed') {
     if (obj.status === 'failed' || type === 'refund.failed') return 'failed';
     if (obj.status === 'succeeded') return 'refunded';
-    return 'partial';
+    // Pending refund (refund.created/updated with status pending) must not change
+    // the Payment status: the money has not moved yet. Return null so the Payment
+    // row stays `paid` until Stripe confirms success (refunded) or failure.
+    return null;
   }
   // Fallback for other payment_intent.* events using Stripe PI status.
   if (obj.object === 'payment_intent' && typeof type === 'string' && type.startsWith('payment_intent.')) {
@@ -720,6 +723,10 @@ async function processStripeWebhookEvent(event) {
     if (isSplitInvoice) {
       splitInvoiceSync = await processSplitInstallmentInvoiceEvent({ event });
     }
+    // Re-converge refund finalization on replay so an interrupted first pass
+    // (evidence persisted, but PaymentFinalization not yet advanced) still
+    // converges; the update is conditional and idempotent.
+    await applyLegacyFinalizationCompatibility(event);
     return {
       ok: true,
       deduped: true,

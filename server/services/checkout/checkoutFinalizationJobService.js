@@ -967,6 +967,10 @@ async function acquireInitialMultiUnitRecoveryLease({
       paymentIntentId: String(paymentIntentId).trim(),
       status: 'failed_permanent',
       lastErrorCode: expectedLastErrorCode,
+      // Mutual exclusion with B3.0 terminalization: a job already terminalized
+      // (resolutionStatus=terminal) is owned by the terminalization/refund flow,
+      // not by paid-orphan recovery, and must never be leased again.
+      resolutionStatus: { $ne: 'terminal' },
       $and: [
         {
           $or: [
