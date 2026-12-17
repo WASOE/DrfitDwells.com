@@ -68,6 +68,7 @@ const COMPOSITES = Object.freeze({
     fileCount: 1002,
     legacyName: 'driftdwells-production-2a47276c3848act17',
     roles: ['current'],
+    parkedEcosystemDefaults: true,
     files: Object.freeze({
       'ecosystem.config.cjs': ['25b82ca9b252d818a674a6033f27df2c07b53ef4', 'a0778113d4de0a2bbdc965c43c40e7b6ba46ba4f'],
       'server/scripts/runArrivalAutomationWorker.js': ['d139b247b41877123ca867bbd3ecc18c0d8cfc9a', 'e407d4dd0e8ab5d99390d171ac69eb5d4d2fcb74'],
@@ -256,7 +257,7 @@ function productionStartEnvironment(item, role, plan) {
   return env;
 }
 
-function assertReleaseArrivalSources(root, compositeCurrent = false) {
+function assertReleaseArrivalSources(root, attestation = null) {
   const present = [];
   const missingOnDisk = [];
   for (const file of require('./arrivalEmailGuard.cjs').CRITICAL_RELEASE_FILES) {
@@ -265,7 +266,11 @@ function assertReleaseArrivalSources(root, compositeCurrent = false) {
   }
   const missing = [...new Set([...missingOnDisk, ...missingCriticalFiles(present)])];
   if (missing.length) fail(`Critical release files missing: ${missing.join(', ')}`);
-  if (compositeCurrent) return;
+  // Only the historical composite whose ecosystem defaults were parked is
+  // exempted from the production-default check; every other attested release
+  // (e.g. cb1b11e3-arrival-hotfix) must still pass the committed defaults.
+  const composite = attestation != null ? COMPOSITES[attestation] : null;
+  if (composite && composite.parkedEcosystemDefaults) return;
   const ecosystemPath = path.join(root, 'ecosystem.config.cjs');
   delete require.cache[require.resolve(ecosystemPath)];
   const errors = committedProductionErrors(require(ecosystemPath));
@@ -537,7 +542,7 @@ async function startProbe(plan, role) {
     fail('Current API release cwd/script mismatch');
   }
   const currentAttestation = verifyRelease(currentRoot, plan.current, 'current');
-  assertReleaseArrivalSources(currentRoot, Boolean(currentAttestation));
+  assertReleaseArrivalSources(currentRoot, currentAttestation);
   const currentDotenv = require(path.join(currentRoot, 'server/node_modules/dotenv'));
   const currentFileEnv = currentDotenv.parse(fs.readFileSync(path.join(currentRoot, 'server/.env')));
   const currentEnv = effectiveEnvironment(currentFileEnv, current.pm2_env);
@@ -640,7 +645,7 @@ async function main() {
     const root = fs.realpathSync(item.root);
     if (!root.startsWith('/home/illoc/releases/')) fail('Release is outside isolated releases');
     const attestation = verifyRelease(root, item, role);
-    assertReleaseArrivalSources(root, Boolean(attestation));
+    assertReleaseArrivalSources(root, attestation);
     const app = initialApps.find(value => value.pm2_env.pm_id === item.id);
     if (!app || app.pm2_env.pm_cwd !== path.join(root, 'server') ||
         app.pm2_env.pm_exec_path !== path.join(root, 'server/server.js') ||
@@ -655,7 +660,7 @@ async function main() {
   const preflight = async () => {
     for (const role of ['current', 'candidate', 'rollback']) {
       const attestation = verifyRelease(prepared[role].root, plan[role], role);
-      assertReleaseArrivalSources(prepared[role].root, Boolean(attestation));
+      assertReleaseArrivalSources(prepared[role].root, attestation);
     }
     if (plan.enableRebookOnCutover) {
       const counts = await countRebookOwnershipState(prepared.candidate.root, prepared.candidate.env);
