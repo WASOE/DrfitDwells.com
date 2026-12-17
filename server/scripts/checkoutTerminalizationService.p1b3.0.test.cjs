@@ -139,3 +139,54 @@ test('terminalization refuses a linked (non-orphan) session', async () => {
     /not an orphan/
   );
 });
+
+test('terminalization aborts the whole transaction when ownership is lost after the read', async () => {
+  const { session } = await seed();
+  // A concurrent writer links the session to a booking between the initial
+  // read and the transactional write (injected during Stripe retrieval).
+  const linkedBookingId = new mongoose.Types.ObjectId();
+  const stripe = buildStripe();
+  const originalRetrieve = stripe.paymentIntents.retrieve;
+  stripe.paymentIntents.retrieve = async (id) => {
+    await CheckoutSession.updateOne(
+      { _id: session._id },
+      { $set: { bookingId: linkedBookingId } }
+    );
+    return originalRetrieve(id);
+  };
+
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe }),
+    /ownership\/orphan state changed/
+  );
+
+  // Transaction aborted: session disposition untouched, no issue created.
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(String(s.bookingId), String(linkedBookingId));
+  assert.equal(s.paymentDisposition, 'none');
+  const issueCount = await PaymentResolutionIssue.countDocuments({ paymentIntentId: 'pi_dup' });
+  assert.equal(issueCount, 0, 'aborted transaction must not leave a payment issue behind');
+});
+
+test('terminalization aborts the whole transaction when payment state is lost after the read', async () => {
+  const { session } = await seed();
+  // Concurrent writer flips the session away from paid before the write.
+  const stripe = buildStripe();
+  const originalRetrieve = stripe.paymentIntents.retrieve;
+  stripe.paymentIntents.retrieve = async (id) => {
+    await CheckoutSession.updateOne(
+      { _id: session._id },
+      { $set: { paymentStatus: 'failed' } }
+    );
+    return originalRetrieve(id);
+  };
+
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe }),
+    /ownership\/orphan state changed/
+  );
+
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentStatus, 'failed');
+  assert.equal(s.paymentDisposition, 'none');
+});

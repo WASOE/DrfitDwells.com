@@ -108,15 +108,24 @@ async function terminalizeDuplicateCheckout({
   const mongoSession = await mongoose.startSession();
   try {
     await mongoSession.withTransaction(async () => {
-      await CheckoutSession.updateOne(
-        { _id: session._id, bookingId: null },
+      // Conditional update re-asserts the orphan + paid preconditions at write
+      // time. If a concurrent writer linked a booking or changed payment state
+      // between the read above and this write, matchedCount is 0 and the whole
+      // transaction aborts (ownership/orphan state no longer matches).
+      const sessionResult = await CheckoutSession.updateOne(
+        { _id: session._id, bookingId: null, paymentStatus: 'paid' },
         { $set: { paymentDisposition: 'refund_required' } },
         { session: mongoSession }
       );
+      if (sessionResult.matchedCount !== 1) {
+        throw new Error(
+          `Session ${session.checkoutId} ownership/orphan state changed during terminalization; transaction aborted`
+        );
+      }
 
       if (job) {
         await CheckoutFinalizationJob.updateOne(
-          { _id: job._id },
+          { _id: job._id, checkoutId: session.checkoutId },
           { $set: { resolutionStatus: 'terminal', terminalAt: at, terminalReason } },
           { session: mongoSession }
         );
