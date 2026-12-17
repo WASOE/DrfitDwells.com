@@ -157,13 +157,14 @@ The refund itself is a single Stripe call, but the five records converge through
 
 | Stripe event | Payment status | PaymentFinalization |
 |---|---|---|
-| `refund.created` (pending) | `partial` | `refund_pending` + `stripeRefundId` |
-| `refund.updated` (succeeded) or `charge.refunded` (full) | `refunded` | `refunded` |
-| `charge.refunded` (partial) | `partial` | `refunded` |
-| `refund.updated` (failed) or `refund.failed` | `failed` | `refund_failed` + `refundError` |
-| repeated event | no-op (dedupe via `StripeEventEvidence`) | no-op |
+| `refund.created` (pending) | no change (stays `paid`) | `refund_pending` + `stripeRefundId` |
+| `refund.created` / `refund.updated` (succeeded) | `partial` (conservative — a refund object cannot prove full) | `refunded` if full (`amount === amountCents`), else stays `refund_pending` |
+| `charge.refunded` (full) | `refunded` | `refunded` |
+| `charge.refunded` (partial) | `partial` | stays `refund_pending` (actionable) |
+| `refund.updated` (failed) / `refund.failed` | no regression (guarded) | `refund_failed` + `refundError` (only from a pending state) |
+| repeated / later-arriving / equal-timestamp event | no regression (`refunded` is terminal) | no-op / conditional no-op |
 
-A pending `refund.created` does **not** advance `PaymentFinalization` to `refunded` (only a `succeeded` refund or `charge.refunded` does); pending and failed refunds stay actionable.
+A pending `refund.created` never changes the Payment status; a succeeded refund-object event maps the Payment conservatively to `partial` and only a full `charge.refunded` (or a full-amount succeeded refund) advances it to `refunded`. A `refunded` Payment never regresses to `partial`/`paid` on any later or repeated event.
 
 ### Refund completion → CheckoutSession + PaymentResolutionIssue + ManualReviewItem (exact, authenticated, auditable)
 

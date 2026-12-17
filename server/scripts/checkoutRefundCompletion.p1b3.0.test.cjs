@@ -237,6 +237,36 @@ test('complete webhook path: pending refund leaves Payment paid; replay is dedup
 
 // --- duplicate refund completion (persisted records) ---
 
+test('refunded never regresses to partial across both refund event orders (persisted records)', async () => {
+  await seedFinalization('refund_pending');
+  await Payment.create({
+    provider: 'stripe', providerReference: 'pi_dup', status: 'paid',
+    amount: 150, currency: 'eur', reservationId: null
+  });
+  const fullChargeRefunded = (id) => ({
+    id,
+    type: 'charge.refunded',
+    data: { object: { object: 'charge', id: 'ch_dup', payment_intent: 'pi_dup', amount: 15000, amount_refunded: 15000, currency: 'eur' } }
+  });
+
+  // Order A: succeeded refund object (partial) then full charge.refunded.
+  await processStripeWebhookEvent({ id: 'evt_a_succeeded', ...refundEvent('refund.updated', 'succeeded', { id: 're_1' }) });
+  await processStripeWebhookEvent(fullChargeRefunded('evt_a_charge'));
+  let payment = await Payment.findOne({ providerReference: 'pi_dup' }).lean();
+  assert.equal(payment.status, 'refunded');
+
+  // A later/repeated succeeded refund object must NOT regress refunded -> partial.
+  await processStripeWebhookEvent({ id: 'evt_a_repeat', ...refundEvent('refund.updated', 'succeeded', { id: 're_1' }) });
+  payment = await Payment.findOne({ providerReference: 'pi_dup' }).lean();
+  assert.equal(payment.status, 'refunded', 'repeated succeeded refund must not regress refunded to partial');
+
+  // Order B: full charge.refunded first, then a later succeeded refund object.
+  await Payment.updateOne({ providerReference: 'pi_dup' }, { $set: { status: 'refunded', importedAt: new Date('2026-01-01T00:00:00Z') } });
+  await processStripeWebhookEvent({ id: 'evt_b_late', created: 1767225600, ...refundEvent('refund.updated', 'succeeded', { id: 're_1' }) });
+  payment = await Payment.findOne({ providerReference: 'pi_dup' }).lean();
+  assert.equal(payment.status, 'refunded', 'later-arriving succeeded refund must not regress refunded to partial');
+});
+
 test('completion advances session, issue and manual-review item on verified full refund', async () => {
   const { session, issue, mri, payment, job } = await seedCompletion();
   const result = await completeDuplicateRefund({
@@ -297,6 +327,38 @@ test('completion is blocked by an active recovery resolution hold', async () => 
   // Nothing advances while a conflicting recovery hold exists.
   const s = await CheckoutSession.findById(session._id).lean();
   assert.equal(s.paymentDisposition, 'refund_required');
+});
+
+test('concurrent hold acquisition during the transaction aborts completion (hold-exclusion zero-match)', async () => {
+  const { session, issue, mri } = await seedCompletion();
+  const result = await completeDuplicateRefund({
+    checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup',
+    stripe: refundedStripe(), actor: 'ops.tester',
+    _testHookBeforeMriWrite: async () => {
+      const otherSession = await mongoose.startSession();
+      try {
+        await otherSession.withTransaction(async () => {
+          await ManualReviewItem.updateOne(
+            { _id: mri._id },
+            { $set: { 'resolutionHold.status': 'active', 'resolutionHold.kind': 'multi_unit_paid_orphan_recovery', 'resolutionHold.heldAt': new Date() } },
+            { session: otherSession }
+          );
+        });
+      } finally {
+        await otherSession.endSession();
+      }
+    }
+  }).then(() => null, (err) => err);
+
+  assert.ok(result instanceof Error, 'a concurrent hold must abort completion');
+  // The whole transaction rolled back: session, issue and MRI unchanged.
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentDisposition, 'refund_required', 'no partial advancement');
+  const i = await PaymentResolutionIssue.findById(issue._id).lean();
+  assert.equal(i.status, 'needs_review');
+  const m = await ManualReviewItem.findById(mri._id).lean();
+  assert.equal(m.status, 'open');
+  assert.equal(m.resolutionHold.status, 'active', 'the concurrent hold is preserved');
 });
 
 test('completion refuses a partial refund and leaves the session actionable', async () => {

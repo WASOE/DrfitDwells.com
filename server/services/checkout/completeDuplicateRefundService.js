@@ -23,6 +23,9 @@ const ManualReviewItem = require('../../models/ManualReviewItem');
 const Payment = require('../../models/Payment');
 const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
 const { verifyOpsAuthorization } = require('../../middleware/adminAuth');
+const {
+  withOrdinaryManualReviewHoldExclusion
+} = require('../ops/ingestion/manualReviewResolutionHoldFilter');
 
 function normalizeCurrency(value) {
   return String(value || 'eur').trim().toLowerCase();
@@ -136,12 +139,6 @@ async function verifyDuplicateRefundLedgerAndJob({ session }) {
 }
 
 /**
- * Verify an Ops operator JWT and return the authenticated actor identity. The
- * `actor` must come from a signed token (role admin/operator), not a free-text
- * argument.
- */
-
-/**
  * Atomically complete a verified duplicate refund.
  */
 async function completeDuplicateRefund({
@@ -150,7 +147,8 @@ async function completeDuplicateRefund({
   stripe = null,
   actor = 'ops',
   note = 'Duplicate payment fully refunded; terminalized records advanced to refunded',
-  now = new Date()
+  now = new Date(),
+  _testHookBeforeMriWrite = null
 } = {}) {
   const query = {};
   if (paymentIntentId) query.canonicalPaymentIntentId = String(paymentIntentId).trim();
@@ -243,16 +241,24 @@ async function completeDuplicateRefund({
         .lean();
       issueId = issue?._id ? String(issue._id) : null;
 
-      // Resolve the linked manual-review item (auditable). An active hold is
-      // already excluded pre-transaction, so a missing/held item is incomplete
-      // convergence and aborts.
+      // Test-only injection point (no-op in production): lets a race test acquire
+      // a recovery hold concurrently, after the session+issue writes but before
+      // the MRI write, exercising the hold-exclusion filter + zero-match abort.
+      if (typeof _testHookBeforeMriWrite === 'function') {
+        await _testHookBeforeMriWrite();
+      }
+
+      // Resolve the linked manual-review item (auditable). The shared
+      // ordinary-hold exclusion is applied in the SAME write filter, so a
+      // conflicting recovery hold (acquired before or during the transaction)
+      // zero-matches and aborts — never resolved out from under a recovery.
       const mriResult = await ManualReviewItem.updateMany(
-        {
+        withOrdinaryManualReviewHoldExclusion({
           category: 'payment_finalization_failure',
           status: 'open',
           entityType: 'PaymentResolutionIssue',
           entityId: issueId
-        },
+        }),
         {
           $set: {
             status: 'resolved',
@@ -263,7 +269,7 @@ async function completeDuplicateRefund({
         { session: mongoSession }
       );
       if (mriResult.matchedCount === 0) {
-        throw new Error(`Manual-review item for ${piId} did not converge; transaction aborted`);
+        throw new Error(`Manual-review item for ${piId} did not converge (held or missing); transaction aborted`);
       }
     });
   } finally {

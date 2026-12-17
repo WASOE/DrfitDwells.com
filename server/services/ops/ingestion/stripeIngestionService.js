@@ -301,11 +301,17 @@ async function upsertCanonicalPaymentFromEvent(event) {
       staleEvent &&
       successfulState &&
       ['paid', 'partial', 'refunded', 'disputed'].includes(paymentStatus);
+    // A `refunded` Payment is terminal for refunds: a repeated, later-arriving
+    // or equal-timestamp refund event (which maps to `partial`) must never
+    // regress it.
+    const mustPreserveRefunded =
+      currentStatus === 'refunded' && paymentStatus === 'partial';
 
     if (
       mustPreserveSuccessfulState ||
       mustPreserveTerminalSuccess ||
-      mustPreserveLaterTerminalState
+      mustPreserveLaterTerminalState ||
+      mustPreserveRefunded
     ) {
       payment = existing;
       break;
