@@ -69,7 +69,26 @@ The guard enforces `paymentContractVersion === 'checkout-payment-v2-finalize-1'`
 
 ## 3. Guarded worker release sync (activates B3.0 reconciliation)
 
-Re-pin the dedicated workers (finalize, arrival, confirmation, reconciler, …) to the same versioned release as the live API. The reconciler must run the B3.0 `reconcilePaidCheckoutFinalization.js` for terminalization to stop the occurrenceCount loop.
+The API cutover (§2) preserves the worker set, so B3.0's terminal-suppression logic in `reconcilePaidCheckoutFinalization.js` is inert until the reconciler worker is re-pinned. `sync-worker-releases.cjs` re-pins the authorized worker set to the live API's release.
+
+### Authorized worker scope
+
+Exactly these roles (matched by PM2 name + executable basename), and nothing else:
+
+| # | Required | Role | Executable |
+|---|---|---|---|
+| 1 | yes | `finalize` | `runCheckoutFinalizationWorker.js` |
+| 2 | yes | `arrival` | `runArrivalAutomationWorker.js` |
+| 3 | yes | `confirmation` | `runBookingConfirmationDeliveryWorker.js` |
+| 4 | yes | `paid-checkout-reconciler` | `runPaidCheckoutReconciler.js` |
+| 5 | yes | `hold-expiry` | `runAccommodationCheckoutHoldExpiryWorker.js` |
+| 6 | yes | `split-payment-collection` | `runSplitPaymentCollectionWorker.js` |
+| 7 | no | `build-enquiry` | `runBuildEnquiryEmailWorker.js` |
+| 8 | no | `cabin-priority` | `runCabinPriorityEmailWorker.js` |
+| 9 | no | `corporate-gift` | `runCorporateGiftLeadWorker.js` |
+| 10 | no | `ops-push` | `runOpsPushWorker.js` |
+
+`driftdwells-arrival-coverage-monitor` and any other process are **not** in scope and are never touched. The live PM2 names are preserved (production names may carry a suffix, e.g. `driftdwells-paid-checkout-reconciler-9731d3e`).
 
 ```bash
 # Read-only plan (validates SHA, release marker, API already cut over, role flags):
@@ -78,11 +97,15 @@ node ops/driftdwells-production/sync-worker-releases.cjs --sha "$SHA" --release-
 # Read-only provenance drift check (never mutates):
 node ops/driftdwells-production/verify-worker-provenance.cjs
 
-# Apply (guarded: requires the explicit confirmation flag; rolls a role back on failure):
+# Apply (guarded: requires the explicit confirmation flag):
 node ops/driftdwells-production/sync-worker-releases.cjs --sha "$SHA" --release-root /home/illoc/releases/api-"$SHA" --apply --confirm-worker-sync
 ```
 
-Order is deliberate (finalize first, then arrival, confirmation, reconciler, hold-expiry, split-payment, and the non-required roles). If a repoint fails, `sync-worker-releases` restores the previous executable/env for that role before surfacing the error — it never leaves a required role down.
+Order is deliberate (finalize first, then arrival, confirmation, reconciler, hold-expiry, split-payment, then the non-required roles). On **any** repoint failure the tool restores the failed role **and unwinds every role already repointed** back to its original executable (full rollback, best-effort), so a partial sync never strands the worker set in a mixed-release state. Existing role flags are preserved (`sanitizeEnv` keeps uppercase env keys, drops only the inert legacy `MESSAGE_DISPATCHER_ENABLED`/`MESSAGE_ORCHESTRATOR_ENABLED`, and re-asserts the arrival worker's explicit flags).
+
+### Rollback sequence (API-first)
+
+`sync-worker-releases.cjs` refuses to sync workers unless the API is already on the target release (`API_RELEASE_NOT_TARGET`). Rollback is therefore **API first, workers second** — see §7.
 
 ## 4. Terminalize the Daniela duplicate (read-only → execute)
 
@@ -103,9 +126,11 @@ node server/scripts/terminalizeDuplicateCheckout.cjs \
 #   db.paymentresolutionissues.findOne({paymentIntentId:/^pi_3UmrjY/}).occurrenceCount
 ```
 
-The script verifies: PI `succeeded`, exact amount (15000) + currency (eur), charge `captured`/`succeeded`/not-refunded, and payment ownership (`charge.payment_intent === pi`). It refuses any session with a `bookingId` (the linked original). The transactional write re-asserts `bookingId: null` and `paymentStatus: 'paid'` at write time and aborts the whole transaction if the ownership/orphan state no longer matches.
+The script verifies: PI `succeeded`, exact amount (15000) + currency (eur), charge `captured`/`succeeded`/not-refunded, and payment ownership (`charge.payment_intent === pi`). It refuses any session with a `bookingId` (the linked original), refuses when a Booking exists for the PI/checkout, refuses when the Payment ledger row is linked or not `paid`, and requires a `failed_permanent` + `DUPLICATE_STAY_CONFLICT` finalization job. The transactional write re-asserts `bookingId: null`, `paymentStatus: 'paid'` **and** `canonicalPaymentIntentId: pi` at write time, and the job update re-asserts the duplicate-conflict state; any `matchedCount !== 1` aborts the entire transaction.
 
 ## 5. Controlled exact-target refund (manual, idempotent — no auto-refund)
+
+The terminalization service never refunds. The refund is a **manual Stripe action** performed by an authenticated OPS operator against the duplicate charge only:
 
 ```bash
 # Persist the deterministic idempotency key BEFORE the Stripe call, then refund:
@@ -122,28 +147,61 @@ IDEMPOTENCY_KEY=$(printf '%s' \
 #   }, { idempotencyKey: IDEMPOTENCY_KEY })
 ```
 
-Reuse the **same** idempotency key on any crash/retry (never a second refund). On success: Payment `6b2103d1…` → `refunded`; issue `6b2103f9…` → `refunded`; session/job stay terminal. **Original booking `6b210386f4e382b4714c62d0` / charge `ch_3UmrcK…` untouched.**
+Reuse the **same** idempotency key on any crash/retry (never a second refund). The refund targets the duplicate charge `ch_3UmrjY…` only; the **original booking `6b210386f4e382b4714c62d0` / charge `ch_3UmrcK…` and its Payment are never touched.**
 
-## 6. Final ledger reconciliation (read-only verification)
+## 6. Refund convergence (five entities) and ledger verification
+
+The refund itself is a single Stripe call, but the five records converge through **two distinct mechanisms** — the Stripe webhook ingestion (automatic, for Payment + PaymentFinalization) and the OPS manual-review action (for PaymentResolutionIssue + ManualReviewItem). There is **no automatic refund side-effect** that flips `CheckoutSession.paymentDisposition` or `PaymentResolutionIssue.status` to `refunded`.
+
+### Stripe webhook → Payment + PaymentFinalization (automatic, `stripeIngestionService.processStripeWebhookEvent`)
+
+| Stripe event | Payment status | PaymentFinalization |
+|---|---|---|
+| `refund.created` (pending) | `partial` | `refund_pending` + `stripeRefundId` |
+| `refund.updated` (succeeded) or `charge.refunded` (full) | `refunded` | `refunded` |
+| `charge.refunded` (partial) | `partial` | `refunded` |
+| `refund.updated` (failed) or `refund.failed` | `failed` | `refund_failed` + `refundError` |
+| repeated event | no-op (dedupe via `StripeEventEvidence`) | no-op |
+
+### Terminalized records (already set by §4; remain terminal)
+
+- `CheckoutSession.paymentDisposition` = `refund_required` — a suppressed/terminal disposition; the reconciler treats it as terminal and does **not** re-open the case. It is not automatically advanced to `refunded`.
+- `CheckoutFinalizationJob.resolutionStatus` = `terminal`.
+
+### OPS manual-review action → PaymentResolutionIssue + ManualReviewItem
+
+After the refund succeeds, the OPS operator resolves the issue and its linked manual-review item via the existing manual-review action (`resolveManualReviewItem`, or `resolvePaidBookingResolutionIssueSafe`), which sets `PaymentResolutionIssue.status` → `resolved` and the linked `ManualReviewItem.status` → `resolved`. The issue status `refunded` is an allowed enum value but is **not** written automatically by any B3.0 code path.
+
+### Final ledger verification (read-only)
 
 ```bash
-# Confirm invariant I10 after the refund:
-node server/scripts/reportUnfinalizedCheckoutPayments.js   # read-only
+node server/scripts/reportUnfinalizedCheckoutPayments.js   # read-only (rejects --execute)
 # Verify:
 #   - original charge ch_3UmrcK… : refunded=false, amount_refunded=0  (untouched)
 #   - duplicate charge ch_3UmrjY… : refunded=true, amount_refunded=15000
 #   - duplicate Payment 6b2103d1… : status=refunded, reservationId=null
-#   - duplicate issue 6b2103f9…   : status=refunded, occurrenceCount frozen
+#   - duplicate PaymentFinalization: status=refunded, stripeRefundId set
+#   - duplicate session           : paymentDisposition=refund_required (terminal)
+#   - duplicate job               : resolutionStatus=terminal
+#   - duplicate issue 6b2103f9…   : status=resolved, occurrenceCount frozen
 #   - original booking 6b210386…  : status=confirmed, totalPrice=150 (unchanged)
 ```
 
 ## 7. Rollback (if required before the refund completes)
 
-**Worker rollback:** if the reconciler (or any worker) must be reverted, re-pin it to the prior release the same guarded way — the tool validates the SHA marker and API release and restores a role on failure:
+**API rollback first, then worker rollback.** `sync-worker-releases.cjs` enforces `API_RELEASE_NOT_TARGET` (the API must already be on the target release), so the API must be rolled back before the workers can be re-pinned.
+
+**Step 1 — API rollback:** B3.0 is additive and rollback-safe — re-point the API to the prior release via the guarded cutover (rollback root). Old code ignores `resolutionStatus`/`paymentDisposition`. No flag change.
+
+```bash
+node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-b3-08506e28/plan.json --cutover   # rollback root
+```
+
+**Step 2 — worker rollback:** with the API back on `cb1b11e3`, re-pin the workers to the same prior release the same guarded way:
 
 ```bash
 node ops/driftdwells-production/sync-worker-releases.cjs --sha cb1b11e3ad7d35e4190c148217fa1f520041894d \
   --release-root /home/illoc/releases/api-cb1b11e3-arrival --apply --confirm-worker-sync
 ```
 
-**API rollback:** B3.0 is additive and rollback-safe — re-point the API to the prior release via the guarded cutover (rollback root). Old code ignores `resolutionStatus`/`paymentDisposition`. No flag change. The refund, once issued, is irreversible and must not be reverted by code rollback.
+The refund, once issued, is irreversible and must not be reverted by code rollback.

@@ -10,6 +10,8 @@ const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const CheckoutSession = require('../models/CheckoutSession');
 const CheckoutFinalizationJob = require('../models/CheckoutFinalizationJob');
 const PaymentResolutionIssue = require('../models/PaymentResolutionIssue');
+const Booking = require('../models/Booking');
+const Payment = require('../models/Payment');
 const {
   verifyDuplicateRefundTarget,
   terminalizeDuplicateCheckout
@@ -43,20 +45,26 @@ async function seed() {
     checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', status: 'failed_permanent',
     stage: 'acquire_lock', lastErrorCode: 'DUPLICATE_STAY_CONFLICT', createdReason: 'webhook'
   });
-  return { session, job };
+  const payment = await Payment.create({
+    provider: 'stripe', providerReference: 'pi_dup', status: 'paid',
+    amount: 150, currency: 'eur', reservationId: null
+  });
+  return { session, job, payment };
 }
 
 test.before(async () => {
   replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
   await mongoose.connect(replSet.getUri());
   await Promise.all([
-    CheckoutSession.syncIndexes(), CheckoutFinalizationJob.syncIndexes(), PaymentResolutionIssue.syncIndexes()
+    CheckoutSession.syncIndexes(), CheckoutFinalizationJob.syncIndexes(),
+    PaymentResolutionIssue.syncIndexes(), Payment.syncIndexes(), Booking.syncIndexes()
   ]);
 });
 
 test.beforeEach(async () => {
   await Promise.all([
-    CheckoutSession.deleteMany({}), CheckoutFinalizationJob.deleteMany({}), PaymentResolutionIssue.deleteMany({})
+    CheckoutSession.deleteMany({}), CheckoutFinalizationJob.deleteMany({}),
+    PaymentResolutionIssue.deleteMany({}), Payment.deleteMany({}), Booking.deleteMany({})
   ]);
 });
 
@@ -189,4 +197,77 @@ test('terminalization aborts the whole transaction when payment state is lost af
   const s = await CheckoutSession.findById(session._id).lean();
   assert.equal(s.paymentStatus, 'failed');
   assert.equal(s.paymentDisposition, 'none');
+});
+
+test('terminalization aborts when the canonical PaymentIntent is replaced after the read', async () => {
+  const { session } = await seed();
+  // Concurrent writer re-points the session to a different canonical PI.
+  const stripe = buildStripe();
+  const originalRetrieve = stripe.paymentIntents.retrieve;
+  stripe.paymentIntents.retrieve = async (id) => {
+    await CheckoutSession.updateOne(
+      { _id: session._id },
+      { $set: { canonicalPaymentIntentId: 'pi_other' } }
+    );
+    return originalRetrieve(id);
+  };
+
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe }),
+    /ownership\/orphan state changed/
+  );
+
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.canonicalPaymentIntentId, 'pi_other');
+  assert.equal(s.paymentDisposition, 'none');
+});
+
+test('terminalization refuses when a booking already exists for the canonical PI', async () => {
+  await seed();
+  await Booking.collection.insertOne({
+    stripePaymentIntentId: 'pi_dup', status: 'confirmed', totalPrice: 150,
+    cabinId: new mongoose.Types.ObjectId()
+  });
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe() }),
+    /resolves a booking/
+  );
+});
+
+test('terminalization refuses when the payment ledger row is linked to a reservation', async () => {
+  const { payment } = await seed();
+  await Payment.updateOne({ _id: payment._id }, { $set: { reservationId: new mongoose.Types.ObjectId() } });
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe() }),
+    /linked to reservation/
+  );
+});
+
+test('terminalization refuses when the payment ledger row is not paid', async () => {
+  const { payment } = await seed();
+  await Payment.updateOne({ _id: payment._id }, { $set: { status: 'refunded' } });
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe() }),
+    /not paid/
+  );
+});
+
+test('terminalization refuses when the job is not a duplicate-conflict failure', async () => {
+  const { job } = await seed();
+  await CheckoutFinalizationJob.updateOne({ _id: job._id }, { $set: { status: 'succeeded' } });
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe() }),
+    /no failed_permanent/
+  );
+});
+
+test('terminalization preserves the payment ledger and creates no booking', async () => {
+  const { payment } = await seed();
+  await terminalizeDuplicateCheckout({
+    checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe()
+  });
+  const p = await Payment.findById(payment._id).lean();
+  assert.equal(p.status, 'paid', 'original payment ledger row stays paid; refund is a separate action');
+  assert.equal(p.reservationId, null);
+  assert.equal(await Booking.countDocuments({ stripePaymentIntentId: 'pi_dup' }), 0);
 });

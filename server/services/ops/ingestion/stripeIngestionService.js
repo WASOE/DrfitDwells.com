@@ -780,5 +780,6 @@ function assertAccommodationHandoffComplete(result) {
 module.exports = {
   processStripeWebhookEvent,
   isStripeBillingPaymentIntent,
+  mapPaymentStatusFromStripeEvent,
   STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE
 };

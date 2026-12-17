@@ -21,7 +21,8 @@ const mongoose = require('mongoose');
 const Stripe = require('stripe');
 const {
   terminalizeDuplicateCheckout,
-  verifyDuplicateRefundTarget
+  verifyDuplicateRefundTarget,
+  verifyDuplicateOrphanPreconditions
 } = require('../services/checkout/terminalizeDuplicateCheckoutService');
 const CheckoutSession = require('../models/CheckoutSession');
 
@@ -90,8 +91,15 @@ async function main() {
     '| amount:', verified.charge.amount, verified.charge.currency,
     '| refunded:', verified.charge.refunded, '| amount_refunded:', verified.charge.amount_refunded);
 
+  // Also verify the orphan/linkage preconditions (no booking, unlinked paid
+  // Payment, failed_permanent DUPLICATE_STAY_CONFLICT job) before any mutation.
+  const preconditions = await verifyDuplicateOrphanPreconditions({ session });
+  console.log('preconditions: no booking | payment',
+    preconditions.payment.status, 'unlinked | job',
+    preconditions.job.status, preconditions.job.lastErrorCode);
+
   if (!args.execute) {
-    console.log('DRY-RUN: evidence verified, no mutation performed. Re-run with --execute to apply.');
+    console.log('DRY-RUN: evidence + preconditions verified, no mutation performed. Re-run with --execute to apply.');
     await mongoose.disconnect();
     return;
   }

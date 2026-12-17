@@ -3,7 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  planWorkerReleaseSync
+  planWorkerReleaseSync,
+  applyPlan,
+  sanitizeEnv
 } = require('./sync-worker-releases.cjs');
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
@@ -152,4 +154,128 @@ test('parked arrival flags block sync', () => {
       (issue) => issue.code === 'WORKER_FLAG_MISMATCH' && issue.role === 'arrival'
     )
   );
+});
+
+function repointAction(role, name, currentExec, targetExec) {
+  return {
+    role,
+    name,
+    pmId: 1,
+    currentExec,
+    targetExec,
+    currentCwd: '/old/server',
+    targetCwd: '/new/server',
+    status: 'online',
+    action: 'repoint',
+    reason: 'different_release'
+  };
+}
+
+function fakePm2Runtime({ workers, failOnStart = new Set() } = {}) {
+  const state = new Map();
+  for (const w of workers) {
+    state.set(w.name, { name: w.name, pm2_env: { pm_exec_path: w.exec, status: 'online' } });
+  }
+  const calls = [];
+  const pm2Exec = (file, args) => {
+    calls.push([...args]);
+    const [cmd, ...rest] = args;
+    if (cmd === 'delete') {
+      state.delete(rest[0]);
+      return '';
+    }
+    if (cmd === 'start') {
+      const exec = rest[0];
+      const nameIdx = rest.indexOf('--name');
+      const name = rest[nameIdx + 1];
+      if (failOnStart.has(name)) {
+        // Fail exactly once (the repoint) so the subsequent restore can succeed.
+        failOnStart.delete(name);
+        throw new Error(`simulated pm2 start failure: ${name}`);
+      }
+      state.set(name, { name, pm2_env: { pm_exec_path: exec, status: 'online' } });
+      return '';
+    }
+    return '';
+  };
+  const listWorkers = () => Array.from(state.values());
+  return { pm2Exec, listWorkers, state, calls };
+}
+
+test('applyPlan repoints each worker to its target executable and returns results', () => {
+  const oldRoot = '/old/release/server/scripts';
+  const newRoot = '/new/release/server/scripts';
+  const plan = {
+    actions: [
+      repointAction('finalize', 'driftdwells-finalize-worker', `${oldRoot}/runCheckoutFinalizationWorker.js`, `${newRoot}/runCheckoutFinalizationWorker.js`),
+      repointAction('paid-checkout-reconciler', 'driftdwells-paid-checkout-reconciler', `${oldRoot}/runPaidCheckoutReconciler.js`, `${newRoot}/runPaidCheckoutReconciler.js`)
+    ]
+  };
+  const { pm2Exec, listWorkers, state } = fakePm2Runtime({
+    workers: plan.actions.map((a) => ({ name: a.name, exec: a.currentExec }))
+  });
+
+  const results = applyPlan(plan, { apps: [], pm2Exec, listWorkers });
+
+  assert.equal(results.filter((r) => r.outcome === 'restarted').length, 2);
+  assert.equal(state.get('driftdwells-finalize-worker').pm2_env.pm_exec_path, plan.actions[0].targetExec);
+  assert.equal(state.get('driftdwells-paid-checkout-reconciler').pm2_env.pm_exec_path, plan.actions[1].targetExec);
+});
+
+test('applyPlan restores the failed role and unwinds prior repoints on partial failure', () => {
+  const oldRoot = '/old/release/server/scripts';
+  const newRoot = '/new/release/server/scripts';
+  const finalize = repointAction('finalize', 'driftdwells-finalize-worker', `${oldRoot}/runCheckoutFinalizationWorker.js`, `${newRoot}/runCheckoutFinalizationWorker.js`);
+  const reconciler = repointAction('paid-checkout-reconciler', 'driftdwells-paid-checkout-reconciler', `${oldRoot}/runPaidCheckoutReconciler.js`, `${newRoot}/runPaidCheckoutReconciler.js`);
+  const arrival = repointAction('arrival', 'driftdwells-arrival-automation-worker', `${oldRoot}/runArrivalAutomationWorker.js`, `${newRoot}/runArrivalAutomationWorker.js`);
+  const plan = { actions: [finalize, reconciler, arrival] };
+
+  const { pm2Exec, listWorkers, state } = fakePm2Runtime({
+    workers: plan.actions.map((a) => ({ name: a.name, exec: a.currentExec })),
+    failOnStart: new Set(['driftdwells-paid-checkout-reconciler'])
+  });
+
+  assert.throws(() => applyPlan(plan, { apps: [], pm2Exec, listWorkers }), /simulated pm2 start failure/);
+
+  // Full rollback: every touched role is back on its original executable.
+  assert.equal(state.get('driftdwells-finalize-worker').pm2_env.pm_exec_path, finalize.currentExec);
+  assert.equal(state.get('driftdwells-paid-checkout-reconciler').pm2_env.pm_exec_path, reconciler.currentExec);
+  assert.equal(state.get('driftdwells-arrival-automation-worker').pm2_env.pm_exec_path, arrival.currentExec);
+});
+
+test('applyPlan leaves unrelated workers untouched', () => {
+  const oldRoot = '/old/release/server/scripts';
+  const newRoot = '/new/release/server/scripts';
+  const reconciler = repointAction('paid-checkout-reconciler', 'driftdwells-paid-checkout-reconciler', `${oldRoot}/runPaidCheckoutReconciler.js`, `${newRoot}/runPaidCheckoutReconciler.js`);
+  const plan = { actions: [reconciler] };
+  const unrelated = { name: 'driftdwells-arrival-coverage-monitor', exec: '/old/release/server/scripts/runArrivalCoverageMonitor.cjs' };
+
+  const { pm2Exec, listWorkers, state, calls } = fakePm2Runtime({
+    workers: [unrelated, { name: reconciler.name, exec: reconciler.currentExec }]
+  });
+
+  applyPlan(plan, { apps: [], pm2Exec, listWorkers });
+
+  assert.equal(state.get(unrelated.name).pm2_env.pm_exec_path, unrelated.exec);
+  assert.equal(calls.some((args) => args[0] === 'start' && args.includes(unrelated.name)), false);
+  assert.equal(calls.some((args) => args[0] === 'delete' && args[0] === 'delete' && args[1] === unrelated.name), false);
+});
+
+test('sanitizeEnv preserves role flags and drops legacy GMA + non-env keys', () => {
+  const env = sanitizeEnv({
+    FINALIZE_JOB_EXECUTE: '1',
+    BOOKING_CONFIRMATION_DELIVERY_WORKER_ENABLED: '1',
+    SPLIT_PAYMENT_COLLECTION_WORKER_ENABLED: 'true',
+    MESSAGE_DISPATCHER_ENABLED: '1',
+    MESSAGE_ORCHESTRATOR_ENABLED: '0',
+    NODE_APP_INSTANCE: '0',
+    camelCaseKey: 'x'
+  });
+  assert.equal(env.FINALIZE_JOB_EXECUTE, '1');
+  assert.equal(env.BOOKING_CONFIRMATION_DELIVERY_WORKER_ENABLED, '1');
+  assert.equal(env.SPLIT_PAYMENT_COLLECTION_WORKER_ENABLED, 'true');
+  assert.equal('MESSAGE_DISPATCHER_ENABLED' in env, false);
+  assert.equal('MESSAGE_ORCHESTRATOR_ENABLED' in env, false);
+  assert.equal('NODE_APP_INSTANCE' in env, false);
+  assert.equal('camelCaseKey' in env, false);
 });
