@@ -22,6 +22,7 @@ const PaymentResolutionIssue = require('../../models/PaymentResolutionIssue');
 const ManualReviewItem = require('../../models/ManualReviewItem');
 const Payment = require('../../models/Payment');
 const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
+const { verifyOpsAuthorization } = require('../../middleware/adminAuth');
 
 function normalizeCurrency(value) {
   return String(value || 'eur').trim().toLowerCase();
@@ -93,6 +94,18 @@ async function verifyDuplicateRefundSucceeded({ session, stripe }) {
   }
 
   return { pi, charge, refund: succeeded };
+}
+
+/**
+ * Verify an Ops operator JWT (full boundary: signature, role, active-user +
+ * token-version) and restrict the refund completion action to admin/operator
+ * roles. Returns the authenticated actor identity or null.
+ */
+async function authorizeRefundCompletionOperator({ token, secret }) {
+  const operator = await verifyOpsAuthorization({ token, secret });
+  if (!operator) return null;
+  if (!['admin', 'operator'].includes(operator.role)) return null;
+  return operator;
 }
 
 /**
@@ -168,11 +181,28 @@ async function completeDuplicateRefund({
   }
 
   // Verified financial success + ledger/job convergence gate the advancement.
-  const { charge } = await verifyDuplicateRefundSucceeded({ session, stripe });
+  const { charge, refund } = await verifyDuplicateRefundSucceeded({ session, stripe });
   await verifyDuplicateRefundLedgerAndJob({ session });
+
+  // A conflicting S0-recovery resolution hold must prevent completion entirely:
+  // an in-flight paid-orphan recovery owns this case.
+  const existingIssue = await PaymentResolutionIssue.findOne({ paymentIntentId: piId }).lean();
+  if (!existingIssue) {
+    throw new Error(`No PaymentResolutionIssue for ${piId}; cannot complete refund`);
+  }
+  const heldReview = await ManualReviewItem.findOne({
+    category: 'payment_finalization_failure',
+    entityType: 'PaymentResolutionIssue',
+    entityId: String(existingIssue._id),
+    'resolutionHold.status': 'active'
+  }).lean();
+  if (heldReview) {
+    throw new Error(`Refund completion blocked: an active recovery resolution hold exists for ${piId}`);
+  }
 
   const at = now instanceof Date ? now : new Date(now);
   const resolutionNote = String(note).slice(0, 500);
+  const refundId = String(refund?.id || '').slice(0, 200);
 
   let issueId = null;
   const mongoSession = await mongoose.startSession();
@@ -191,39 +221,49 @@ async function completeDuplicateRefund({
         );
       }
 
-      // Resolve the payment-resolution issue to `refunded` (auditable).
-      const issue = await PaymentResolutionIssue.findOneAndUpdate(
+      // Resolve the payment-resolution issue to `refunded` and persist the
+      // verified Stripe refund ID (auditable convergence).
+      const issueResult = await PaymentResolutionIssue.updateOne(
         { paymentIntentId: piId, status: 'needs_review' },
-        { $set: { status: 'refunded', resolvedAt: at, resolutionNote } },
-        { new: true, session: mongoSession }
+        {
+          $set: {
+            status: 'refunded',
+            resolvedAt: at,
+            resolutionNote,
+            'metadata.stripeRefundId': refundId
+          }
+        },
+        { session: mongoSession }
       );
+      if (issueResult.matchedCount !== 1) {
+        throw new Error(`Issue ${piId} did not converge to refunded; transaction aborted`);
+      }
+      const issue = await PaymentResolutionIssue.findOne({ paymentIntentId: piId })
+        .session(mongoSession)
+        .lean();
       issueId = issue?._id ? String(issue._id) : null;
 
-      // Resolve the linked manual-review item (auditable), if any. An active
-      // S0-recovery resolution hold must be preserved: never resolve a held
-      // review item out from under an in-flight multi-unit paid-orphan recovery.
-      if (issueId) {
-        await ManualReviewItem.updateMany(
-          {
-            category: 'payment_finalization_failure',
-            status: 'open',
-            entityType: 'PaymentResolutionIssue',
-            entityId: issueId,
-            $or: [
-              { 'resolutionHold.status': { $exists: false } },
-              { 'resolutionHold.status': null },
-              { 'resolutionHold.status': 'released' }
-            ]
-          },
-          {
-            $set: {
-              status: 'resolved',
-              updatedAt: at,
-              resolution: { resolvedAt: at, resolvedBy: String(actor).slice(0, 120), note: resolutionNote }
-            }
-          },
-          { session: mongoSession }
-        );
+      // Resolve the linked manual-review item (auditable). An active hold is
+      // already excluded pre-transaction, so a missing/held item is incomplete
+      // convergence and aborts.
+      const mriResult = await ManualReviewItem.updateMany(
+        {
+          category: 'payment_finalization_failure',
+          status: 'open',
+          entityType: 'PaymentResolutionIssue',
+          entityId: issueId
+        },
+        {
+          $set: {
+            status: 'resolved',
+            updatedAt: at,
+            resolution: { resolvedAt: at, resolvedBy: String(actor).slice(0, 120), note: resolutionNote }
+          }
+        },
+        { session: mongoSession }
+      );
+      if (mriResult.matchedCount === 0) {
+        throw new Error(`Manual-review item for ${piId} did not converge; transaction aborted`);
       }
     });
   } finally {
@@ -234,6 +274,7 @@ async function completeDuplicateRefund({
     checkoutId: session.checkoutId,
     canonicalPaymentIntentId: piId,
     chargeId: charge.id,
+    stripeRefundId: refundId,
     amountRefundedCents: Number(charge.amount_refunded || 0),
     currency: charge.currency,
     paymentDisposition: 'refunded',
@@ -246,5 +287,6 @@ async function completeDuplicateRefund({
 module.exports = {
   verifyDuplicateRefundSucceeded,
   verifyDuplicateRefundLedgerAndJob,
+  authorizeRefundCompletionOperator,
   completeDuplicateRefund
 };

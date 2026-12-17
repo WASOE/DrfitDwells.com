@@ -9,23 +9,25 @@
  * resolving the issue / manual-review item atomically. Pending, partial or
  * failed refunds are left actionable.
  *
- * Requires an authenticated Ops operator JWT (--token); the actor identity is
- * derived from the verified token, never from a free-text argument.
+ * Requires an authenticated Ops admin/operator JWT. The token is read from the
+ * process environment (OPS_AUTH_TOKEN), never a CLI argument; the signing secret
+ * (ADMIN_JWT_SECRET) and token version (ADMIN_TOKEN_VERSION) come from the
+ * process environment too (no default fallback).
  *
  * Usage:
+ *   OPS_AUTH_TOKEN=<jwt> ADMIN_JWT_SECRET=<secret> \
  *   node server/scripts/completeDuplicateRefund.cjs \
  *     --payment-intent-id pi_... [--checkout-id chk_...] \
- *     --token <ops-jwt> [--note "..."] [--dry-run|--execute] \
- *     [--env-file /path/to/server/.env]
+ *     [--note "..."] [--dry-run|--execute] [--env-file /path/to/server/.env]
  */
 const mongoose = require('mongoose');
 const Stripe = require('stripe');
 const {
   completeDuplicateRefund,
-  verifyDuplicateRefundSucceeded
+  verifyDuplicateRefundSucceeded,
+  authorizeRefundCompletionOperator
 } = require('../services/checkout/completeDuplicateRefundService');
 const CheckoutSession = require('../models/CheckoutSession');
-const { verifyOpsAuthorization } = require('../middleware/adminAuth');
 
 function parseArgs(argv) {
   const args = { execute: false };
@@ -64,22 +66,26 @@ async function main() {
   const env = args.envFile ? loadEnvFile(args.envFile) : process.env;
   const mongoUri = env.MONGODB_URI || env.MONGO_URI || env.MONGODB_URL;
   const stripeKey = env.STRIPE_SECRET_KEY;
-  const jwtSecret = env.ADMIN_JWT_SECRET;
-  const token = env.OPS_AUTH_TOKEN;
+  // Auth comes from the process environment, never from --env-file or a CLI arg.
+  const jwtSecret = process.env.ADMIN_JWT_SECRET;
+  const token = process.env.OPS_AUTH_TOKEN;
   if (!mongoUri) { console.error('Set MONGODB_URI (or --env-file).'); process.exit(2); }
   if (!stripeKey) { console.error('Set STRIPE_SECRET_KEY (or --env-file).'); process.exit(2); }
-  if (!jwtSecret) { console.error('ADMIN_JWT_SECRET must be set (no default fallback).'); process.exit(2); }
-  if (!token) { console.error('OPS_AUTH_TOKEN must be set (an Ops operator JWT, not a CLI argument).'); process.exit(4); }
+  if (!jwtSecret) { console.error('ADMIN_JWT_SECRET must be set in the process environment (no default fallback).'); process.exit(2); }
+  if (!token) { console.error('OPS_AUTH_TOKEN must be set in the process environment (an Ops operator JWT, not a CLI argument).'); process.exit(4); }
 
-  // Actual operator authorization: the actor identity comes from a verified JWT,
-  // including the active-user + token-version (revocation) checks.
-  const operator = await verifyOpsAuthorization({ token, secret: jwtSecret });
+  // Connect BEFORE database-backed authorization (validateOpsUserToken needs the DB).
+  await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 10000 });
+
+  // Actual operator authorization: verified JWT (active-user + token-version),
+  // restricted to admin/operator roles.
+  const operator = await authorizeRefundCompletionOperator({ token, secret: jwtSecret });
   if (!operator) {
+    await mongoose.disconnect();
     console.error('Authorization required: a valid, active admin/operator token is required.');
     process.exit(4);
   }
 
-  await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 10000 });
   const stripe = new Stripe(stripeKey, { apiVersion: '2025-08-27.basil' });
 
   const query = {};

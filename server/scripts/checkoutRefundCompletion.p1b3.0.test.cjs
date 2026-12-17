@@ -24,7 +24,8 @@ const {
 const {
   completeDuplicateRefund,
   verifyDuplicateRefundSucceeded,
-  verifyDuplicateRefundLedgerAndJob
+  verifyDuplicateRefundLedgerAndJob,
+  authorizeRefundCompletionOperator
 } = require('../services/checkout/completeDuplicateRefundService');
 const { createToken, verifyOpsAuthorization } = require('../middleware/adminAuth');
 const OpsUser = require('../models/OpsUser');
@@ -34,7 +35,7 @@ let replSet;
 function refundEvent(type, status, extra = {}) {
   return {
     type,
-    data: { object: { object: type.startsWith('charge') ? 'charge' : 'refund', status, payment_intent: 'pi_dup', ...extra } }
+    data: { object: { object: type.startsWith('charge') ? 'charge' : 'refund', status, payment_intent: 'pi_dup', amount: 15000, ...extra } }
   };
 }
 
@@ -131,6 +132,13 @@ test('refund.updated succeeded advances finalization to refunded', async () => {
   assert.equal(pf.status, 'refunded');
 });
 
+test('successful partial refund keeps the finalization refund_pending (actionable)', async () => {
+  await seedFinalization('refund_pending');
+  await applyLegacyFinalizationCompatibility(refundEvent('refund.updated', 'succeeded', { id: 're_1', amount: 5000 }));
+  const pf = await PaymentFinalization.findOne({ paymentIntentId: 'pi_dup' }).lean();
+  assert.equal(pf.status, 'refund_pending', 'a partial refund must stay pending, not advance to refunded');
+});
+
 test('refund.failed marks finalization refund_failed with reason', async () => {
   await seedFinalization('refund_pending');
   await applyLegacyFinalizationCompatibility(
@@ -202,14 +210,29 @@ test('complete webhook path: pending refund leaves Payment paid; replay is dedup
   pf = await PaymentFinalization.findOne({ paymentIntentId: 'pi_dup' }).lean();
   assert.equal(pf.status, 'refund_pending', 'replay must not advance the finalization');
 
-  // Succeeded refund converges both Payment and PaymentFinalization.
+  // Succeeded refund: Payment converges to partial (conservative; the refund
+  // object alone cannot prove full), PaymentFinalization converges to refunded.
   const succeededEvent = { id: 'evt_re_succeeded', ...refundEvent('refund.updated', 'succeeded', { id: 're_1' }) };
   const succeeded = await processStripeWebhookEvent(succeededEvent);
   assert.equal(succeeded.deduped, false);
   payment = await Payment.findOne({ providerReference: 'pi_dup' }).lean();
-  assert.equal(payment.status, 'refunded');
+  assert.equal(payment.status, 'partial', 'a succeeded refund-object event maps conservatively to partial');
+  assert.equal(payment.amount, 150, 'original ledger amount preserved (not overwritten by the refund)');
+  assert.equal(payment.currency, 'eur');
   pf = await PaymentFinalization.findOne({ paymentIntentId: 'pi_dup' }).lean();
   assert.equal(pf.status, 'refunded');
+
+  // The authoritative charge.refunded (full) advances the Payment to refunded,
+  // still preserving the original amount.
+  const chargeRefundedEvent = {
+    id: 'evt_charge_refunded',
+    type: 'charge.refunded',
+    data: { object: { object: 'charge', id: 'ch_dup', payment_intent: 'pi_dup', amount: 15000, amount_refunded: 15000, currency: 'eur' } }
+  };
+  await processStripeWebhookEvent(chargeRefundedEvent);
+  payment = await Payment.findOne({ providerReference: 'pi_dup' }).lean();
+  assert.equal(payment.status, 'refunded');
+  assert.equal(payment.amount, 150, 'original ledger amount preserved through the complete path');
 });
 
 // --- duplicate refund completion (persisted records) ---
@@ -224,6 +247,7 @@ test('completion advances session, issue and manual-review item on verified full
   // Persisted financial evidence: exact amount, currency and refund identity.
   assert.equal(result.paymentDisposition, 'refunded');
   assert.equal(result.chargeId, 'ch_dup');
+  assert.equal(result.stripeRefundId, 're_1');
   assert.equal(result.amountRefundedCents, 15000);
   assert.equal(result.currency, 'eur');
   assert.equal(result.actor, 'ops.tester');
@@ -234,6 +258,7 @@ test('completion advances session, issue and manual-review item on verified full
   assert.equal(i.status, 'refunded');
   assert.ok(i.resolvedAt);
   assert.match(i.resolutionNote, /verified full refund/);
+  assert.equal(i.metadata?.stripeRefundId, 're_1', 'verified Stripe refund ID persisted on the issue');
   const m = await ManualReviewItem.findById(mri._id).lean();
   assert.equal(m.status, 'resolved');
   assert.equal(m.resolution.resolvedBy, 'ops.tester');
@@ -259,21 +284,19 @@ test('completion refuses when no succeeded full-amount Stripe refund object exis
   assert.equal(s.paymentDisposition, 'refund_required', 'no advancement without a succeeded refund object');
 });
 
-test('completion preserves an active recovery resolution hold (does not resolve the held MRI)', async () => {
-  const { session, issue, mri } = await seedCompletion();
+test('completion is blocked by an active recovery resolution hold', async () => {
+  const { session, mri } = await seedCompletion();
   await ManualReviewItem.updateOne(
     { _id: mri._id },
     { $set: { 'resolutionHold.status': 'active', 'resolutionHold.heldAt': new Date() } }
   );
-  await completeDuplicateRefund({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: refundedStripe(), actor: 'ops.tester' });
-
-  const m = await ManualReviewItem.findById(mri._id).lean();
-  assert.equal(m.status, 'open', 'an active recovery resolution hold must be preserved');
-  // The session and issue still advance; only the held review item is left alone.
+  await assert.rejects(
+    () => completeDuplicateRefund({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: refundedStripe(), actor: 'ops.tester' }),
+    /active recovery resolution hold/
+  );
+  // Nothing advances while a conflicting recovery hold exists.
   const s = await CheckoutSession.findById(session._id).lean();
-  assert.equal(s.paymentDisposition, 'refunded');
-  const i = await PaymentResolutionIssue.findById(issue._id).lean();
-  assert.equal(i.status, 'refunded');
+  assert.equal(s.paymentDisposition, 'refund_required');
 });
 
 test('completion refuses a partial refund and leaves the session actionable', async () => {
@@ -411,4 +434,32 @@ test('verifyOpsAuthorization enforces the full Ops boundary (role, signature, ac
 
   await OpsUser.updateOne({ _id: user._id }, { $set: { isActive: false } });
   assert.equal(await verifyOpsAuthorization({ token: goodUserToken, secret }), null, 'inactive user rejected');
+});
+
+test('authorizeRefundCompletionOperator (CLI path) restricts to admin/operator and rejects cleaner', async () => {
+  const secret = 'test-secret';
+  const now = Math.floor(Date.now() / 1000);
+  const makeToken = (payload) => createToken({ tv: '1', iat: now, exp: now + 3600, ...payload }, secret);
+
+  const adminToken = makeToken({ sub: 'ops.admin', role: 'admin' });
+  const operatorToken = makeToken({ sub: 'ops.operator', role: 'operator' });
+  const cleanerToken = makeToken({ sub: 'ops.cleaner', role: 'cleaner' });
+
+  // The CLI path authorizes admin/operator and rejects cleaner.
+  assert.deepEqual(await authorizeRefundCompletionOperator({ token: adminToken, secret }), { actorId: 'ops.admin', role: 'admin', src: 'legacy_env' });
+  assert.deepEqual(await authorizeRefundCompletionOperator({ token: operatorToken, secret }), { actorId: 'ops.operator', role: 'operator', src: 'legacy_env' });
+  assert.equal(await authorizeRefundCompletionOperator({ token: cleanerToken, secret }), null, 'cleaner is rejected for the refund-completion action');
+  assert.equal(await authorizeRefundCompletionOperator({ token: 'garbage.token', secret }), null, 'invalid signature rejected');
+  assert.equal(await authorizeRefundCompletionOperator({ token: null, secret }), null, 'missing token rejected');
+
+  // ops_user path: active operator passes, inactive or revoked fails.
+  const user = await OpsUser.create({
+    email: 'op2@example.com', name: 'Op2', passwordHash: 'x', role: 'operator', isActive: true, tokenVersion: 1
+  });
+  const userId = String(user._id);
+  const goodUserToken = makeToken({ sub: userId, role: 'operator', src: 'ops_user', tvUser: 1 });
+  assert.deepEqual(await authorizeRefundCompletionOperator({ token: goodUserToken, secret }), { actorId: userId, role: 'operator', src: 'ops_user' });
+
+  await OpsUser.updateOne({ _id: user._id }, { $set: { isActive: false } });
+  assert.equal(await authorizeRefundCompletionOperator({ token: goodUserToken, secret }), null, 'inactive user rejected');
 });

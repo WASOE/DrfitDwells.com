@@ -170,23 +170,26 @@ A pending `refund.created` does **not** advance `PaymentFinalization` to `refund
 After the refund is verified successful in Stripe, run the completion action — it advances the session disposition to `refunded` **only on verified financial success** and resolves the issue + its linked manual-review item with the operator identity and a note:
 
 ```bash
-# Read-only verification (no mutation; still requires an Ops token):
+# Auth comes from the process environment (never a CLI arg or --env-file):
+export ADMIN_JWT_SECRET='...'      # no default fallback
+export ADMIN_TOKEN_VERSION='...'   # must match the token's `tv`
+export OPS_AUTH_TOKEN='<admin-or-operator JWT>'
+
+# Read-only verification (no mutation; still requires a valid token):
 node server/scripts/completeDuplicateRefund.cjs \
   --payment-intent-id pi_3UmrjYITK7w1tlgb0fBODIpN \
   --env-file /home/illoc/releases/api-"$SHA"/server/.env \
-  --token "$OPS_JWT" \
   --dry-run
 
-# Apply (authenticated Ops operator — actor identity is derived from the verified JWT):
+# Apply (authenticated admin/operator — actor identity is the verified JWT subject):
 node server/scripts/completeDuplicateRefund.cjs \
   --payment-intent-id pi_3UmrjYITK7w1tlgb0fBODIpN \
   --env-file /home/illoc/releases/api-"$SHA"/server/.env \
-  --token "$OPS_JWT" \
   --note "verified full refund of duplicate pi_3UmrjY…" \
   --execute
 ```
 
-The `--token` is an Ops operator JWT (role `admin`/`operator`); the actor identity is the verified token subject — a free-text `--actor` is not accepted. The action verifies, before any write: PaymentIntent `succeeded` with the session's exact amount + currency, the charge belongs to the canonical PI and is **fully** refunded, the Payment ledger row has converged to `refunded`, and the finalization job is `terminal`. It then advances `CheckoutSession.paymentDisposition` → `refunded` (conditional on `refund_required` + canonical PI), `PaymentResolutionIssue.status` → `refunded` (+ `resolvedAt`, `resolutionNote`), and the linked `ManualReviewItem.status` → `resolved` (+ `resolution.resolvedBy = actor`), in one Mongo transaction. It is idempotent (re-run reports `alreadyCompleted`). If the charge is still pending, partially refunded or failed, it **throws and leaves the session at `refund_required`** so the refund remains actionable. (Note: `resolveManualReviewItem` only resolves a `ManualReviewItem`; it does not touch `PaymentResolutionIssue`. The completion action above is the exact procedure for converging all three.)
+`OPS_AUTH_TOKEN` is an Ops operator JWT restricted to `admin`/`operator` roles (a `cleaner` token is rejected); the actor identity is the verified token subject. The token is verified against the full OPS boundary (signature + `ADMIN_TOKEN_VERSION` +, for `ops_user` tokens, the active-user + per-user `tokenVersion`). The action verifies, before any write: the PaymentIntent is `succeeded` with the session's exact amount + currency, the charge belongs to the canonical PI and is **fully** refunded, a **succeeded full-amount Stripe Refund object** exists, the Payment ledger row has converged to `refunded`, and the finalization job is `terminal`. It then advances `CheckoutSession.paymentDisposition` → `refunded` (conditional on `refund_required` + canonical PI), `PaymentResolutionIssue.status` → `refunded` (+ `resolvedAt`, `resolutionNote`, `metadata.stripeRefundId`), and the linked `ManualReviewItem.status` → `resolved` (+ `resolution.resolvedBy = actor`), in one Mongo transaction — and **only reports success once both the issue and manual-review item have converged**. It is idempotent (re-run reports `alreadyCompleted`). It **aborts while a conflicting recovery resolution hold exists**, and throws (leaving the session at `refund_required`) if the charge is pending/partially refunded/failed.
 
 ### Final ledger verification (read-only)
 

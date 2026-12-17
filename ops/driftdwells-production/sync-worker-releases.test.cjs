@@ -280,6 +280,28 @@ test('applyPlan leaves unrelated workers untouched', () => {
   assert.equal(calls.some((args) => args[0] === 'delete' && args[0] === 'delete' && args[1] === unrelated.name), false);
 });
 
+test('applyPlan rolls back every repointed role when pm2 save fails (persistence within recovery boundary)', () => {
+  const oldRoot = '/old/release/server/scripts';
+  const newRoot = '/new/release/server/scripts';
+  const reconciler = repointAction('paid-checkout-reconciler', 'driftdwells-paid-checkout-reconciler', `${oldRoot}/runPaidCheckoutReconciler.js`, `${newRoot}/runPaidCheckoutReconciler.js`);
+  const plan = { actions: [reconciler] };
+
+  const runtime = fakePm2Runtime({
+    workers: [{ name: reconciler.name, exec: reconciler.currentExec }]
+  });
+  const failingSave = (file, args, opts) => {
+    if (args[0] === 'save') throw new Error('simulated pm2 save failure');
+    return runtime.pm2Exec(file, args, opts);
+  };
+
+  assert.throws(
+    () => applyPlan(plan, { apps: [], pm2Exec: failingSave, listWorkers: runtime.listWorkers, saveTopology: true }),
+    /simulated pm2 save failure/
+  );
+  // The repointed worker is rolled back to its original executable.
+  assert.equal(runtime.state.get(reconciler.name).pm2_env.pm_exec_path, reconciler.currentExec);
+});
+
 test('sanitizeEnv preserves role flags and drops legacy GMA + non-env keys', () => {
   const env = sanitizeEnv({
     FINALIZE_JOB_EXECUTE: '1',

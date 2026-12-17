@@ -49,10 +49,13 @@ function mapPaymentStatusFromStripeEvent(event) {
   }
   if (type === 'refund.created' || type === 'refund.updated' || type === 'refund.failed') {
     if (obj.status === 'failed' || type === 'refund.failed') return 'failed';
-    if (obj.status === 'succeeded') return 'refunded';
+    // A refund that is already `succeeded` may still be a PARTIAL refund; the
+    // refund object alone cannot prove it is full. Map conservatively to
+    // `partial` and let `charge.refunded` (which carries amount + amount_refunded)
+    // advance a full refund to `refunded`.
+    if (obj.status === 'succeeded') return 'partial';
     // Pending refund (refund.created/updated with status pending) must not change
-    // the Payment status: the money has not moved yet. Return null so the Payment
-    // row stays `paid` until Stripe confirms success (refunded) or failure.
+    // the Payment status: the money has not moved yet.
     return null;
   }
   // Fallback for other payment_intent.* events using Stripe PI status.
@@ -309,6 +312,12 @@ async function upsertCanonicalPaymentFromEvent(event) {
     }
 
     const update = { ...paymentFields };
+    if (isRefundEvent(event)) {
+      // Preserve the original ledger amounts: a refund changes only the status
+      // (and metadata), never the original amount or currency.
+      delete update.amount;
+      delete update.currency;
+    }
     if (staleEvent) {
       delete update.importedAt;
       if (currentSuccessfulState && incomingNonSuccess) {
@@ -650,17 +659,25 @@ async function applyLegacyFinalizationCompatibility(event) {
       { $set: { status: 'refund_pending', stripeRefundId: obj.id, updatedAt: new Date() } }
     );
   }
-  // A pending refund.created must NOT advance to `refunded`: only a refund that
-  // is already `succeeded` on creation, a succeeded `refund.updated`, or a FULL
-  // `charge.refunded` webhook marks the finalization refunded. A partial
-  // `charge.refunded` stays pending/actionable.
+  // A pending refund.created must NOT advance to `refunded`: only a FULL refund
+  // marks the finalization refunded. A full refund is proven by `charge.refunded`
+  // (amount_refunded === amount) or, for refund-object events, by a succeeded
+  // refund whose amount equals the finalization's original amountCents.
   const isFullChargeRefund =
     type === 'charge.refunded' && Number(obj.amount_refunded || 0) === Number(obj.amount || 0);
-  const succeededRefund =
+  const isSucceededRefundObject =
     (type === 'refund.created' && obj.status === 'succeeded') ||
-    (type === 'refund.updated' && obj.status === 'succeeded') ||
-    isFullChargeRefund;
-  if (succeededRefund) {
+    (type === 'refund.updated' && obj.status === 'succeeded');
+  if (isFullChargeRefund || isSucceededRefundObject) {
+    if (!isFullChargeRefund) {
+      // Refund-object events: confirm the succeeded refund is full before
+      // advancing; a partial success stays pending/actionable.
+      const pf = await PaymentFinalization.findOne({ paymentIntentId })
+        .select('amountCents status')
+        .lean();
+      const fullRefund = pf && Number(obj.amount || 0) === Number(pf.amountCents || 0);
+      if (!fullRefund) return;
+    }
     await PaymentFinalization.updateOne(
       { paymentIntentId, status: { $in: ['refund_pending', 'finalization_failed'] } },
       { $set: { status: 'refunded', updatedAt: new Date() } }

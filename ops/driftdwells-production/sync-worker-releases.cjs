@@ -324,9 +324,12 @@ function sanitizeEnv(env = {}) {
  * for tests (defaults are the real pm2 CLI + jlist). Repoint actions run in
  * plan order; on any failure the failed role AND every previously repointed
  * role are restored to their original executable so a partial sync never
- * strands the worker set in a mixed-release state.
+ * strands the worker set in a mixed-release state. The final topology
+ * verification + `pm2 save` also run inside this recovery boundary: if the
+ * verified topology is unhealthy or persistence fails, every repointed role is
+ * rolled back.
  */
-function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = listApps } = {}) {
+function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = listApps, releaseRoot = null, saveTopology = false } = {}) {
   const results = [];
   const repointed = [];
 
@@ -438,6 +441,34 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
       throw err;
     }
   }
+
+  // Final topology verification + persistence, inside the recovery boundary:
+  // if the verified topology is unhealthy or pm2 save fails, unwind every
+  // repointed role.
+  try {
+    if (releaseRoot) {
+      const appsAfter = listWorkers();
+      const healthIssues = verifyAppliedTopology({ apps: appsAfter, releaseRoot });
+      if (healthIssues.length) {
+        throw new Error(`Worker topology verification failed after sync: ${JSON.stringify(healthIssues)}`);
+      }
+    }
+    if (saveTopology) {
+      pm2Exec('pm2', ['save'], { encoding: 'utf8' });
+    }
+  } catch (err) {
+    const restorationFailures = [];
+    for (const done of repointed.reverse()) {
+      restorationFailures.push(
+        ...restoreWorker(done.name, done.currentExec, done.currentCwd, rawEnvFor(done))
+      );
+    }
+    if (restorationFailures.length) {
+      err.message = `${err.message} [restoration failures: ${restorationFailures.join('; ')}]`;
+    }
+    throw err;
+  }
+
   return results;
 }
 
@@ -525,15 +556,7 @@ function main() {
     console.log(JSON.stringify({ source: 'worker-release-sync', dryRun: true, ...plan }, null, 2));
     return;
   }
-  const results = applyPlan(plan, { apps });
-  // Verify effective worker configuration (flags + release exec) and runtime
-  // health (online) before persisting the accepted topology.
-  const appsAfter = listApps();
-  const healthIssues = verifyAppliedTopology({ apps: appsAfter, releaseRoot });
-  if (healthIssues.length) {
-    throw new Error(`Worker topology verification failed after sync: ${JSON.stringify(healthIssues)}`);
-  }
-  pm2(['save']);
+  const results = applyPlan(plan, { apps, releaseRoot, saveTopology: true });
   console.log(
     JSON.stringify({ source: 'worker-release-sync', dryRun: false, pm2Saved: true, ...plan, results }, null, 2)
   );
