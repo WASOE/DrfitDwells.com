@@ -15,6 +15,7 @@ const ManualReviewItem = require('../models/ManualReviewItem');
 const PaymentFinalization = require('../models/PaymentFinalization');
 const Payment = require('../models/Payment');
 const CheckoutFinalizationJob = require('../models/CheckoutFinalizationJob');
+const Booking = require('../models/Booking');
 const StripeEventEvidence = require('../models/StripeEventEvidence');
 const {
   applyLegacyFinalizationCompatibility,
@@ -23,10 +24,10 @@ const {
 const {
   completeDuplicateRefund,
   verifyDuplicateRefundSucceeded,
-  verifyDuplicateRefundLedgerAndJob,
-  verifyOperatorAuthorization
+  verifyDuplicateRefundLedgerAndJob
 } = require('../services/checkout/completeDuplicateRefundService');
-const { createToken } = require('../middleware/adminAuth');
+const { createToken, verifyOpsAuthorization } = require('../middleware/adminAuth');
+const OpsUser = require('../models/OpsUser');
 
 let replSet;
 
@@ -44,7 +45,12 @@ function refundedStripe({ refunded = true, amountRefunded = 15000, amount = 1500
   };
   return {
     paymentIntents: { retrieve: async () => pi },
-    charges: { retrieve: async (id) => (id === 'ch_dup' ? charge : null) }
+    charges: { retrieve: async (id) => (id === 'ch_dup' ? charge : null) },
+    refunds: {
+      list: async () => ({
+        data: [{ id: 're_1', status: 'succeeded', charge: 'ch_dup', amount, currency: 'eur' }]
+      })
+    }
   };
 }
 
@@ -90,7 +96,7 @@ test.before(async () => {
     CheckoutSession.syncIndexes(), PaymentResolutionIssue.syncIndexes(),
     ManualReviewItem.syncIndexes(), PaymentFinalization.syncIndexes(),
     Payment.syncIndexes(), CheckoutFinalizationJob.syncIndexes(),
-    StripeEventEvidence.syncIndexes()
+    StripeEventEvidence.syncIndexes(), OpsUser.syncIndexes()
   ]);
 });
 
@@ -99,7 +105,7 @@ test.beforeEach(async () => {
     CheckoutSession.deleteMany({}), PaymentResolutionIssue.deleteMany({}),
     ManualReviewItem.deleteMany({}), PaymentFinalization.deleteMany({}),
     Payment.deleteMany({}), CheckoutFinalizationJob.deleteMany({}),
-    StripeEventEvidence.collection.deleteMany({})
+    StripeEventEvidence.collection.deleteMany({}), OpsUser.deleteMany({})
   ]);
 });
 
@@ -152,6 +158,25 @@ test('repeated succeeded events are idempotent', async () => {
   assert.equal(pf.status, 'refunded');
 });
 
+test('partial charge.refunded does not advance PaymentFinalization to refunded', async () => {
+  await seedFinalization('refund_pending');
+  await applyLegacyFinalizationCompatibility({
+    type: 'charge.refunded',
+    data: { object: { object: 'charge', id: 'ch_dup', payment_intent: 'pi_dup', amount: 15000, amount_refunded: 5000 } }
+  });
+  const pf = await PaymentFinalization.findOne({ paymentIntentId: 'pi_dup' }).lean();
+  assert.equal(pf.status, 'refund_pending', 'partial refund must stay pending, not advance to refunded');
+});
+
+test('stale refund.failed does not regress an already-refunded finalization', async () => {
+  await seedFinalization('refunded');
+  await applyLegacyFinalizationCompatibility(
+    refundEvent('refund.failed', 'failed', { id: 're_1', failure_reason: 'expired_or_canceled' })
+  );
+  const pf = await PaymentFinalization.findOne({ paymentIntentId: 'pi_dup' }).lean();
+  assert.equal(pf.status, 'refunded', 'a stale failure must not regress a succeeded refund');
+});
+
 // --- complete webhook ingestion path (processStripeWebhookEvent) ---
 
 test('complete webhook path: pending refund leaves Payment paid; replay is deduped; succeeded converges', async () => {
@@ -190,13 +215,19 @@ test('complete webhook path: pending refund leaves Payment paid; replay is dedup
 // --- duplicate refund completion (persisted records) ---
 
 test('completion advances session, issue and manual-review item on verified full refund', async () => {
-  const { session, issue, mri } = await seedCompletion();
+  const { session, issue, mri, payment, job } = await seedCompletion();
   const result = await completeDuplicateRefund({
     checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup',
     stripe: refundedStripe(), actor: 'ops.tester', note: 'verified full refund'
   });
 
+  // Persisted financial evidence: exact amount, currency and refund identity.
   assert.equal(result.paymentDisposition, 'refunded');
+  assert.equal(result.chargeId, 'ch_dup');
+  assert.equal(result.amountRefundedCents, 15000);
+  assert.equal(result.currency, 'eur');
+  assert.equal(result.actor, 'ops.tester');
+
   const s = await CheckoutSession.findById(session._id).lean();
   assert.equal(s.paymentDisposition, 'refunded');
   const i = await PaymentResolutionIssue.findById(issue._id).lean();
@@ -206,6 +237,43 @@ test('completion advances session, issue and manual-review item on verified full
   const m = await ManualReviewItem.findById(mri._id).lean();
   assert.equal(m.status, 'resolved');
   assert.equal(m.resolution.resolvedBy, 'ops.tester');
+
+  // Original payment/ledger preserved: the duplicate Payment stays unlinked and
+  // the finalization job stays terminal — no booking is created.
+  const p = await Payment.findById(payment._id).lean();
+  assert.equal(p.reservationId, null, 'duplicate payment remains unlinked (no booking adoption)');
+  const j = await CheckoutFinalizationJob.findById(job._id).lean();
+  assert.equal(j.resolutionStatus, 'terminal');
+  assert.equal(await Booking.countDocuments({ stripePaymentIntentId: 'pi_dup' }), 0);
+});
+
+test('completion refuses when no succeeded full-amount Stripe refund object exists', async () => {
+  const { session } = await seedCompletion();
+  const stripe = refundedStripe();
+  stripe.refunds.list = async () => ({ data: [{ id: 're_1', status: 'failed', charge: 'ch_dup', amount: 15000, currency: 'eur' }] });
+  await assert.rejects(
+    () => completeDuplicateRefund({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe, actor: 'ops.tester' }),
+    /No succeeded full-amount Stripe refund object/
+  );
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentDisposition, 'refund_required', 'no advancement without a succeeded refund object');
+});
+
+test('completion preserves an active recovery resolution hold (does not resolve the held MRI)', async () => {
+  const { session, issue, mri } = await seedCompletion();
+  await ManualReviewItem.updateOne(
+    { _id: mri._id },
+    { $set: { 'resolutionHold.status': 'active', 'resolutionHold.heldAt': new Date() } }
+  );
+  await completeDuplicateRefund({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: refundedStripe(), actor: 'ops.tester' });
+
+  const m = await ManualReviewItem.findById(mri._id).lean();
+  assert.equal(m.status, 'open', 'an active recovery resolution hold must be preserved');
+  // The session and issue still advance; only the held review item is left alone.
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentDisposition, 'refunded');
+  const i = await PaymentResolutionIssue.findById(issue._id).lean();
+  assert.equal(i.status, 'refunded');
 });
 
 test('completion refuses a partial refund and leaves the session actionable', async () => {
@@ -311,25 +379,36 @@ test('completion refuses when the finalization job is not terminal', async () =>
   );
 });
 
-test('verifyOperatorAuthorization accepts a valid admin/operator token and rejects others', () => {
+test('verifyOpsAuthorization enforces the full Ops boundary (role, signature, active-user, token-version)', async () => {
   const secret = 'test-secret';
-  const adminToken = createToken(
-    { sub: 'ops.tester', role: 'admin', tv: '1', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600 },
-    secret
-  );
-  const operatorToken = createToken(
-    { sub: 'ops.tester2', role: 'operator', tv: '1', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600 },
-    secret
-  );
-  const cleanerToken = createToken(
-    { sub: 'cleaner', role: 'cleaner', tv: '1', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600 },
-    secret
-  );
+  const now = Math.floor(Date.now() / 1000);
+  const makeToken = (payload) => createToken({ tv: '1', iat: now, exp: now + 3600, ...payload }, secret);
 
-  assert.deepEqual(verifyOperatorAuthorization({ token: adminToken, secret }), { actorId: 'ops.tester', role: 'admin' });
-  assert.deepEqual(verifyOperatorAuthorization({ token: operatorToken, secret }), { actorId: 'ops.tester2', role: 'operator' });
-  assert.equal(verifyOperatorAuthorization({ token: cleanerToken, secret }), null, 'cleaner is not authorized');
-  assert.equal(verifyOperatorAuthorization({ token: 'garbage.token', secret }), null, 'invalid signature rejected');
-  assert.equal(verifyOperatorAuthorization({ token: adminToken, secret: 'wrong-secret' }), null, 'wrong secret rejected');
-  assert.equal(verifyOperatorAuthorization({ token: null, secret }), null, 'missing token rejected');
+  // Legacy env tokens (no src) are authorized by signature + role only.
+  const adminToken = makeToken({ sub: 'ops.tester', role: 'admin' });
+  const operatorToken = makeToken({ sub: 'ops.tester2', role: 'operator' });
+  const cleanerToken = makeToken({ sub: 'cleaner', role: 'cleaner' });
+
+  assert.deepEqual(await verifyOpsAuthorization({ token: adminToken, secret }), { actorId: 'ops.tester', role: 'admin', src: 'legacy_env' });
+  assert.deepEqual(await verifyOpsAuthorization({ token: operatorToken, secret }), { actorId: 'ops.tester2', role: 'operator', src: 'legacy_env' });
+  // `cleaner` is a valid role in the existing OPS boundary (VALID_ROLES); the
+  // boundary reuses adminAuth exactly.
+  assert.deepEqual(await verifyOpsAuthorization({ token: cleanerToken, secret }), { actorId: 'cleaner', role: 'cleaner', src: 'legacy_env' });
+  assert.equal(await verifyOpsAuthorization({ token: 'garbage.token', secret }), null, 'invalid signature rejected');
+  assert.equal(await verifyOpsAuthorization({ token: adminToken, secret: 'wrong-secret' }), null, 'wrong secret rejected');
+  assert.equal(await verifyOpsAuthorization({ token: null, secret }), null, 'missing token rejected');
+
+  // ops_user tokens must pass the active-user + token-version (revocation) checks.
+  const user = await OpsUser.create({
+    email: 'op@example.com', name: 'Op', passwordHash: 'x', role: 'operator', isActive: true, tokenVersion: 1
+  });
+  const userId = String(user._id);
+  const goodUserToken = makeToken({ sub: userId, role: 'operator', src: 'ops_user', tvUser: 1 });
+  assert.deepEqual(await verifyOpsAuthorization({ token: goodUserToken, secret }), { actorId: userId, role: 'operator', src: 'ops_user' });
+
+  const revokedToken = makeToken({ sub: userId, role: 'operator', src: 'ops_user', tvUser: 2 });
+  assert.equal(await verifyOpsAuthorization({ token: revokedToken, secret }), null, 'token-version mismatch (revoked) rejected');
+
+  await OpsUser.updateOne({ _id: user._id }, { $set: { isActive: false } });
+  assert.equal(await verifyOpsAuthorization({ token: goodUserToken, secret }), null, 'inactive user rejected');
 });

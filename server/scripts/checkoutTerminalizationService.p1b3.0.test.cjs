@@ -365,3 +365,34 @@ test('genuine transactional race: a concurrent transactional booking-link aborts
   assert.equal(s.paymentDisposition, 'none', 'terminalization wrote nothing');
   assert.ok(s.bookingId, 'the concurrent link is preserved');
 });
+
+test('concurrent write DURING the terminalization transaction aborts (write-conflict + retry)', async () => {
+  const { session } = await seed();
+  const stripe = buildStripe();
+  const linkedBookingId = new mongoose.Types.ObjectId();
+
+  const result = await terminalizeDuplicateCheckout({
+    checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe,
+    // Inject a concurrent transaction INSIDE the terminalization transaction,
+    // after its snapshot reads but before its write.
+    _testHookBeforeSessionWrite: async () => {
+      const otherSession = await mongoose.startSession();
+      try {
+        await otherSession.withTransaction(async () => {
+          await CheckoutSession.updateOne(
+            { _id: session._id },
+            { $set: { bookingId: linkedBookingId } },
+            { session: otherSession }
+          );
+        });
+      } finally {
+        await otherSession.endSession();
+      }
+    }
+  }).then(() => null, (err) => err);
+
+  assert.ok(result instanceof Error, 'a concurrent write during the transaction must abort terminalization');
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(String(s.bookingId), String(linkedBookingId), 'the concurrent link is preserved');
+  assert.equal(s.paymentDisposition, 'none', 'terminalization wrote nothing');
+});

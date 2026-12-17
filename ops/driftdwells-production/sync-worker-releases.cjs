@@ -441,6 +441,40 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
   return results;
 }
 
+/**
+ * Verify every authorized role is online, on the target release executable, and
+ * carrying the expected flags, before the topology is persisted. Returns a list
+ * of issues (empty = healthy).
+ */
+function verifyAppliedTopology({ apps, releaseRoot }) {
+  const issues = [];
+  for (const role of ROLES) {
+    const matches = apps.filter((app) => role.match.test(workerIdentity(app)));
+    if (matches.length === 0) {
+      if (role.required) issues.push({ code: 'WORKER_ROLE_MISSING', role: role.id });
+      continue;
+    }
+    if (matches.length > 1) {
+      issues.push({ code: 'WORKER_ROLE_DUPLICATE', role: role.id, count: matches.length });
+      continue;
+    }
+    const app = matches[0];
+    if (app?.pm2_env?.status !== 'online') {
+      issues.push({ code: 'WORKER_NOT_ONLINE', role: role.id, status: app?.pm2_env?.status || null });
+    }
+    const exec = app?.pm2_env?.pm_exec_path || '';
+    if (!exec.startsWith(releaseRoot)) {
+      issues.push({ code: 'WORKER_EXEC_OUTSIDE_RELEASE', role: role.id, exec });
+    }
+    for (const [key, expected] of Object.entries(role.expectedFlags)) {
+      if (flag(app?.pm2_env?.[key]) !== expected) {
+        issues.push({ code: 'WORKER_FLAG_MISMATCH', role: role.id, key, expected, actual: flag(app?.pm2_env?.[key]) });
+      }
+    }
+  }
+  return issues;
+}
+
 function parseArgs(argv) {
   const out = { sha: null, releaseRoot: null, apply: false, confirmed: false };
   for (let i = 2; i < argv.length; i += 1) {
@@ -492,7 +526,13 @@ function main() {
     return;
   }
   const results = applyPlan(plan, { apps });
-  // Persist the accepted worker topology so a PM2 restart reproduces it.
+  // Verify effective worker configuration (flags + release exec) and runtime
+  // health (online) before persisting the accepted topology.
+  const appsAfter = listApps();
+  const healthIssues = verifyAppliedTopology({ apps: appsAfter, releaseRoot });
+  if (healthIssues.length) {
+    throw new Error(`Worker topology verification failed after sync: ${JSON.stringify(healthIssues)}`);
+  }
   pm2(['save']);
   console.log(
     JSON.stringify({ source: 'worker-release-sync', dryRun: false, pm2Saved: true, ...plan, results }, null, 2)
@@ -520,6 +560,7 @@ module.exports = {
   planWorkerReleaseSync,
   applyPlan,
   sanitizeEnv,
+  verifyAppliedTopology,
   defaultReadSha,
   discoverReleaseRoot
 };

@@ -209,7 +209,7 @@ node server/scripts/reportUnfinalizedCheckoutPayments.js   # read-only (rejects 
 
 **Step 1 — API rollback:** B3.0 is additive and rollback-safe. Rollback is a **separate guarded cutover with a new plan**, not a re-run of the forward plan. `deploy-api-guarded.cjs` always promotes the plan's **candidate** role to production, and a composite attestation is only valid in its declared roles — `cb1b11e3-arrival-hotfix` is scoped `['current','rollback']`, so the hotfixed `api-cb1b11e3-arrival` release **cannot be the candidate**. Instead:
 
-- **`candidate`** = a **fresh pure package of the prior release** (packaged after PR #105, so its manifest already contains the arrival-hotfix blob `2179480b`). No attestation → it may be promoted.
+- **`candidate`** = a **reproducible rollback commit** — branch `fix/b3.0-rollback-cb1b11e3-hotfix`, commit `4a3afbf369ce5133acb7ccf7fe8db63fc286477e` — which is `cb1b11e3` + the legitimate arrival hotfix (`retireLegacyArrivalJobs.cjs` = `2179480b`) and **excludes B3.0**. Its packaged manifest is internally consistent (`sha 4a3afbf3…`, 1096 files, the hotfix blob present as a pure file), so it needs no composite attestation and may be promoted.
 - **`rollback`** = the attested `api-cb1b11e3-arrival` (composite `cb1b11e3-arrival-hotfix`, scope `['current','rollback']`) — the restore-on-failure net.
 - **`current`** = the live B3.0 release.
 
@@ -218,8 +218,9 @@ Three distinct PM2 IDs are required (current = live B3.0, candidate = prior-rele
 ```json
 {
   "current":   { "id": <live-b3.0-pm2-id>, "root": "/home/illoc/releases/api-<b3.0-sha>", "sha": "<b3.0-sha>", "manifest": "..." },
-  "candidate": { "id": <prior-pure-pm2-id>, "root": "/home/illoc/releases/api-cb1b11e3-rollback",
-                 "sha": "<prior-release-sha>", "manifest": "/home/illoc/releases/api-cb1b11e3-rollback/release.manifest.json" },
+  "candidate": { "id": <prior-pure-pm2-id>, "root": "/home/illoc/releases/api-4a3afbf3-rollback",
+                 "sha": "4a3afbf369ce5133acb7ccf7fe8db63fc286477e",
+                 "manifest": "/home/illoc/releases/api-4a3afbf3-rollback/release.manifest.json" },
   "rollback":  { "id": <attested-pm2-id>, "root": "/home/illoc/releases/api-cb1b11e3-arrival",
                  "sha": "cb1b11e3ad7d35e4190c148217fa1f520041894d",
                  "manifest": "/home/illoc/releases/api-cb1b11e3-arrival/release.manifest.json",
@@ -228,17 +229,20 @@ Three distinct PM2 IDs are required (current = live B3.0, candidate = prior-rele
 ```
 
 ```bash
+# Package the reproducible rollback candidate:
+node ops/driftdwells-production/package-api-release.cjs 4a3afbf369ce5133acb7ccf7fe8db63fc286477e /home/illoc/releases/api-4a3afbf3-rollback
+
 node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --candidate   # probe
 node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --rollback    # probe
 node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json                # preflight
 node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --cutover       # promote candidate (pure prior release)
 ```
 
-**Step 2 — worker rollback:** with the API back on `cb1b11e3`, re-pin the workers to the same prior release the same guarded way:
+**Step 2 — worker rollback:** with the API back on the prior release, re-pin the workers to the same prior release the same guarded way (the rollback commit's `ecosystem.config.cjs` and worker scripts are identical to `cb1b11e3`, so `sync-worker-releases` scope/flags match):
 
 ```bash
-node ops/driftdwells-production/sync-worker-releases.cjs --sha cb1b11e3ad7d35e4190c148217fa1f520041894d \
-  --release-root /home/illoc/releases/api-cb1b11e3-arrival --apply --confirm-worker-sync
+node ops/driftdwells-production/sync-worker-releases.cjs --sha 4a3afbf369ce5133acb7ccf7fe8db63fc286477e \
+  --release-root /home/illoc/releases/api-4a3afbf3-rollback --apply --confirm-worker-sync
 ```
 
 The refund, once issued, is irreversible and must not be reverted by code rollback.

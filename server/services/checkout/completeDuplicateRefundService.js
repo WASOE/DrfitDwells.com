@@ -22,7 +22,6 @@ const PaymentResolutionIssue = require('../../models/PaymentResolutionIssue');
 const ManualReviewItem = require('../../models/ManualReviewItem');
 const Payment = require('../../models/Payment');
 const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
-const { verifyToken } = require('../../middleware/adminAuth');
 
 function normalizeCurrency(value) {
   return String(value || 'eur').trim().toLowerCase();
@@ -72,7 +71,28 @@ async function verifyDuplicateRefundSucceeded({ session, stripe }) {
       `Charge ${charge.id} is only partially refunded (${charge.amount_refunded}/${charge.amount}); keep the refund actionable`
     );
   }
-  return { pi, charge };
+
+  // Verify the successful Stripe Refund object itself (not just the charge's
+  // refunded flag): there must be a succeeded refund for the full charge amount
+  // with the matching currency and charge identity.
+  if (!stripe.refunds || typeof stripe.refunds.list !== 'function') {
+    throw new Error('Stripe client must support refunds.list for refund verification');
+  }
+  const refunds = await stripe.refunds.list({ charge: chargeId, limit: 10 });
+  const succeeded = (refunds?.data || []).find(
+    (r) =>
+      String(r.status || '') === 'succeeded' &&
+      String(r.charge || '') === chargeId &&
+      Number(r.amount) === Number(charge.amount)
+  );
+  if (!succeeded) {
+    throw new Error(`No succeeded full-amount Stripe refund object for charge ${chargeId}`);
+  }
+  if (normalizeCurrency(succeeded.currency) !== normalizeCurrency(session.currency)) {
+    throw new Error(`Refund currency ${succeeded.currency} != session ${session.currency}`);
+  }
+
+  return { pi, charge, refund: succeeded };
 }
 
 /**
@@ -107,16 +127,6 @@ async function verifyDuplicateRefundLedgerAndJob({ session }) {
  * `actor` must come from a signed token (role admin/operator), not a free-text
  * argument.
  */
-function verifyOperatorAuthorization({ token, secret }) {
-  if (!token || !secret) return null;
-  const payload = verifyToken(String(token), String(secret));
-  if (!payload) return null;
-  if (!['admin', 'operator'].includes(payload.role)) return null;
-  return {
-    actorId: payload.sub ? String(payload.sub) : payload.role,
-    role: payload.role
-  };
-}
 
 /**
  * Atomically complete a verified duplicate refund.
@@ -189,14 +199,21 @@ async function completeDuplicateRefund({
       );
       issueId = issue?._id ? String(issue._id) : null;
 
-      // Resolve the linked manual-review item (auditable), if any.
+      // Resolve the linked manual-review item (auditable), if any. An active
+      // S0-recovery resolution hold must be preserved: never resolve a held
+      // review item out from under an in-flight multi-unit paid-orphan recovery.
       if (issueId) {
         await ManualReviewItem.updateMany(
           {
             category: 'payment_finalization_failure',
             status: 'open',
             entityType: 'PaymentResolutionIssue',
-            entityId: issueId
+            entityId: issueId,
+            $or: [
+              { 'resolutionHold.status': { $exists: false } },
+              { 'resolutionHold.status': null },
+              { 'resolutionHold.status': 'released' }
+            ]
           },
           {
             $set: {
@@ -229,6 +246,5 @@ async function completeDuplicateRefund({
 module.exports = {
   verifyDuplicateRefundSucceeded,
   verifyDuplicateRefundLedgerAndJob,
-  verifyOperatorAuthorization,
   completeDuplicateRefund
 };

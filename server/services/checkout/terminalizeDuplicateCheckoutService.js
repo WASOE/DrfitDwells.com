@@ -132,7 +132,8 @@ async function terminalizeDuplicateCheckout({
   paymentIntentId = null,
   reason = DEFAULT_REASON,
   stripe = null,
-  now = new Date()
+  now = new Date(),
+  _testHookBeforeSessionWrite = null
 } = {}) {
   const query = {};
   if (paymentIntentId) query.canonicalPaymentIntentId = String(paymentIntentId).trim();
@@ -189,6 +190,13 @@ async function terminalizeDuplicateCheckout({
         throw new Error(
           `Payment ${piId} linkage/state changed during terminalization; transaction aborted`
         );
+      }
+
+      // Test-only injection point (no-op in production): lets a race test commit
+      // a concurrent write AFTER the transaction's snapshot reads but BEFORE its
+      // write, exercising MongoDB write-conflict + retry.
+      if (typeof _testHookBeforeSessionWrite === 'function') {
+        await _testHookBeforeSessionWrite();
       }
 
       // Conditional update re-asserts the orphan + paid + canonical-ownership

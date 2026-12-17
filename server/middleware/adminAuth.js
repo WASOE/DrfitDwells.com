@@ -69,6 +69,30 @@ async function validateOpsUserToken(payload) {
   return true;
 }
 
+/**
+ * Reusable Ops authorization boundary (shared with the middleware). Verifies the
+ * token signature, role, and — for ops_user tokens — the active-user + token
+ * version (revocation) checks. Returns the authenticated identity or null.
+ */
+async function verifyOpsAuthorization({ token, secret }) {
+  if (!token || !secret) return null;
+  const payload = verifyToken(String(token), String(secret));
+  if (!payload) return null;
+  const role = VALID_ROLES.has(payload.role) ? payload.role : null;
+  if (!role) return null;
+  if (payload.src === 'ops_user') {
+    const valid = await validateOpsUserToken(payload);
+    if (!valid) return null;
+  }
+  const subject =
+    payload.sub != null && String(payload.sub).trim() !== '' ? String(payload.sub).trim() : role;
+  return {
+    actorId: subject,
+    role,
+    src: payload.src === 'ops_user' ? 'ops_user' : 'legacy_env'
+  };
+}
+
 // Middleware to protect admin routes
 const adminAuth = async (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -140,5 +164,6 @@ const adminAuth = async (req, res, next) => {
 module.exports = {
   createToken,
   verifyToken,
+  verifyOpsAuthorization,
   adminAuth
 };

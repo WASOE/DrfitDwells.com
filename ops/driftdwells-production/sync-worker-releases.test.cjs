@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const {
   planWorkerReleaseSync,
   applyPlan,
-  sanitizeEnv
+  sanitizeEnv,
+  verifyAppliedTopology
 } = require('./sync-worker-releases.cjs');
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
@@ -296,6 +297,40 @@ test('sanitizeEnv preserves role flags and drops legacy GMA + non-env keys', () 
   assert.equal('MESSAGE_ORCHESTRATOR_ENABLED' in env, false);
   assert.equal('NODE_APP_INSTANCE' in env, false);
   assert.equal('camelCaseKey' in env, false);
+});
+
+test('verifyAppliedTopology flags offline, wrong-release and flag-mismatch workers', () => {
+  const releaseRoot = ROOT;
+  // cleanApps() uses ROOT for all exec paths and correct flags.
+  const healthy = cleanApps();
+  assert.deepEqual(verifyAppliedTopology({ apps: healthy, releaseRoot }), []);
+
+  // Offline worker is flagged.
+  const offline = cleanApps();
+  offline.find((a) => a.name.includes('finalize-worker')).pm2_env.status = 'stopped';
+  assert.ok(
+    verifyAppliedTopology({ apps: offline, releaseRoot }).some((i) => i.code === 'WORKER_NOT_ONLINE' && i.role === 'finalize')
+  );
+
+  // Wrong release executable is flagged.
+  const wrongExec = cleanApps();
+  wrongExec.find((a) => a.name.includes('finalize-worker')).pm2_env.pm_exec_path = '/other/release/server/scripts/runCheckoutFinalizationWorker.js';
+  assert.ok(
+    verifyAppliedTopology({ apps: wrongExec, releaseRoot }).some((i) => i.code === 'WORKER_EXEC_OUTSIDE_RELEASE' && i.role === 'finalize')
+  );
+
+  // Flag mismatch is flagged.
+  const wrongFlag = cleanApps();
+  wrongFlag.find((a) => a.name.includes('finalize-worker')).pm2_env.FINALIZE_JOB_EXECUTE = '0';
+  assert.ok(
+    verifyAppliedTopology({ apps: wrongFlag, releaseRoot }).some((i) => i.code === 'WORKER_FLAG_MISMATCH' && i.role === 'finalize')
+  );
+
+  // Missing required role is flagged.
+  const missing = cleanApps().filter((a) => !a.name.includes('finalize-worker'));
+  assert.ok(
+    verifyAppliedTopology({ apps: missing, releaseRoot }).some((i) => i.code === 'WORKER_ROLE_MISSING' && i.role === 'finalize')
+  );
 });
 
 test('applyPlan handles deletion failure within the rollback boundary', () => {

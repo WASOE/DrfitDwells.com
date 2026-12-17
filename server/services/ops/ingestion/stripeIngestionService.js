@@ -114,7 +114,6 @@ const STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE =
 function isStripeBillingPaymentIntent(event) {
   const obj = event?.data?.object || {};
   if (obj.object !== 'payment_intent') return false;
-
   // Stripe Billing-generated PaymentIntents are handled by invoice ingestion, which
   // carries the booking/installment linkage. Some Stripe API versions omit `invoice`
   // from PI webhook payloads but retain Stripe's canonical description.
@@ -122,6 +121,16 @@ function isStripeBillingPaymentIntent(event) {
   if (invoiceId) return true;
 
   return String(obj.description || '').trim().toLowerCase() === 'payment for invoice';
+}
+
+function isRefundEvent(event) {
+  const type = event?.type;
+  return (
+    type === 'refund.created' ||
+    type === 'refund.updated' ||
+    type === 'refund.failed' ||
+    type === 'charge.refunded'
+  );
 }
 
 function extractPayoutReference(event) {
@@ -642,12 +651,15 @@ async function applyLegacyFinalizationCompatibility(event) {
     );
   }
   // A pending refund.created must NOT advance to `refunded`: only a refund that
-  // is already `succeeded` on creation, a succeeded `refund.updated`, or a
-  // `charge.refunded` webhook marks the finalization refunded.
+  // is already `succeeded` on creation, a succeeded `refund.updated`, or a FULL
+  // `charge.refunded` webhook marks the finalization refunded. A partial
+  // `charge.refunded` stays pending/actionable.
+  const isFullChargeRefund =
+    type === 'charge.refunded' && Number(obj.amount_refunded || 0) === Number(obj.amount || 0);
   const succeededRefund =
     (type === 'refund.created' && obj.status === 'succeeded') ||
     (type === 'refund.updated' && obj.status === 'succeeded') ||
-    type === 'charge.refunded';
+    isFullChargeRefund;
   if (succeededRefund) {
     await PaymentFinalization.updateOne(
       { paymentIntentId, status: { $in: ['refund_pending', 'finalization_failed'] } },
@@ -655,8 +667,10 @@ async function applyLegacyFinalizationCompatibility(event) {
     );
   }
   if ((type === 'refund.updated' && obj.status === 'failed') || type === 'refund.failed') {
+    // A stale failure event must never regress an already-refunded finalization:
+    // only transition from a pending/not-yet-refunded state.
     await PaymentFinalization.updateOne(
-      { paymentIntentId },
+      { paymentIntentId, status: { $in: ['refund_pending', 'finalization_failed'] } },
       {
         $set: {
           status: 'refund_failed',
@@ -723,10 +737,14 @@ async function processStripeWebhookEvent(event) {
     if (isSplitInvoice) {
       splitInvoiceSync = await processSplitInstallmentInvoiceEvent({ event });
     }
-    // Re-converge refund finalization on replay so an interrupted first pass
-    // (evidence persisted, but PaymentFinalization not yet advanced) still
-    // converges; the update is conditional and idempotent.
-    await applyLegacyFinalizationCompatibility(event);
+    // Refund events: re-converge BOTH the Payment row and the PaymentFinalization
+    // on replay (both idempotent) so an interrupted first pass — evidence
+    // persisted but Payment/PaymentFinalization not yet advanced — still converges.
+    if (isRefundEvent(event)) {
+      const payment = await upsertCanonicalPaymentFromEvent(event);
+      if (payment) paymentId = String(payment._id);
+      await applyLegacyFinalizationCompatibility(event);
+    }
     return {
       ok: true,
       deduped: true,

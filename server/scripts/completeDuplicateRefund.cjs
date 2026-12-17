@@ -22,11 +22,10 @@ const mongoose = require('mongoose');
 const Stripe = require('stripe');
 const {
   completeDuplicateRefund,
-  verifyDuplicateRefundSucceeded,
-  verifyOperatorAuthorization
+  verifyDuplicateRefundSucceeded
 } = require('../services/checkout/completeDuplicateRefundService');
 const CheckoutSession = require('../models/CheckoutSession');
-const authDefaults = require('../config/defaults');
+const { verifyOpsAuthorization } = require('../middleware/adminAuth');
 
 function parseArgs(argv) {
   const args = { execute: false };
@@ -34,7 +33,6 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--payment-intent-id') args.paymentIntentId = argv[++i];
     else if (arg === '--checkout-id') args.checkoutId = argv[++i];
-    else if (arg === '--token') args.token = argv[++i];
     else if (arg === '--note') args.note = argv[++i];
     else if (arg === '--env-file') args.envFile = argv[++i];
     else if (arg === '--dry-run') args.execute = false;
@@ -66,14 +64,18 @@ async function main() {
   const env = args.envFile ? loadEnvFile(args.envFile) : process.env;
   const mongoUri = env.MONGODB_URI || env.MONGO_URI || env.MONGODB_URL;
   const stripeKey = env.STRIPE_SECRET_KEY;
-  const jwtSecret = env.ADMIN_JWT_SECRET || authDefaults.adminJwtSecret;
+  const jwtSecret = env.ADMIN_JWT_SECRET;
+  const token = env.OPS_AUTH_TOKEN;
   if (!mongoUri) { console.error('Set MONGODB_URI (or --env-file).'); process.exit(2); }
   if (!stripeKey) { console.error('Set STRIPE_SECRET_KEY (or --env-file).'); process.exit(2); }
+  if (!jwtSecret) { console.error('ADMIN_JWT_SECRET must be set (no default fallback).'); process.exit(2); }
+  if (!token) { console.error('OPS_AUTH_TOKEN must be set (an Ops operator JWT, not a CLI argument).'); process.exit(4); }
 
-  // Actual operator authorization: the actor identity comes from a verified JWT.
-  const operator = verifyOperatorAuthorization({ token: args.token, secret: jwtSecret });
+  // Actual operator authorization: the actor identity comes from a verified JWT,
+  // including the active-user + token-version (revocation) checks.
+  const operator = await verifyOpsAuthorization({ token, secret: jwtSecret });
   if (!operator) {
-    console.error('Authorization required: provide a valid admin/operator --token.');
+    console.error('Authorization required: a valid, active admin/operator token is required.');
     process.exit(4);
   }
 
