@@ -60,15 +60,29 @@ const {
   committedProductionErrors
 } = require(path.join(__dirname, 'arrivalEmailGuard.cjs'));
 const SHARED_UPLOADS = '/home/illoc/shared/driftdwells-uploads';
-const COMPOSITE_ATTESTATION = '2a47276-pr43';
-const COMPOSITE_ROOT = '/home/illoc/releases/arrival-automation-worker-2a47276c38486db90ae57782ab09f02d1135b452';
-const COMPOSITE_BASE = '2a47276c38486db90ae57782ab09f02d1135b452';
-const COMPOSITE_HOTFIX = 'b2fab550f0423e5a02f97b2cc595b36e84d100a8';
-const COMPOSITE_MANIFEST_SHA256 = 'c7ff507742f036e6384ce5fab3dd9a04b790b78249c853c325663abc97d6c253';
-const COMPOSITE_FILES = Object.freeze({
-  'ecosystem.config.cjs': ['25b82ca9b252d818a674a6033f27df2c07b53ef4', 'a0778113d4de0a2bbdc965c43c40e7b6ba46ba4f'],
-  'server/scripts/runArrivalAutomationWorker.js': ['d139b247b41877123ca867bbd3ecc18c0d8cfc9a', 'e407d4dd0e8ab5d99390d171ac69eb5d4d2fcb74'],
-  'server/services/messaging/arrival/arrivalWorkerClaimPolicy.js': ['03dc04babeee42b735f70b23ddce10aadad4355a', 'ea8a59a5194d4a14dad26b13e254ff7d83a52bff']
+const COMPOSITES = Object.freeze({
+  '2a47276-pr43': {
+    root: '/home/illoc/releases/arrival-automation-worker-2a47276c38486db90ae57782ab09f02d1135b452',
+    base: '2a47276c38486db90ae57782ab09f02d1135b452',
+    manifestSha256: 'c7ff507742f036e6384ce5fab3dd9a04b790b78249c853c325663abc97d6c253',
+    fileCount: 1002,
+    legacyName: 'driftdwells-production-2a47276c3848act17',
+    files: Object.freeze({
+      'ecosystem.config.cjs': ['25b82ca9b252d818a674a6033f27df2c07b53ef4', 'a0778113d4de0a2bbdc965c43c40e7b6ba46ba4f'],
+      'server/scripts/runArrivalAutomationWorker.js': ['d139b247b41877123ca867bbd3ecc18c0d8cfc9a', 'e407d4dd0e8ab5d99390d171ac69eb5d4d2fcb74'],
+      'server/services/messaging/arrival/arrivalWorkerClaimPolicy.js': ['03dc04babeee42b735f70b23ddce10aadad4355a', 'ea8a59a5194d4a14dad26b13e254ff7d83a52bff']
+    })
+  },
+  'cb1b11e3-arrival-hotfix': {
+    root: '/home/illoc/releases/api-cb1b11e3-arrival',
+    base: 'cb1b11e3ad7d35e4190c148217fa1f520041894d',
+    manifestSha256: '48f8b77a47ad8601ff4659fcf1661682c548511fdf232d11d708ca5f38f0c931',
+    fileCount: 1095,
+    legacyName: null,
+    files: Object.freeze({
+      'server/scripts/retireLegacyArrivalJobs.cjs': ['b432ac496790e246d4044cbd3af985fc32ed8857', '2179480bf1079de3b9a17c902328acc590abb4f8']
+    })
+  }
 });
 const pm2 = args => execFileSync('pm2', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
 const getApps = () => JSON.parse(pm2(['jlist']));
@@ -169,41 +183,51 @@ function verifyFiles(root, manifest, expectedSha) {
 }
 
 function compositeManifest(raw, role, root, item) {
-  if (role !== 'current' || root !== COMPOSITE_ROOT || item.sha !== COMPOSITE_BASE ||
-      item.attestation !== COMPOSITE_ATTESTATION) fail('Composite attestation scope mismatch');
-  if (crypto.createHash('sha256').update(raw).digest('hex') !== COMPOSITE_MANIFEST_SHA256) {
+  const composite = item.attestation != null ? COMPOSITES[item.attestation] : null;
+  if (!composite) fail('Unknown composite attestation');
+  if (role !== 'current' || root !== composite.root || item.sha !== composite.base) {
+    fail('Composite attestation scope mismatch');
+  }
+  if (crypto.createHash('sha256').update(raw).digest('hex') !== composite.manifestSha256) {
     fail('Composite original manifest fingerprint mismatch');
   }
   const manifest = JSON.parse(raw);
-  if (manifest.sha !== COMPOSITE_BASE || manifest.files?.length !== 1002) fail('Composite manifest identity mismatch');
+  if (manifest.sha !== composite.base || manifest.files?.length !== composite.fileCount) fail('Composite manifest identity mismatch');
   const seen = new Set();
   const files = manifest.files.map(file => {
-    const expected = COMPOSITE_FILES[file.path];
+    const expected = composite.files[file.path];
     if (!expected) return file;
     if (seen.has(file.path) || file.hash !== expected[0]) fail('Composite original file mismatch');
     seen.add(file.path);
     return { ...file, hash: expected[1] };
   });
-  if (seen.size !== Object.keys(COMPOSITE_FILES).length) fail('Composite hotfix files missing');
+  if (seen.size !== Object.keys(composite.files).length) fail('Composite hotfix files missing');
   return { ...manifest, files };
 }
 
 function verifyRelease(root, item, role) {
   const raw = fs.readFileSync(item.manifest);
   if (item.attestation != null) {
+    const composite = COMPOSITES[item.attestation];
+    if (!composite) fail(`Unknown composite attestation: ${item.attestation}`);
     const manifest = compositeManifest(raw, role, root, item);
-    verifyFiles(root, manifest, COMPOSITE_BASE);
-    return COMPOSITE_ATTESTATION;
+    verifyFiles(root, manifest, composite.base);
+    return item.attestation;
   }
   verifyFiles(root, JSON.parse(raw), item.sha);
   return null;
 }
 
 function currentProvenance(item) {
-  return item.attestation === COMPOSITE_ATTESTATION
-    ? { attestation: COMPOSITE_ATTESTATION, base: COMPOSITE_BASE, hotfix: COMPOSITE_HOTFIX,
-      originalManifestSha256: COMPOSITE_MANIFEST_SHA256, files: 1002, hotfixFiles: 3 }
-    : { sha: item.sha };
+  const composite = item.attestation != null ? COMPOSITES[item.attestation] : null;
+  if (!composite) return { sha: item.sha };
+  return {
+    attestation: item.attestation,
+    base: composite.base,
+    originalManifestSha256: composite.manifestSha256,
+    files: composite.fileCount,
+    hotfixFiles: Object.keys(composite.files).length
+  };
 }
 
 function effectiveEnvironment(fileEnv, pm2Env) {
@@ -397,8 +421,8 @@ function validateTopology({ apps, currentId, candidateId, rollbackId, listeners,
       const arrivalErrors = apiArrivalErrors(env);
       if (arrivalErrors.length) fail(arrivalErrors.join(' '));
     }
-    const attestedLegacyName = currentAttestation === COMPOSITE_ATTESTATION &&
-      app.name === 'driftdwells-production-2a47276c3848act17';
+    const attestedComposite = currentAttestation != null ? COMPOSITES[currentAttestation] : null;
+    const attestedLegacyName = Boolean(attestedComposite?.legacyName) && app.name === attestedComposite.legacyName;
     if (port === 5000 && !/^driftdwells-production-[a-f0-9]+$/.test(app.name) && !attestedLegacyName) {
       fail('Production API name is not unique');
     }
