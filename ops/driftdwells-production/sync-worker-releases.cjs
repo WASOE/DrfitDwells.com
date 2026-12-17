@@ -288,10 +288,10 @@ function listApps() {
   return JSON.parse(pm2(['jlist']));
 }
 
-function waitForOnline(name, timeoutMs = 30_000) {
+function waitForOnline(name, listWorkers = listApps, timeoutMs = 30_000) {
   const started = Date.now();
   for (;;) {
-    const app = listApps().find((row) => row.name === name);
+    const app = listWorkers().find((row) => row.name === name);
     if (app?.pm2_env?.status === 'online') return app;
     if (Date.now() - started > timeoutMs) {
       throw new Error(`worker ${name} did not reach online within ${timeoutMs}ms`);
@@ -319,13 +319,21 @@ function sanitizeEnv(env = {}) {
   return out;
 }
 
-function applyPlan(plan, { apps = [] } = {}) {
+/**
+ * Apply a worker-release-sync plan. `pm2Exec` and `listWorkers` are injectable
+ * for tests (defaults are the real pm2 CLI + jlist). Repoint actions run in
+ * plan order; on any failure the failed role AND every previously repointed
+ * role are restored to their original executable so a partial sync never
+ * strands the worker set in a mixed-release state. The final topology
+ * verification + `pm2 save` also run inside this recovery boundary: if the
+ * verified topology is unhealthy or persistence fails, every repointed role is
+ * rolled back.
+ */
+function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = listApps, releaseRoot = null, saveTopology = false } = {}) {
   const results = [];
-  for (const action of plan.actions) {
-    if (action.action === 'up_to_date') {
-      results.push({ role: action.role, outcome: 'up_to_date' });
-      continue;
-    }
+  const repointed = [];
+
+  const envFor = (action) => {
     const current = apps.find((app) => app.name === action.name);
     const env = sanitizeEnv(current?.pm2_env || {});
     if (action.role === 'arrival') {
@@ -335,60 +343,167 @@ function applyPlan(plan, { apps = [] } = {}) {
       env.MESSAGE_ORCHESTRATOR_ENABLED = '0';
       env.ARRIVAL_ACCESS_EMAIL_V2 = '1';
     }
-    // Preserve the live process name (production names differ from ecosystem
-    // names for the finalize worker and reconciler) and pin the executable.
-    pm2(['delete', action.name]);
+    return env;
+  };
+
+  // Exact original worker configuration, for restore: every uppercase env key of
+  // the live PM2 entry is preserved verbatim (only NODE_APP_INSTANCE and PM2
+  // internals are dropped), so a restored worker carries its original config.
+  const rawEnvFor = (action) => {
+    const current = apps.find((app) => app.name === action.name);
+    const out = {};
+    for (const [key, value] of Object.entries(current?.pm2_env || {})) {
+      if (!/^[A-Z][A-Z0-9_]*$/.test(key)) continue;
+      if (key === 'NODE_APP_INSTANCE') continue;
+      out[key] = value;
+    }
+    return out;
+  };
+
+  // Start the target executable and verify it reaches online on the exact path.
+  const startWorker = (name, exec, cwd, env) => {
+    pm2Exec(
+      'pm2',
+      ['start', exec, '--name', name, '--cwd', cwd, '--interpreter', 'node'],
+      { encoding: 'utf8', env: { ...process.env, ...env } }
+    );
+    const app = waitForOnline(name, listWorkers);
+    const liveExec = app?.pm2_env?.pm_exec_path || '';
+    if (liveExec !== exec) {
+      throw new Error(`worker ${name} still runs ${liveExec}; expected ${exec}`);
+    }
+    return app;
+  };
+
+  // Restore a role to its original executable. Removes any partially started
+  // replacement first (delete), then starts the original and verifies its
+  // executable path, working directory and online health. Returns a list of
+  // explicit failure strings (never throws) so every restoration failure is
+  // reported and unwinding of the remaining roles is not interrupted.
+  const restoreWorker = (name, exec, cwd, env) => {
+    const failures = [];
+    if (!exec) {
+      failures.push(`${name}: no original executable to restore`);
+      return failures;
+    }
     try {
-      execFileSync(
+      pm2Exec('pm2', ['delete', name], { encoding: 'utf8' });
+    } catch (err) {
+      failures.push(`${name}: delete-before-restore failed (${err.message})`);
+    }
+    try {
+      pm2Exec(
         'pm2',
-        [
-          'start',
-          action.targetExec,
-          '--name',
-          action.name,
-          '--cwd',
-          action.targetCwd,
-          '--interpreter',
-          'node'
-        ],
+        ['start', exec, '--name', name, '--cwd', cwd || path.dirname(exec), '--interpreter', 'node'],
         { encoding: 'utf8', env: { ...process.env, ...env } }
       );
-      const app = waitForOnline(action.name);
-      const exec = app.pm2_env?.pm_exec_path || '';
-      if (exec !== action.targetExec) {
-        throw new Error(
-          `worker ${action.name} still runs ${exec}; expected ${action.targetExec}`
+      const app = waitForOnline(name, listWorkers);
+      const liveExec = app?.pm2_env?.pm_exec_path || '';
+      if (liveExec !== exec) {
+        failures.push(`${name}: restored executable mismatch (${liveExec})`);
+      }
+      const liveCwd = app?.pm2_env?.pm_cwd || '';
+      if (cwd && liveCwd && liveCwd !== cwd) {
+        failures.push(`${name}: restored cwd mismatch (${liveCwd})`);
+      }
+    } catch (err) {
+      failures.push(`${name}: restore start/online failed (${err.message})`);
+    }
+    return failures;
+  };
+
+  for (const action of plan.actions) {
+    if (action.action === 'up_to_date') {
+      results.push({ role: action.role, outcome: 'up_to_date' });
+      continue;
+    }
+    const env = envFor(action);
+    // Deletion is inside the rollback boundary: if delete or the subsequent
+    // start fails, the catch below restores this role and unwinds prior ones.
+    try {
+      pm2Exec('pm2', ['delete', action.name], { encoding: 'utf8' });
+      startWorker(action.name, action.targetExec, action.targetCwd, env);
+      results.push({ role: action.role, outcome: 'restarted', exec: action.targetExec });
+      repointed.push(action);
+    } catch (err) {
+      const restorationFailures = [];
+      restorationFailures.push(
+        ...restoreWorker(action.name, action.currentExec, action.currentCwd, rawEnvFor(action))
+      );
+      for (const done of repointed.reverse()) {
+        restorationFailures.push(
+          ...restoreWorker(done.name, done.currentExec, done.currentCwd, rawEnvFor(done))
         );
       }
-      results.push({ role: action.role, outcome: 'restarted', exec });
-    } catch (err) {
-      // Never leave a role down: restore the previous executable/env, then
-      // surface the failure and stop the plan.
-      if (action.currentExec) {
-        try {
-          execFileSync(
-            'pm2',
-            [
-              'start',
-              action.currentExec,
-              '--name',
-              action.name,
-              '--cwd',
-              action.currentCwd || path.dirname(action.currentExec),
-              '--interpreter',
-              'node'
-            ],
-            { encoding: 'utf8', env: { ...process.env, ...env } }
-          );
-          waitForOnline(action.name);
-        } catch {
-          /* best effort */
-        }
+      if (restorationFailures.length) {
+        err.message = `${err.message} [restoration failures: ${restorationFailures.join('; ')}]`;
       }
       throw err;
     }
   }
+
+  // Final topology verification + persistence, inside the recovery boundary:
+  // if the verified topology is unhealthy or pm2 save fails, unwind every
+  // repointed role.
+  try {
+    if (releaseRoot) {
+      const appsAfter = listWorkers();
+      const healthIssues = verifyAppliedTopology({ apps: appsAfter, releaseRoot });
+      if (healthIssues.length) {
+        throw new Error(`Worker topology verification failed after sync: ${JSON.stringify(healthIssues)}`);
+      }
+    }
+    if (saveTopology) {
+      pm2Exec('pm2', ['save'], { encoding: 'utf8' });
+    }
+  } catch (err) {
+    const restorationFailures = [];
+    for (const done of repointed.reverse()) {
+      restorationFailures.push(
+        ...restoreWorker(done.name, done.currentExec, done.currentCwd, rawEnvFor(done))
+      );
+    }
+    if (restorationFailures.length) {
+      err.message = `${err.message} [restoration failures: ${restorationFailures.join('; ')}]`;
+    }
+    throw err;
+  }
+
   return results;
+}
+
+/**
+ * Verify every authorized role is online, on the target release executable, and
+ * carrying the expected flags, before the topology is persisted. Returns a list
+ * of issues (empty = healthy).
+ */
+function verifyAppliedTopology({ apps, releaseRoot }) {
+  const issues = [];
+  for (const role of ROLES) {
+    const matches = apps.filter((app) => role.match.test(workerIdentity(app)));
+    if (matches.length === 0) {
+      if (role.required) issues.push({ code: 'WORKER_ROLE_MISSING', role: role.id });
+      continue;
+    }
+    if (matches.length > 1) {
+      issues.push({ code: 'WORKER_ROLE_DUPLICATE', role: role.id, count: matches.length });
+      continue;
+    }
+    const app = matches[0];
+    if (app?.pm2_env?.status !== 'online') {
+      issues.push({ code: 'WORKER_NOT_ONLINE', role: role.id, status: app?.pm2_env?.status || null });
+    }
+    const exec = app?.pm2_env?.pm_exec_path || '';
+    if (!exec.startsWith(releaseRoot)) {
+      issues.push({ code: 'WORKER_EXEC_OUTSIDE_RELEASE', role: role.id, exec });
+    }
+    for (const [key, expected] of Object.entries(role.expectedFlags)) {
+      if (flag(app?.pm2_env?.[key]) !== expected) {
+        issues.push({ code: 'WORKER_FLAG_MISMATCH', role: role.id, key, expected, actual: flag(app?.pm2_env?.[key]) });
+      }
+    }
+  }
+  return issues;
 }
 
 function parseArgs(argv) {
@@ -441,9 +556,9 @@ function main() {
     console.log(JSON.stringify({ source: 'worker-release-sync', dryRun: true, ...plan }, null, 2));
     return;
   }
-  const results = applyPlan(plan, { apps });
+  const results = applyPlan(plan, { apps, releaseRoot, saveTopology: true });
   console.log(
-    JSON.stringify({ source: 'worker-release-sync', dryRun: false, ...plan, results }, null, 2)
+    JSON.stringify({ source: 'worker-release-sync', dryRun: false, pm2Saved: true, ...plan, results }, null, 2)
   );
 }
 
@@ -466,6 +581,9 @@ module.exports = {
   ROLES,
   RELEASES_ROOT,
   planWorkerReleaseSync,
+  applyPlan,
+  sanitizeEnv,
+  verifyAppliedTopology,
   defaultReadSha,
   discoverReleaseRoot
 };
