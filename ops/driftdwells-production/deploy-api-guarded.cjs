@@ -67,6 +67,7 @@ const COMPOSITES = Object.freeze({
     manifestSha256: 'c7ff507742f036e6384ce5fab3dd9a04b790b78249c853c325663abc97d6c253',
     fileCount: 1002,
     legacyName: 'driftdwells-production-2a47276c3848act17',
+    roles: ['current'],
     files: Object.freeze({
       'ecosystem.config.cjs': ['25b82ca9b252d818a674a6033f27df2c07b53ef4', 'a0778113d4de0a2bbdc965c43c40e7b6ba46ba4f'],
       'server/scripts/runArrivalAutomationWorker.js': ['d139b247b41877123ca867bbd3ecc18c0d8cfc9a', 'e407d4dd0e8ab5d99390d171ac69eb5d4d2fcb74'],
@@ -79,6 +80,7 @@ const COMPOSITES = Object.freeze({
     manifestSha256: '48f8b77a47ad8601ff4659fcf1661682c548511fdf232d11d708ca5f38f0c931',
     fileCount: 1095,
     legacyName: null,
+    roles: ['current', 'rollback'],
     files: Object.freeze({
       'server/scripts/retireLegacyArrivalJobs.cjs': ['b432ac496790e246d4044cbd3af985fc32ed8857', '2179480bf1079de3b9a17c902328acc590abb4f8']
     })
@@ -185,7 +187,7 @@ function verifyFiles(root, manifest, expectedSha) {
 function compositeManifest(raw, role, root, item) {
   const composite = item.attestation != null ? COMPOSITES[item.attestation] : null;
   if (!composite) fail('Unknown composite attestation');
-  if (role !== 'current' || root !== composite.root || item.sha !== composite.base) {
+  if (!composite.roles.includes(role) || root !== composite.root || item.sha !== composite.base) {
     fail('Composite attestation scope mismatch');
   }
   if (crypto.createHash('sha256').update(raw).digest('hex') !== composite.manifestSha256) {

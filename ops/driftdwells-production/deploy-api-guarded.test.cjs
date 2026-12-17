@@ -589,6 +589,25 @@ test('release verification rejects modified content, wrong SHA, missing shared a
     fs.rmdirSync(dir);
   }
 });
+test('composite attestations are explicitly scoped by role (current/rollback, never candidate)', () => {
+  const arrivalRoot = '/home/illoc/releases/api-cb1b11e3-arrival';
+  const arrivalBase = 'cb1b11e3ad7d35e4190c148217fa1f520041894d';
+  const arrivalCrafted = JSON.stringify({ sha: arrivalBase, files: [] });
+  const arrivalItem = { sha: arrivalBase, attestation: 'cb1b11e3-arrival-hotfix' };
+  // cb1b11e3-arrival-hotfix: current and rollback are within scope (proceed to fingerprint check).
+  assert.throws(() => compositeManifest(arrivalCrafted, 'current', arrivalRoot, arrivalItem), /fingerprint mismatch/);
+  assert.throws(() => compositeManifest(arrivalCrafted, 'rollback', arrivalRoot, arrivalItem), /fingerprint mismatch/);
+  // candidate is never within composite scope.
+  assert.throws(() => compositeManifest(arrivalCrafted, 'candidate', arrivalRoot, arrivalItem), /scope mismatch/);
+
+  const legacyRoot = '/home/illoc/releases/arrival-automation-worker-2a47276c38486db90ae57782ab09f02d1135b452';
+  const legacyBase = '2a47276c38486db90ae57782ab09f02d1135b452';
+  const legacyCrafted = JSON.stringify({ sha: legacyBase, files: [] });
+  const legacyItem = { sha: legacyBase, attestation: '2a47276-pr43' };
+  // 2a47276-pr43 remains current-only: rollback is out of scope.
+  assert.throws(() => compositeManifest(legacyCrafted, 'current', legacyRoot, legacyItem), /fingerprint mismatch/);
+  assert.throws(() => compositeManifest(legacyCrafted, 'rollback', legacyRoot, legacyItem), /scope mismatch/);
+});
 test('probe startup runs index safety regression before launching any PM2 API', () => {
   const source = fs.readFileSync(path.join(__dirname, 'deploy-api-guarded.cjs'), 'utf8');
   const probe = source.slice(source.indexOf('async function startProbe'), source.indexOf('async function main'));
