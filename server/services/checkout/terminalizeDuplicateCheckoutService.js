@@ -17,6 +17,7 @@ const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
 const PaymentResolutionIssue = require('../../models/PaymentResolutionIssue');
 const Booking = require('../../models/Booking');
 const Payment = require('../../models/Payment');
+const { INCOMPLETE_RECOVERY_STATUSES } = require('./checkoutFinalizationJobService');
 
 const DEFAULT_REASON = 'duplicate_stay_conflict_terminalized_for_controlled_refund';
 const DUPLICATE_CONFLICT_CODE = 'DUPLICATE_STAY_CONFLICT';
@@ -101,17 +102,22 @@ async function verifyDuplicateOrphanPreconditions({ session }) {
     throw new Error(`Payment ${piId} is not paid (status=${payment.status})`);
   }
 
-  // Expected duplicate-conflict job state.
+  // Expected duplicate-conflict job state: the terminalization target must have
+  // a durable failed_permanent job carrying the stay-conflict error for the
+  // session's exact canonical PaymentIntent, and must not be inside an active
+  // multi-unit paid-orphan recovery (that recovery owns the job).
   const job = await CheckoutFinalizationJob.findOne({
     checkoutId: session.checkoutId,
+    paymentIntentId: piId,
     status: 'failed_permanent',
-    lastErrorCode: DUPLICATE_CONFLICT_CODE
+    lastErrorCode: DUPLICATE_CONFLICT_CODE,
+    recoveryStatus: { $nin: INCOMPLETE_RECOVERY_STATUSES }
   })
     .sort({ createdAt: -1 })
     .lean();
   if (!job) {
     throw new Error(
-      `Session ${session.checkoutId} has no failed_permanent ${DUPLICATE_CONFLICT_CODE} job; not a verified duplicate`
+      `Session ${session.checkoutId} has no failed_permanent ${DUPLICATE_CONFLICT_CODE} job for ${piId} outside an active recovery; not a verified duplicate`
     );
   }
 
@@ -160,6 +166,31 @@ async function terminalizeDuplicateCheckout({
   const mongoSession = await mongoose.startSession();
   try {
     await mongoSession.withTransaction(async () => {
+      // Re-assert Booking + Payment linkage inside the transaction snapshot so a
+      // concurrent finalization that linked a booking/payment between the read
+      // above and this transaction is observed and aborts.
+      const linkedBooking = await Booking.findOne({
+        $or: [
+          { stripePaymentIntentId: piId },
+          { checkoutId: session.checkoutId }
+        ]
+      })
+        .session(mongoSession)
+        .lean();
+      if (linkedBooking) {
+        throw new Error(
+          `Session ${session.checkoutId} resolves a booking ${linkedBooking._id}; transaction aborted`
+        );
+      }
+      const livePayment = await Payment.findOne({ provider: 'stripe', providerReference: piId })
+        .session(mongoSession)
+        .lean();
+      if (!livePayment || livePayment.reservationId || String(livePayment.status || '') !== 'paid') {
+        throw new Error(
+          `Payment ${piId} linkage/state changed during terminalization; transaction aborted`
+        );
+      }
+
       // Conditional update re-asserts the orphan + paid + canonical-ownership
       // preconditions at write time. If a concurrent writer linked a booking,
       // changed payment state, or replaced the canonical PaymentIntent between
@@ -181,14 +212,18 @@ async function terminalizeDuplicateCheckout({
         );
       }
 
-      // Job terminalization is also conditional on the expected duplicate-conflict
-      // state; a concurrent writer that cleared the job's failure state aborts.
+      // Job terminalization is also conditional on the exact duplicate-conflict
+      // identity (checkout, PaymentIntent, failed_permanent + conflict code, no
+      // active recovery); a concurrent writer that cleared the failure state or
+      // started a recovery aborts.
       const jobResult = await CheckoutFinalizationJob.updateOne(
         {
           _id: job._id,
           checkoutId: session.checkoutId,
+          paymentIntentId: piId,
           status: 'failed_permanent',
-          lastErrorCode: DUPLICATE_CONFLICT_CODE
+          lastErrorCode: DUPLICATE_CONFLICT_CODE,
+          recoveryStatus: { $nin: INCOMPLETE_RECOVERY_STATUSES }
         },
         { $set: { resolutionStatus: 'terminal', terminalAt: at, terminalReason } },
         { session: mongoSession }

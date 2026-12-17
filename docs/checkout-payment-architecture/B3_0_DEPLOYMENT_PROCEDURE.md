@@ -126,7 +126,7 @@ node server/scripts/terminalizeDuplicateCheckout.cjs \
 #   db.paymentresolutionissues.findOne({paymentIntentId:/^pi_3UmrjY/}).occurrenceCount
 ```
 
-The script verifies: PI `succeeded`, exact amount (15000) + currency (eur), charge `captured`/`succeeded`/not-refunded, and payment ownership (`charge.payment_intent === pi`). It refuses any session with a `bookingId` (the linked original), refuses when a Booking exists for the PI/checkout, refuses when the Payment ledger row is linked or not `paid`, and requires a `failed_permanent` + `DUPLICATE_STAY_CONFLICT` finalization job. The transactional write re-asserts `bookingId: null`, `paymentStatus: 'paid'` **and** `canonicalPaymentIntentId: pi` at write time, and the job update re-asserts the duplicate-conflict state; any `matchedCount !== 1` aborts the entire transaction.
+The script verifies: PI `succeeded`, exact amount (15000) + currency (eur), charge `captured`/`succeeded`/not-refunded, and payment ownership (`charge.payment_intent === pi`). It refuses any session with a `bookingId` (the linked original), refuses when a Booking exists for the PI/checkout, refuses when the Payment ledger row is linked or not `paid`, and requires a `failed_permanent` + `DUPLICATE_STAY_CONFLICT` finalization job for the session's **exact** canonical PaymentIntent that is **not** inside an active paid-orphan recovery. The transactional write re-asserts the Booking/Payment linkage (snapshot reads inside the transaction), then conditionally updates the session (`bookingId: null`, `paymentStatus: 'paid'`, `canonicalPaymentIntentId: pi`) and the job (checkout + PI + conflict state + no active recovery); any `matchedCount !== 1` aborts the entire transaction.
 
 ## 5. Controlled exact-target refund (manual, idempotent — no auto-refund)
 
@@ -151,7 +151,7 @@ Reuse the **same** idempotency key on any crash/retry (never a second refund). T
 
 ## 6. Refund convergence (five entities) and ledger verification
 
-The refund itself is a single Stripe call, but the five records converge through **two distinct mechanisms** — the Stripe webhook ingestion (automatic, for Payment + PaymentFinalization) and the OPS manual-review action (for PaymentResolutionIssue + ManualReviewItem). There is **no automatic refund side-effect** that flips `CheckoutSession.paymentDisposition` or `PaymentResolutionIssue.status` to `refunded`.
+The refund itself is a single Stripe call, but the five records converge through **two distinct mechanisms** — the Stripe webhook ingestion (automatic, for Payment + PaymentFinalization) and the B3.0 refund-completion action (for CheckoutSession + PaymentResolutionIssue + ManualReviewItem). **Nothing advances the session disposition automatically**: only a verified full Stripe refund, confirmed via `completeDuplicateRefund`, advances it.
 
 ### Stripe webhook → Payment + PaymentFinalization (automatic, `stripeIngestionService.processStripeWebhookEvent`)
 
@@ -163,14 +163,28 @@ The refund itself is a single Stripe call, but the five records converge through
 | `refund.updated` (failed) or `refund.failed` | `failed` | `refund_failed` + `refundError` |
 | repeated event | no-op (dedupe via `StripeEventEvidence`) | no-op |
 
-### Terminalized records (already set by §4; remain terminal)
+A pending `refund.created` does **not** advance `PaymentFinalization` to `refunded` (only a `succeeded` refund or `charge.refunded` does); pending and failed refunds stay actionable.
 
-- `CheckoutSession.paymentDisposition` = `refund_required` — a suppressed/terminal disposition; the reconciler treats it as terminal and does **not** re-open the case. It is not automatically advanced to `refunded`.
-- `CheckoutFinalizationJob.resolutionStatus` = `terminal`.
+### Refund completion → CheckoutSession + PaymentResolutionIssue + ManualReviewItem (exact, authenticated, auditable)
 
-### OPS manual-review action → PaymentResolutionIssue + ManualReviewItem
+After the refund is verified successful in Stripe, run the completion action — it advances the session disposition to `refunded` **only on verified financial success** and resolves the issue + its linked manual-review item with the operator identity and a note:
 
-After the refund succeeds, the OPS operator resolves the issue and its linked manual-review item via the existing manual-review action (`resolveManualReviewItem`, or `resolvePaidBookingResolutionIssueSafe`), which sets `PaymentResolutionIssue.status` → `resolved` and the linked `ManualReviewItem.status` → `resolved`. The issue status `refunded` is an allowed enum value but is **not** written automatically by any B3.0 code path.
+```bash
+# Read-only verification (no mutation):
+node server/scripts/completeDuplicateRefund.cjs \
+  --payment-intent-id pi_3UmrjYITK7w1tlgb0fBODIpN \
+  --env-file /home/illoc/releases/api-"$SHA"/server/.env \
+  --dry-run
+
+# Apply (authenticated operator, auditable note):
+node server/scripts/completeDuplicateRefund.cjs \
+  --payment-intent-id pi_3UmrjYITK7w1tlgb0fBODIpN \
+  --env-file /home/illoc/releases/api-"$SHA"/server/.env \
+  --actor ops.<operator> --note "verified full refund of duplicate pi_3UmrjY…" \
+  --execute
+```
+
+This sets `CheckoutSession.paymentDisposition` → `refunded` (conditional on `refund_required` + canonical PI), `PaymentResolutionIssue.status` → `refunded` (+ `resolvedAt`, `resolutionNote`), and the linked `ManualReviewItem.status` → `resolved` (+ `resolution.resolvedBy = actor`), in one Mongo transaction. It is idempotent (re-run reports `alreadyCompleted`). If the charge is still pending, partially refunded or failed, it **throws and leaves the session at `refund_required`** so the refund remains actionable. (Note: `resolveManualReviewItem` only resolves a `ManualReviewItem`; it does not touch `PaymentResolutionIssue`. The completion action above is the exact procedure for converging all three.)
 
 ### Final ledger verification (read-only)
 
@@ -181,9 +195,9 @@ node server/scripts/reportUnfinalizedCheckoutPayments.js   # read-only (rejects 
 #   - duplicate charge ch_3UmrjY… : refunded=true, amount_refunded=15000
 #   - duplicate Payment 6b2103d1… : status=refunded, reservationId=null
 #   - duplicate PaymentFinalization: status=refunded, stripeRefundId set
-#   - duplicate session           : paymentDisposition=refund_required (terminal)
+#   - duplicate session           : paymentDisposition=refunded
 #   - duplicate job               : resolutionStatus=terminal
-#   - duplicate issue 6b2103f9…   : status=resolved, occurrenceCount frozen
+#   - duplicate issue 6b2103f9…   : status=refunded, occurrenceCount frozen
 #   - original booking 6b210386…  : status=confirmed, totalPrice=150 (unchanged)
 ```
 
@@ -191,10 +205,24 @@ node server/scripts/reportUnfinalizedCheckoutPayments.js   # read-only (rejects 
 
 **API rollback first, then worker rollback.** `sync-worker-releases.cjs` enforces `API_RELEASE_NOT_TARGET` (the API must already be on the target release), so the API must be rolled back before the workers can be re-pinned.
 
-**Step 1 — API rollback:** B3.0 is additive and rollback-safe — re-point the API to the prior release via the guarded cutover (rollback root). Old code ignores `resolutionStatus`/`paymentDisposition`. No flag change.
+**Step 1 — API rollback:** B3.0 is additive and rollback-safe. Rollback is a **separate guarded cutover with a new plan**, not a re-run of the forward-cutover plan: `deploy-api-guarded.cjs` always promotes the plan's **candidate** role to production, so the rollback plan must set `candidate` = the prior release (and `rollback` = the currently-live B3.0 release, to restore on a cutover failure). Old code ignores `resolutionStatus`/`paymentDisposition`. No flag change.
+
+```json
+{
+  "current":   { "id": <live-b3.0-pm2-id>, "root": "/home/illoc/releases/api-<b3.0-sha>", "sha": "<b3.0-sha>", "manifest": "..." },
+  "candidate": { "id": <old-candidate-pm2-id>, "root": "/home/illoc/releases/api-cb1b11e3-arrival",
+                 "sha": "cb1b11e3ad7d35e4190c148217fa1f520041894d",
+                 "manifest": "/home/illoc/releases/api-cb1b11e3-arrival/release.manifest.json",
+                 "attestation": "cb1b11e3-arrival-hotfix" },
+  "rollback":  { "id": <live-b3.0-pm2-id>, "root": "/home/illoc/releases/api-<b3.0-sha>", "sha": "<b3.0-sha>", "manifest": "..." }
+}
+```
 
 ```bash
-node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-b3-08506e28/plan.json --cutover   # rollback root
+node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --candidate   # probe
+node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --rollback    # probe
+node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json                # preflight
+node ops/driftdwells-production/deploy-api-guarded.cjs /home/illoc/.pm2/deploy-plan-rollback-cb1b11e3/plan.json --cutover       # promote candidate (cb1b11e3)
 ```
 
 **Step 2 — worker rollback:** with the API back on `cb1b11e3`, re-pin the workers to the same prior release the same guarded way:

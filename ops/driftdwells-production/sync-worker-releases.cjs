@@ -343,6 +343,7 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
     return env;
   };
 
+  // Start the target executable and verify it reaches online on the exact path.
   const startWorker = (name, exec, cwd, env) => {
     pm2Exec(
       'pm2',
@@ -354,21 +355,44 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
     if (liveExec !== exec) {
       throw new Error(`worker ${name} still runs ${liveExec}; expected ${exec}`);
     }
+    return app;
   };
 
+  // Restore a role to its original executable. Removes any partially started
+  // replacement first (delete), then starts the original and verifies its
+  // executable path, working directory and online health. Returns a list of
+  // explicit failure strings (never throws) so every restoration failure is
+  // reported and unwinding of the remaining roles is not interrupted.
   const restoreWorker = (name, exec, cwd, env) => {
-    if (!exec) return;
+    const failures = [];
+    if (!exec) {
+      failures.push(`${name}: no original executable to restore`);
+      return failures;
+    }
+    try {
+      pm2Exec('pm2', ['delete', name], { encoding: 'utf8' });
+    } catch (err) {
+      failures.push(`${name}: delete-before-restore failed (${err.message})`);
+    }
     try {
       pm2Exec(
         'pm2',
         ['start', exec, '--name', name, '--cwd', cwd || path.dirname(exec), '--interpreter', 'node'],
         { encoding: 'utf8', env: { ...process.env, ...env } }
       );
-      waitForOnline(name, listWorkers);
-    } catch {
-      // Best effort: a restore failure must not prevent unwinding the remaining
-      // roles; the operator is surfaced the original error with the plan stopped.
+      const app = waitForOnline(name, listWorkers);
+      const liveExec = app?.pm2_env?.pm_exec_path || '';
+      if (liveExec !== exec) {
+        failures.push(`${name}: restored executable mismatch (${liveExec})`);
+      }
+      const liveCwd = app?.pm2_env?.pm_cwd || '';
+      if (cwd && liveCwd && liveCwd !== cwd) {
+        failures.push(`${name}: restored cwd mismatch (${liveCwd})`);
+      }
+    } catch (err) {
+      failures.push(`${name}: restore start/online failed (${err.message})`);
     }
+    return failures;
   };
 
   for (const action of plan.actions) {
@@ -377,20 +401,25 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
       continue;
     }
     const env = envFor(action);
-    // Preserve the live process name (production names differ from ecosystem
-    // names for the finalize worker and reconciler) and pin the executable.
-    pm2Exec('pm2', ['delete', action.name], { encoding: 'utf8' });
+    // Deletion is inside the rollback boundary: if delete or the subsequent
+    // start fails, the catch below restores this role and unwinds prior ones.
     try {
+      pm2Exec('pm2', ['delete', action.name], { encoding: 'utf8' });
       startWorker(action.name, action.targetExec, action.targetCwd, env);
       results.push({ role: action.role, outcome: 'restarted', exec: action.targetExec });
       repointed.push(action);
     } catch (err) {
-      // Never leave a role down: restore the failed role and unwind every role
-      // already repointed (reverse order) back to its original executable, then
-      // surface the failure and stop the plan.
-      restoreWorker(action.name, action.currentExec, action.currentCwd, env);
+      const restorationFailures = [];
+      restorationFailures.push(
+        ...restoreWorker(action.name, action.currentExec, action.currentCwd, env)
+      );
       for (const done of repointed.reverse()) {
-        restoreWorker(done.name, done.currentExec, done.currentCwd, envFor(done));
+        restorationFailures.push(
+          ...restoreWorker(done.name, done.currentExec, done.currentCwd, envFor(done))
+        );
+      }
+      if (restorationFailures.length) {
+        err.message = `${err.message} [restoration failures: ${restorationFailures.join('; ')}]`;
       }
       throw err;
     }

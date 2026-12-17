@@ -638,7 +638,14 @@ async function applyLegacyFinalizationCompatibility(event) {
       { $set: { status: 'refund_pending', stripeRefundId: obj.id, updatedAt: new Date() } }
     );
   }
-  if ((type === 'refund.updated' && obj.status === 'succeeded') || type === 'refund.created' || type === 'charge.refunded') {
+  // A pending refund.created must NOT advance to `refunded`: only a refund that
+  // is already `succeeded` on creation, a succeeded `refund.updated`, or a
+  // `charge.refunded` webhook marks the finalization refunded.
+  const succeededRefund =
+    (type === 'refund.created' && obj.status === 'succeeded') ||
+    (type === 'refund.updated' && obj.status === 'succeeded') ||
+    type === 'charge.refunded';
+  if (succeededRefund) {
     await PaymentFinalization.updateOne(
       { paymentIntentId, status: { $in: ['refund_pending', 'finalization_failed'] } },
       { $set: { status: 'refunded', updatedAt: new Date() } }
@@ -781,5 +788,6 @@ module.exports = {
   processStripeWebhookEvent,
   isStripeBillingPaymentIntent,
   mapPaymentStatusFromStripeEvent,
+  applyLegacyFinalizationCompatibility,
   STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE
 };

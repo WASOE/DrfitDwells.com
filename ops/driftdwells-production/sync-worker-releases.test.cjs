@@ -171,29 +171,47 @@ function repointAction(role, name, currentExec, targetExec) {
   };
 }
 
-function fakePm2Runtime({ workers, failOnStart = new Set() } = {}) {
+function fakePm2Runtime({ workers, failOnStart = new Set(), failOnDelete = new Set(), startAs = new Map(), failOnExecOnce = new Set() } = {}) {
   const state = new Map();
   for (const w of workers) {
-    state.set(w.name, { name: w.name, pm2_env: { pm_exec_path: w.exec, status: 'online' } });
+    state.set(w.name, { name: w.name, pm2_env: { pm_exec_path: w.exec, pm_cwd: w.cwd || '/old/server', status: 'online' } });
   }
   const calls = [];
   const pm2Exec = (file, args) => {
     calls.push([...args]);
     const [cmd, ...rest] = args;
     if (cmd === 'delete') {
-      state.delete(rest[0]);
+      const name = rest[0];
+      if (failOnDelete.has(name)) {
+        failOnDelete.delete(name);
+        throw new Error(`simulated pm2 delete failure: ${name}`);
+      }
+      state.delete(name);
       return '';
     }
     if (cmd === 'start') {
       const exec = rest[0];
       const nameIdx = rest.indexOf('--name');
       const name = rest[nameIdx + 1];
+      const cwdIdx = rest.indexOf('--cwd');
+      const cwd = rest[cwdIdx + 1];
       if (failOnStart.has(name)) {
         // Fail exactly once (the repoint) so the subsequent restore can succeed.
         failOnStart.delete(name);
         throw new Error(`simulated pm2 start failure: ${name}`);
       }
-      state.set(name, { name, pm2_env: { pm_exec_path: exec, status: 'online' } });
+      if (failOnExecOnce.has(exec)) {
+        failOnExecOnce.delete(exec);
+        throw new Error(`simulated pm2 start failure for executable: ${exec}`);
+      }
+      let actualExec = exec;
+      if (startAs.has(name)) {
+        // Apply once: the repoint lands on the wrong path (partial startup);
+        // a subsequent restore for the same name uses the real executable.
+        actualExec = startAs.get(name);
+        startAs.delete(name);
+      }
+      state.set(name, { name, pm2_env: { pm_exec_path: actualExec, pm_cwd: cwd, status: 'online' } });
       return '';
     }
     return '';
@@ -278,4 +296,57 @@ test('sanitizeEnv preserves role flags and drops legacy GMA + non-env keys', () 
   assert.equal('MESSAGE_ORCHESTRATOR_ENABLED' in env, false);
   assert.equal('NODE_APP_INSTANCE' in env, false);
   assert.equal('camelCaseKey' in env, false);
+});
+
+test('applyPlan handles deletion failure within the rollback boundary', () => {
+  const oldRoot = '/old/release/server/scripts';
+  const newRoot = '/new/release/server/scripts';
+  const reconciler = repointAction('paid-checkout-reconciler', 'driftdwells-paid-checkout-reconciler', `${oldRoot}/runPaidCheckoutReconciler.js`, `${newRoot}/runPaidCheckoutReconciler.js`);
+  const plan = { actions: [reconciler] };
+
+  const { pm2Exec, listWorkers, state } = fakePm2Runtime({
+    workers: [{ name: reconciler.name, exec: reconciler.currentExec }],
+    failOnDelete: new Set(['driftdwells-paid-checkout-reconciler'])
+  });
+
+  assert.throws(() => applyPlan(plan, { apps: [], pm2Exec, listWorkers }), /simulated pm2 delete failure/);
+  // The original worker is restored (delete failed, then restore re-deleted and restarted it).
+  assert.equal(state.get(reconciler.name).pm2_env.pm_exec_path, reconciler.currentExec);
+});
+
+test('applyPlan removes a partially started replacement before restoring the original', () => {
+  const oldRoot = '/old/release/server/scripts';
+  const newRoot = '/new/release/server/scripts';
+  const reconciler = repointAction('paid-checkout-reconciler', 'driftdwells-paid-checkout-reconciler', `${oldRoot}/runPaidCheckoutReconciler.js`, `${newRoot}/runPaidCheckoutReconciler.js`);
+  const plan = { actions: [reconciler] };
+
+  // The replacement "starts" but lands on a wrong executable path (partial startup).
+  const { pm2Exec, listWorkers, state } = fakePm2Runtime({
+    workers: [{ name: reconciler.name, exec: reconciler.currentExec }],
+    startAs: new Map([['driftdwells-paid-checkout-reconciler', '/wrong/path/runPaidCheckoutReconciler.js']])
+  });
+
+  assert.throws(() => applyPlan(plan, { apps: [], pm2Exec, listWorkers }), /still runs/);
+  // The partial replacement is gone and the original executable is restored.
+  assert.equal(state.get(reconciler.name).pm2_env.pm_exec_path, reconciler.currentExec);
+});
+
+test('applyPlan reports every restoration failure explicitly', () => {
+  const oldRoot = '/old/release/server/scripts';
+  const newRoot = '/new/release/server/scripts';
+  const finalize = repointAction('finalize', 'driftdwells-finalize-worker', `${oldRoot}/runCheckoutFinalizationWorker.js`, `${newRoot}/runCheckoutFinalizationWorker.js`);
+  const reconciler = repointAction('paid-checkout-reconciler', 'driftdwells-paid-checkout-reconciler', `${oldRoot}/runPaidCheckoutReconciler.js`, `${newRoot}/runPaidCheckoutReconciler.js`);
+  const plan = { actions: [finalize, reconciler] };
+
+  const { pm2Exec, listWorkers } = fakePm2Runtime({
+    workers: plan.actions.map((a) => ({ name: a.name, exec: a.currentExec })),
+    failOnStart: new Set(['driftdwells-paid-checkout-reconciler']),
+    // The finalize worker's original executable is now broken, so its restore fails.
+    failOnExecOnce: new Set([`${oldRoot}/runCheckoutFinalizationWorker.js`])
+  });
+
+  assert.throws(
+    () => applyPlan(plan, { apps: [], pm2Exec, listWorkers }),
+    /restoration failures: .*driftdwells-finalize-worker/
+  );
 });

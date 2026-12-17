@@ -271,3 +271,60 @@ test('terminalization preserves the payment ledger and creates no booking', asyn
   assert.equal(p.reservationId, null);
   assert.equal(await Booking.countDocuments({ stripePaymentIntentId: 'pi_dup' }), 0);
 });
+
+test('terminalization aborts when a booking is linked during the read window', async () => {
+  const { session } = await seed();
+  // Concurrent finalization creates a booking while Stripe evidence is fetched.
+  const stripe = buildStripe();
+  const originalRetrieve = stripe.charges.retrieve;
+  stripe.charges.retrieve = async (id) => {
+    await Booking.collection.insertOne({
+      stripePaymentIntentId: 'pi_dup', status: 'confirmed', totalPrice: 150,
+      cabinId: new mongoose.Types.ObjectId()
+    });
+    return originalRetrieve(id);
+  };
+
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe }),
+    /resolves a booking/
+  );
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentDisposition, 'none', 'no partial terminalization on concurrent linkage');
+});
+
+test('terminalization aborts when the payment is linked during the read window', async () => {
+  const { session, payment } = await seed();
+  const linkedReservation = new mongoose.Types.ObjectId();
+  const stripe = buildStripe();
+  const originalRetrieve = stripe.charges.retrieve;
+  stripe.charges.retrieve = async (id) => {
+    await Payment.updateOne({ _id: payment._id }, { $set: { reservationId: linkedReservation } });
+    return originalRetrieve(id);
+  };
+
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe }),
+    /linked to reservation/
+  );
+  const s = await CheckoutSession.findById(session._id).lean();
+  assert.equal(s.paymentDisposition, 'none');
+});
+
+test('terminalization refuses when the job PaymentIntent differs from the canonical PI', async () => {
+  const { job } = await seed();
+  await CheckoutFinalizationJob.updateOne({ _id: job._id }, { $set: { paymentIntentId: 'pi_other' } });
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe() }),
+    /no failed_permanent/
+  );
+});
+
+test('terminalization refuses while a paid-orphan recovery owns the job', async () => {
+  const { job } = await seed();
+  await CheckoutFinalizationJob.updateOne({ _id: job._id }, { $set: { recoveryStatus: 'leased' } });
+  await assert.rejects(
+    () => terminalizeDuplicateCheckout({ checkoutId: 'dup_checkout', paymentIntentId: 'pi_dup', stripe: buildStripe() }),
+    /outside an active recovery/
+  );
+});
