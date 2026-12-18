@@ -711,6 +711,39 @@ test('D3. acquireInitialMultiUnitRecoveryLease requires a matching ALS context (
   );
 });
 
+test('D3b. acquireInitialMultiUnitRecoveryLease refuses a terminalized job (mutual exclusion with B3.0 terminalization)', async () => {
+  const scope = buildFakeScope();
+  await CheckoutFinalizationJob.create({
+    _id: scope.finalizationJobId,
+    checkoutId: scope.checkoutId,
+    paymentIntentId: scope.paymentIntentId,
+    status: 'failed_permanent',
+    stage: 'save_booking',
+    createdReason: 'webhook',
+    lastErrorCode: 'DUPLICATE_STAY_CONFLICT',
+    resolutionStatus: 'terminal'
+  });
+
+  await assert.rejects(
+    () =>
+      runInMultiUnitPaidOrphanRecoveryContext(scope, () =>
+        acquireInitialMultiUnitRecoveryLease({
+          jobId: scope.finalizationJobId,
+          checkoutId: scope.checkoutId,
+          paymentIntentId: scope.paymentIntentId,
+          recoveryExecutionId: scope.recoveryExecutionId,
+          evidenceDigest: scope.evidenceDigest,
+          expectedScope: scope,
+          now: new Date()
+        })
+      ),
+    (err) => {
+      assert.equal(err.code, 'RECOVERY_LEASE_CONFLICT');
+      return true;
+    }
+  );
+});
+
 test('D4. markCheckoutFinalizationJobConfirmationQueued rejects without a valid EmailDeliveryState', async () => {
   const scope = buildFakeScope();
   const bookingId = fakeObjectId('booking-d4');

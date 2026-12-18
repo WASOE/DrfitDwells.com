@@ -49,8 +49,14 @@ function mapPaymentStatusFromStripeEvent(event) {
   }
   if (type === 'refund.created' || type === 'refund.updated' || type === 'refund.failed') {
     if (obj.status === 'failed' || type === 'refund.failed') return 'failed';
-    if (obj.status === 'succeeded') return 'refunded';
-    return 'partial';
+    // A refund that is already `succeeded` may still be a PARTIAL refund; the
+    // refund object alone cannot prove it is full. Map conservatively to
+    // `partial` and let `charge.refunded` (which carries amount + amount_refunded)
+    // advance a full refund to `refunded`.
+    if (obj.status === 'succeeded') return 'partial';
+    // Pending refund (refund.created/updated with status pending) must not change
+    // the Payment status: the money has not moved yet.
+    return null;
   }
   // Fallback for other payment_intent.* events using Stripe PI status.
   if (obj.object === 'payment_intent' && typeof type === 'string' && type.startsWith('payment_intent.')) {
@@ -111,7 +117,6 @@ const STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE =
 function isStripeBillingPaymentIntent(event) {
   const obj = event?.data?.object || {};
   if (obj.object !== 'payment_intent') return false;
-
   // Stripe Billing-generated PaymentIntents are handled by invoice ingestion, which
   // carries the booking/installment linkage. Some Stripe API versions omit `invoice`
   // from PI webhook payloads but retain Stripe's canonical description.
@@ -119,6 +124,16 @@ function isStripeBillingPaymentIntent(event) {
   if (invoiceId) return true;
 
   return String(obj.description || '').trim().toLowerCase() === 'payment for invoice';
+}
+
+function isRefundEvent(event) {
+  const type = event?.type;
+  return (
+    type === 'refund.created' ||
+    type === 'refund.updated' ||
+    type === 'refund.failed' ||
+    type === 'charge.refunded'
+  );
 }
 
 function extractPayoutReference(event) {
@@ -286,17 +301,29 @@ async function upsertCanonicalPaymentFromEvent(event) {
       staleEvent &&
       successfulState &&
       ['paid', 'partial', 'refunded', 'disputed'].includes(paymentStatus);
+    // A `refunded` Payment is terminal for refunds: a repeated, later-arriving
+    // or equal-timestamp refund event (which maps to `partial`) must never
+    // regress it.
+    const mustPreserveRefunded =
+      currentStatus === 'refunded' && paymentStatus === 'partial';
 
     if (
       mustPreserveSuccessfulState ||
       mustPreserveTerminalSuccess ||
-      mustPreserveLaterTerminalState
+      mustPreserveLaterTerminalState ||
+      mustPreserveRefunded
     ) {
       payment = existing;
       break;
     }
 
     const update = { ...paymentFields };
+    if (isRefundEvent(event)) {
+      // Preserve the original ledger amounts: a refund changes only the status
+      // (and metadata), never the original amount or currency.
+      delete update.amount;
+      delete update.currency;
+    }
     if (staleEvent) {
       delete update.importedAt;
       if (currentSuccessfulState && incomingNonSuccess) {
@@ -638,15 +665,35 @@ async function applyLegacyFinalizationCompatibility(event) {
       { $set: { status: 'refund_pending', stripeRefundId: obj.id, updatedAt: new Date() } }
     );
   }
-  if ((type === 'refund.updated' && obj.status === 'succeeded') || type === 'refund.created' || type === 'charge.refunded') {
+  // A pending refund.created must NOT advance to `refunded`: only a FULL refund
+  // marks the finalization refunded. A full refund is proven by `charge.refunded`
+  // (amount_refunded === amount) or, for refund-object events, by a succeeded
+  // refund whose amount equals the finalization's original amountCents.
+  const isFullChargeRefund =
+    type === 'charge.refunded' && Number(obj.amount_refunded || 0) === Number(obj.amount || 0);
+  const isSucceededRefundObject =
+    (type === 'refund.created' && obj.status === 'succeeded') ||
+    (type === 'refund.updated' && obj.status === 'succeeded');
+  if (isFullChargeRefund || isSucceededRefundObject) {
+    if (!isFullChargeRefund) {
+      // Refund-object events: confirm the succeeded refund is full before
+      // advancing; a partial success stays pending/actionable.
+      const pf = await PaymentFinalization.findOne({ paymentIntentId })
+        .select('amountCents status')
+        .lean();
+      const fullRefund = pf && Number(obj.amount || 0) === Number(pf.amountCents || 0);
+      if (!fullRefund) return;
+    }
     await PaymentFinalization.updateOne(
       { paymentIntentId, status: { $in: ['refund_pending', 'finalization_failed'] } },
       { $set: { status: 'refunded', updatedAt: new Date() } }
     );
   }
   if ((type === 'refund.updated' && obj.status === 'failed') || type === 'refund.failed') {
+    // A stale failure event must never regress an already-refunded finalization:
+    // only transition from a pending/not-yet-refunded state.
     await PaymentFinalization.updateOne(
-      { paymentIntentId },
+      { paymentIntentId, status: { $in: ['refund_pending', 'finalization_failed'] } },
       {
         $set: {
           status: 'refund_failed',
@@ -712,6 +759,14 @@ async function processStripeWebhookEvent(event) {
     }
     if (isSplitInvoice) {
       splitInvoiceSync = await processSplitInstallmentInvoiceEvent({ event });
+    }
+    // Refund events: re-converge BOTH the Payment row and the PaymentFinalization
+    // on replay (both idempotent) so an interrupted first pass — evidence
+    // persisted but Payment/PaymentFinalization not yet advanced — still converges.
+    if (isRefundEvent(event)) {
+      const payment = await upsertCanonicalPaymentFromEvent(event);
+      if (payment) paymentId = String(payment._id);
+      await applyLegacyFinalizationCompatibility(event);
     }
     return {
       ok: true,
@@ -780,5 +835,7 @@ function assertAccommodationHandoffComplete(result) {
 module.exports = {
   processStripeWebhookEvent,
   isStripeBillingPaymentIntent,
+  mapPaymentStatusFromStripeEvent,
+  applyLegacyFinalizationCompatibility,
   STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE
 };

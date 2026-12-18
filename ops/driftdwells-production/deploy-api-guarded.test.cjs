@@ -589,6 +589,60 @@ test('release verification rejects modified content, wrong SHA, missing shared a
     fs.rmdirSync(dir);
   }
 });
+test('composite attestations are explicitly scoped by role (current/rollback, never candidate)', () => {
+  const arrivalRoot = '/home/illoc/releases/api-cb1b11e3-arrival';
+  const arrivalBase = 'cb1b11e3ad7d35e4190c148217fa1f520041894d';
+  const arrivalCrafted = JSON.stringify({ sha: arrivalBase, files: [] });
+  const arrivalItem = { sha: arrivalBase, attestation: 'cb1b11e3-arrival-hotfix' };
+  assert.throws(() => compositeManifest(arrivalCrafted, 'current', arrivalRoot, arrivalItem), /fingerprint mismatch/);
+  assert.throws(() => compositeManifest(arrivalCrafted, 'rollback', arrivalRoot, arrivalItem), /fingerprint mismatch/);
+  assert.throws(() => compositeManifest(arrivalCrafted, 'candidate', arrivalRoot, arrivalItem), /scope mismatch/);
+
+  const legacyRoot = '/home/illoc/releases/arrival-automation-worker-2a47276c38486db90ae57782ab09f02d1135b452';
+  const legacyBase = '2a47276c38486db90ae57782ab09f02d1135b452';
+  const legacyCrafted = JSON.stringify({ sha: legacyBase, files: [] });
+  const legacyItem = { sha: legacyBase, attestation: '2a47276-pr43' };
+  assert.throws(() => compositeManifest(legacyCrafted, 'current', legacyRoot, legacyItem), /fingerprint mismatch/);
+  assert.throws(() => compositeManifest(legacyCrafted, 'rollback', legacyRoot, legacyItem), /scope mismatch/);
+});
+
+test('cb1b11e3-arrival-hotfix composite verifies the actual manifest and hotfix blob (positive and negative)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drift-cb1b11e3-'));
+  const repo = path.resolve(__dirname, '../..');
+  const base = 'cb1b11e3ad7d35e4190c148217fa1f520041894d';
+  const root = '/home/illoc/releases/api-cb1b11e3-arrival';
+  const hotfixBlob = '2179480bf1079de3b9a17c902328acc590abb4f8';
+  const file = 'server/scripts/retireLegacyArrivalJobs.cjs';
+  const { packageRelease } = require('./package-api-release.cjs');
+  try {
+    const release = packageRelease(base, dir);
+    const raw = fs.readFileSync(release.manifest);
+    const item = { sha: base, attestation: 'cb1b11e3-arrival-hotfix' };
+
+    // Positive: composite manifest carries the hotfix blob hash for current and rollback.
+    const manifest = compositeManifest(raw, 'current', root, item);
+    assert.equal(manifest.sha, base);
+    assert.equal(manifest.files.length, 1095);
+    assert.equal(manifest.files.find(f => f.path === file).hash, hotfixBlob);
+    const rollbackManifest = compositeManifest(raw, 'rollback', root, item);
+    assert.equal(rollbackManifest.files.find(f => f.path === file).hash, hotfixBlob);
+
+    execFileSync('tar', ['-xzf', release.archive, '-C', dir]);
+
+    // Positive: hotfixed file verifies against the composite manifest.
+    fs.writeFileSync(path.join(dir, file), execFileSync('git', ['show', hotfixBlob], { cwd: repo }));
+    assert.equal(verifyFiles(dir, manifest, base), true);
+
+    // Negative: the raw (un-composited) manifest still lists the pre-hotfix blob → differs.
+    assert.throws(() => verifyFiles(dir, JSON.parse(raw), base), /differs/);
+
+    // Negative: tampering the hotfix content fails the composite verification.
+    fs.appendFileSync(path.join(dir, file), '\n// tampered');
+    assert.throws(() => verifyFiles(dir, manifest, base), /differs/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 test('probe startup runs index safety regression before launching any PM2 API', () => {
   const source = fs.readFileSync(path.join(__dirname, 'deploy-api-guarded.cjs'), 'utf8');
   const probe = source.slice(source.indexOf('async function startProbe'), source.indexOf('async function main'));

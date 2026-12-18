@@ -41,6 +41,10 @@ const CHECKOUT_FINALIZATION_JOB_CREATED_REASONS = Object.freeze([
 
 const ACTIVE_EXECUTABLE_STATUSES = Object.freeze(['scheduled', 'claimed']);
 
+// B3.0 terminal reconciliation. 'open' is the default; 'terminal' marks a paid
+// case as durably dispositioned so the reconciler never re-selects it.
+const CHECKOUT_FINALIZATION_RESOLUTION_STATUSES = Object.freeze(['open', 'terminal']);
+
 const CHECKOUT_FINALIZATION_RECOVERY_STATUSES = Object.freeze([
   'idle',
   'leased',
@@ -84,6 +88,22 @@ const checkoutFinalizationJobSchema = new mongoose.Schema(
       enum: CHECKOUT_FINALIZATION_JOB_STATUSES,
       required: true,
       default: 'scheduled'
+    },
+    resolutionStatus: {
+      type: String,
+      enum: CHECKOUT_FINALIZATION_RESOLUTION_STATUSES,
+      default: 'open',
+      index: true
+    },
+    terminalAt: {
+      type: Date,
+      default: null
+    },
+    terminalReason: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: null
     },
     stage: {
       type: String,
@@ -284,4 +304,5 @@ module.exports.CHECKOUT_FINALIZATION_JOB_STATUSES = CHECKOUT_FINALIZATION_JOB_ST
 module.exports.CHECKOUT_FINALIZATION_JOB_STAGES = CHECKOUT_FINALIZATION_JOB_STAGES;
 module.exports.CHECKOUT_FINALIZATION_JOB_CREATED_REASONS = CHECKOUT_FINALIZATION_JOB_CREATED_REASONS;
 module.exports.ACTIVE_EXECUTABLE_STATUSES = ACTIVE_EXECUTABLE_STATUSES;
+module.exports.CHECKOUT_FINALIZATION_RESOLUTION_STATUSES = CHECKOUT_FINALIZATION_RESOLUTION_STATUSES;
 module.exports.CHECKOUT_FINALIZATION_RECOVERY_STATUSES = CHECKOUT_FINALIZATION_RECOVERY_STATUSES;

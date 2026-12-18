@@ -20,6 +20,28 @@ const PAYMENT_STATUSES = ['unpaid', 'processing', 'paid', 'failed', 'not_require
 
 const FINALIZE_STATUSES = ['open', 'in_progress', 'finalized', 'needs_review'];
 
+// B3.0 terminal payment disposition. Additive, default 'none'. OPS-controlled and
+// terminal-immutable except via the controlled recovery/refund lifecycle.
+const PAYMENT_DISPOSITIONS = [
+  'none',
+  'booking_created',
+  'refund_required',
+  'refund_pending',
+  'refunded',
+  'payment_retained',
+  'void'
+];
+
+const TERMINAL_PAYMENT_DISPOSITIONS = [
+  'booking_created',
+  'refunded',
+  'payment_retained',
+  'void'
+];
+
+// Dispositions that suppress the reconciler (any disposition other than 'none').
+const SUPPRESSED_PAYMENT_DISPOSITIONS = PAYMENT_DISPOSITIONS.filter((d) => d !== 'none');
+
 const RESOURCE_LEASE_STATUSES = [
   'active',
   'cancel_pending',
@@ -295,6 +317,12 @@ const checkoutSessionSchema = new mongoose.Schema(
       required: true,
       default: 'open'
     },
+    paymentDisposition: {
+      type: String,
+      enum: PAYMENT_DISPOSITIONS,
+      default: 'none',
+      index: true
+    },
     confirmationEmailSentAt: {
       type: Date,
       default: null
@@ -534,6 +562,9 @@ module.exports.FLOW_VERSIONS = FLOW_VERSIONS;
 module.exports.CHECKOUT_SESSION_STATUSES = CHECKOUT_SESSION_STATUSES;
 module.exports.PAYMENT_STATUSES = PAYMENT_STATUSES;
 module.exports.FINALIZE_STATUSES = FINALIZE_STATUSES;
+module.exports.PAYMENT_DISPOSITIONS = PAYMENT_DISPOSITIONS;
+module.exports.TERMINAL_PAYMENT_DISPOSITIONS = TERMINAL_PAYMENT_DISPOSITIONS;
+module.exports.SUPPRESSED_PAYMENT_DISPOSITIONS = SUPPRESSED_PAYMENT_DISPOSITIONS;
 module.exports.RESOURCE_LEASE_STATUSES = RESOURCE_LEASE_STATUSES;
 module.exports.SPLIT_OFFER_SCHEDULE_KINDS = SPLIT_OFFER_SCHEDULE_KINDS;
 module.exports.SPLIT_OFFER_AMOUNT_TYPES = SPLIT_OFFER_AMOUNT_TYPES;
