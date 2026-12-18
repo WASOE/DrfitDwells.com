@@ -2,7 +2,7 @@
 
 Incident date: 2026-10-27. Checkout Session V2 was enabled in production while `FINALIZE_INTENT_PERSIST` and `FINALIZE_INTENT_REQUIRED_FOR_PI` were unset on the API. The browser, built with both Vite flags on, called `PUT /api/bookings/checkout-sessions/:checkoutId/finalize-intent` and received `403 FINALIZE_INTENT_PERSIST_DISABLED`. PaymentIntent creation often still returned 200, so guests could start payment attempts that checkout could not finish.
 
-The contract version is `checkout-payment-v2-finalize-1`. An emergency configuration hotfix has already set the two API flags. This runbook is the permanent check path. Do not treat the open Manual Review item as resolved from this document alone.
+The contract version for this B1 release candidate is `checkout-payment-v2-recovery-2`. The 2026-10-27 incident was observed under `checkout-payment-v2-finalize-1`; production remains on `checkout-payment-v2-finalize-1` until the B1 release is separately approved and deployed, so check the live health/capability value against the deployed manifest before applying this runbook after B1. An emergency configuration hotfix has already set the two API flags. This runbook is the permanent check path. Do not treat the open Manual Review item as resolved from this document alone.
 
 Do not print Stripe secrets, client secrets, guest details, or request bodies while following these steps.
 
@@ -13,7 +13,7 @@ Do not print Stripe secrets, client secrets, guest details, or request bodies wh
    - `checkoutSessionV2: true`
    - `finalizeIntentPersist: true`
    - `finalizeIntentRequiredForPi: true`
-   - `paymentContractVersion: checkout-payment-v2-finalize-1`
+   - `paymentContractVersion: checkout-payment-v2-recovery-2`
    - `frontendReleaseHint` equal to the frontend release in `client/dist/release-manifest.json`
 3. Compare with the manifest using the read-only verifier (no charge, no PaymentIntent):
 

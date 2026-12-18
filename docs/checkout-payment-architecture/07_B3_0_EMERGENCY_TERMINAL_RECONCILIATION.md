@@ -1,6 +1,6 @@
 # B3.0 — Emergency Terminal Reconciliation for the Daniela Duplicate Charge (no auto-refund)
 
-**Status:** PROPOSAL — separately scoped emergency prerequisite for the Daniela controlled refund. NOT AUTHORIZED for execution by this document. No code, migration, refund, deployment, or production mutation is authorized here.
+**Status:** PROPOSAL — separately scoped emergency prerequisite for the Daniela controlled refund. NOT AUTHORIZED for execution by this document. No code, migration, refund, deployment, or production mutation is authorized here. **Execution completed under the separately approved B3.0 production closure on 2026-12-18 — see `05_P1_CHECKOUT_REMEDIATION_CONTROL.md` §0.3.1.**
 
 **Owner:** OPS (canonical for review/refund decisions).  
 **Parent control:** `docs/checkout-payment-architecture/05_P1_CHECKOUT_REMEDIATION_CONTROL.md` (§5 Batch B3).  

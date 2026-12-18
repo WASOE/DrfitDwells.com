@@ -2223,37 +2223,46 @@ describe('B8F4B snapshot / client fields (38–41)', () => {
     assert.ok(snap.cancellationPolicy);
   });
 
-  it('41. Client commercial fields ignored', async () => {
+  it('41. Client price-bearing commercial mismatch is rejected as permanent review (never overrides snapshot)', async () => {
     const holdCtx = await acquireUnitHold('client_ign');
     const { session, paymentIntentId } = await seedLeasedStripeSession({ holdCtx });
     const { stripe } = stripeFor(session, paymentIntentId);
-    const result = await finalizePaidCheckout({
-      checkoutId: session.checkoutId,
-      paymentIntentId,
-      source: 'frontend',
-      confirmBody: {
-        guestInfo: {
-          firstName: 'Lease',
-          lastName: 'Aware',
-          email: 'b8f4b@example.com',
-          phone: '+359888000444'
-        },
-        totalPrice: 9999,
-        remainingDueCents: 1,
-        participants: [{ category: 'evil', count: 99 }],
-        facilitySelections: [{ facilityCode: 'evil-facility', quantity: 9 }],
-        ratePlan: { code: 'EVIL', version: 99 },
-        package: { code: 'EVIL_PKG' },
-        cancellationPolicy: { code: 'evil-policy' }
-      },
-      dependencies: { stripe }
-    });
-    const booking = await Booking.findById(result.bookingId);
-    assert.equal(booking.guestInfo.email, 'b8f4b@example.com');
-    assert.equal(Number(booking.totalPrice), 200);
-    const snap = booking.resourceFinalizationSnapshot;
-    assert.notEqual(snap.ratePlanCode, 'EVIL');
-    assert.equal(snap.participants == null || !Array.isArray(snap.participants) || snap.participants.every((p) => p.category !== 'evil'), true);
+    await assert.rejects(
+      () =>
+        finalizePaidCheckout({
+          checkoutId: session.checkoutId,
+          paymentIntentId,
+          source: 'frontend',
+          confirmBody: {
+            guestInfo: {
+              firstName: 'Lease',
+              lastName: 'Aware',
+              email: 'b8f4b@example.com',
+              phone: '+359888000444'
+            },
+            totalPrice: 9999,
+            remainingDueCents: 1,
+            participants: [{ category: 'evil', count: 99 }],
+            facilitySelections: [{ facilityCode: 'evil-facility', quantity: 9 }],
+            ratePlan: { code: 'EVIL', version: 99 },
+            package: { code: 'EVIL_PKG' },
+            cancellationPolicy: { code: 'evil-policy' }
+          },
+          dependencies: { stripe }
+        }),
+      (err) => {
+        assert.equal(err.code, CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_INVALID);
+        assert.equal(
+          err.details?.verificationErrorCode,
+          DOMAIN_VERIFICATION_CODES.CONFIRM_BODY_MISMATCH
+        );
+        assert.ok(err.details?.mismatches?.includes('totalPrice'));
+        assert.ok(err.details?.mismatches?.includes('ratePlan.code'));
+        assert.ok(err.details?.mismatches?.includes('ratePlan.version'));
+        return true;
+      }
+    );
+    assert.equal(await Booking.countDocuments({ checkoutId: session.checkoutId }), 0);
   });
 });
 
@@ -2883,7 +2892,7 @@ describe('B8F4B Correction 1 — immutable snapshot', () => {
       confirmBody: {
         participants: [{ categoryKey: 'client_evil', count: 7 }],
         facilitySelections: [{ facilityCode: 'client-evil' }],
-        ratePlan: { code: 'CLIENT_EVIL' },
+        ratePlan: { code: 'GOOD', version: 2 },
         package: { code: 'CLIENT_PKG' },
         cancellationPolicy: { code: 'client-evil' }
       },

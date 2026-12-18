@@ -1,8 +1,8 @@
 # P1 B1 — Independent Audits and Test Evidence
 
-**Status:** Record of the two independent audits of Batch B1 plus the test evidence.  
+**Status:** Record of the two independent audits of Batch B1, the `origin/master` B3.0 reconciliation, and the final test evidence.
 **Parent control:** `docs/checkout-payment-architecture/05_P1_CHECKOUT_REMEDIATION_CONTROL.md`  
-**Branch:** `fix/p1-b1-authoritative-checkout` (baseline `cb1b11e3ad7d35e4190c148217fa1f520041894d`)
+**Branch:** `fix/p1-b1-authoritative-checkout` (original baseline `cb1b11e3ad7d35e4190c148217fa1f520041894d`; reconciled with `origin/master` `28aaf00651d7d365d538f0ddcea303748d20ff27` in merge `e37951cc`). Fresh independent review is required for the updated commit; earlier acceptance of the pre-reconciliation implementation does not transfer.
 
 ---
 
@@ -34,7 +34,7 @@ Full read-only re-audit of the corrected implementation. Method: re-read every d
 4. **Staging gate** — re-ran: 6/6 pass; webhook is real HMAC-SHA256-signed; the mock does not conceal B1 defects. Minor observation: the mock does not enforce Stripe's amount/currency/metadata constraints (mitigated by unit tests).
 5. **Contract version / deployment / rollback / recovery** — version enforced in all gates; changes additive and rollback-safe; "never blindly restart" verified.
 6. **47-file review** — all in-scope, no unnecessary complexity, no regressions; test diffs strengthen (not weaken) assertions.
-7. **Baseline failures** — all 13 server + 4 client suites fail identically at baseline; classified as fixture vs application defects (see §4). No B1 regressions, no waivers.
+7. **Baseline failures** — the 13 known server + 4 client suites were re-verified as pre-existing at baseline; later full-suite classification and B3.0 reconciliation are recorded in §3.5/§4. No B1 regressions, no waivers.
 8. **Financial invariants + truthful recovery** — staging DB assertions confirm I1/I2/I4/I8/I10; recovery panel `confirmed` is identifier-free.
 
 ### 2.2 Verdicts
@@ -50,7 +50,7 @@ Full read-only re-audit of the corrected implementation. Method: re-read every d
 
 Steps: (1) search/quote/capabilities/voucher/seasonal snapshot; (2) server-authoritative token bootstrap → finalize-intent → signed paid webhook → actual `POST /api/bookings` finalize → replay + recovery-auth uniformity; (3) compiled-browser server-issued identity + recovery-token header on existing-session sync; (4) compiled-browser truthful recovery panel → `confirmed` without booking id; (5) pre-B1 legacy claim + legacy paid finalize; (6) checkout navigation stays on the isolated origin.
 
-### 3.2 Server suites (all green)
+### 3.2 B1-specific server suites (all green)
 - `checkoutQuoteAuthority.p1b1.test.cjs` — 13/13
 - `checkoutSessionRoutes.test.cjs` — 13/13
 - `checkoutRecoveryStatus.batch9.test.cjs` — 13/13
@@ -59,41 +59,55 @@ Steps: (1) search/quote/capabilities/voucher/seasonal snapshot; (2) server-autho
 - `giftVoucherBatch7BookingRedemption.test.cjs` — 18/18; `giftVoucherBookingRedemptionLifecycle.test.cjs` — 21/21
 - release-safety: `deploy-api-guarded.test.cjs` 59/59, `production-artifact.test.mjs` 52/52, `production-smoke.test.mjs` 9/9, `deploy-frontend-safe.test.mjs` 40/40, `verifyCheckoutPaymentPrepBuild.test.mjs` 6/6
 
-### 3.3 Client suites (all green)
-`api.test.js` (3), `checkoutSessionV2Storage.test.js` (14), `checkoutRecoveryUx.batch9.test.jsx` (12), `checkoutCapabilityHandshake.test.js` (5), `ConfirmBooking.v2Render.test.jsx` (16) — 50/50. Full client run: 1473 passed; only the 4 pre-existing out-of-scope failures remain (§4.2).
+### 3.3 Client suites (all green except classified baseline items)
+`api.test.js` (3), `checkoutSessionV2Storage.test.js` (14), `checkoutRecoveryUx.batch9.test.jsx` (12), `checkoutCapabilityHandshake.test.js` (5), `ConfirmBooking.v2Render.test.jsx` (16) — 50/50. Reconciled full client run: **5 failed files / 147 passed (152), 4 failed tests / 1,472 passed (1,476)** (118.19s). The 4 failed tests are the known pre-existing out-of-scope failures (§4.2); `OpsAppearanceProvider.test.jsx` failed only under the parallel full run and passed solo 7/7.
 
 ### 3.4 Security test (throwaway, removed after run)
 Cross-session isolation, unauthorized acquisition, and claim replay were independently exercised against the real service with `mongodb-memory-server`. Result: **AUDIT-PASS** (all three properties enforced).
 
+### 3.5 `origin/master` B3.0 reconciliation and final regression evidence (2026-12-18)
+- Merged `origin/master` `28aaf006` (B3.0 production closure + audit corrections) into `fix/p1-b1-authoritative-checkout` as merge commit `e37951cc`; B3.0 additive checkout/finalization/job/issue fields and guards are preserved and B1 retains contract `checkout-payment-v2-recovery-2`. B3.0 is deployed in production (`28aaf006` / `checkout-payment-v2-finalize-1`), Daniela's duplicate charge was terminally reconciled and refunded exactly €150, and the original booking/Payment/charge remain untouched (`05_P1_CHECKOUT_REMEDIATION_CONTROL.md` §0.3.1). B1 is not deployed.
+- Server full-suite comparison (`server-full-final` vs `server-baseline-full`): baseline `28aaf006` 5,187 tests / 4,794 pass / **393 fail**; reconciled branch 5,199 tests / 4,814 pass / **385 fail**. All remaining branch failures are pre-existing classes (220+ date-rot assertions at `checkIn` because fixture dates are now past, incomplete B8/split/batch workstreams, broken fixtures); none is a B1 regression. The +12 tests are B1 tests.
+- Stale B1-affected tests fixed: `coldStartStrictPaymentPreparation.test.cjs` now seeds server-issued sessions and adds a rejection test for client-minted IDs — 12/12 pass; `checkoutResourceFinalization.b8f4.test.cjs` test 41 asserts the intentional B1 `FINALIZE_INTENT_INVALID` / `CONFIRM_BODY_MISMATCH` rejection and passes (test 2 confirmBody `ratePlan` aligned to snapshot; its remaining seed failure from the unpublished `flex` policy is pre-existing on baseline).
+- E2E classification confirmed with baseline `client/dist` built: both baseline and branch have the **same 4 failures** in `corePaymentsNotificationsStabilityE2E.test.cjs` (3) + `paymentPrepProductionBuildE2E.test.cjs` (1) — compiled-browser Continue timeout and two voucher tests missing a seeded `CancellationPolicy` (`normal-stay-standard@v2`). Baseline's full run showed 6 additional failures only because `client/dist` was not built.
+- `checkoutResourceLease.b8f3.test.cjs` tests 4+5+8 and other failures remain pre-existing fixture failures on both baseline and branch; error changes to `Checkout session not found` reflect B1's intentional server-issued checkout identity rule. `giftVoucherBookingRedemptionLifecycle.test.cjs` passed after rerunning a flaky deserialize failure 3× (21/21); `giftVoucherBatch9Hardening.test.cjs` passes on branch after 1 baseline flaky failure.
+- Release gates at merge HEAD `e37951cc`: release-safety node tests 61/61, `run-gate.mjs` exit 0 (artifact ok; `deployOk: false` only from missing staging env), `run-browser-gate.mjs` exit 0 (18/18), `ci-staging.mjs` exit 0 (6/6, 24 checks true, contract `checkout-payment-v2-recovery-2`, no secrets), `verifyCheckoutPaymentPrepBuild.mjs` exit 0 (237 assets with matching strict env). Final committed-SHA rebuild/gate rerun evidence is recorded in the handoff.
+
 ## 4. Release blockers (pre-existing baseline defects — NOT B1 regressions)
 
-### 4.1 Server suites (fail identically at `cb1b11e3`)
+### 4.1 Server suites (fail on baseline `cb1b11e3` and current `origin/master` `28aaf006`; branch comparison in §3.5)
 
 **Fixture defects** (stale/broken test setup, not application bugs):
-| Suite | Count | Root cause |
-|---|---|---|
-| `paymentPrepForensicReproduction.test.cjs` | 1/3 | Cabin created without a stable slug → seasonal resolution 500 (test expects 409) |
-| `bookingCreateV2Finalize.test.cjs` | 1/10 | Cabin created without a slug → `buildQuote` returns NaN `totalPrice` |
+| Suite | Root cause |
+|---|---|
+| `paymentPrepForensicReproduction.test.cjs` | Cabin created without a stable slug → seasonal resolution 500 (test expects 409) |
+| `bookingCreateV2Finalize.test.cjs` | Cabin created without a slug → `buildQuote` returns NaN `totalPrice` |
+| `checkoutResourceLease.b8f3.test.cjs` (tests 4+5+8 and other client-minted fixtures) | Fixtures predate B1 server-issued identity; fail at baseline too (`finalizeIntent is required…` baseline, `Checkout session not found` branch) |
+| `checkoutResourceFinalization.b8f4.test.cjs` (remaining snapshot/voucher fixtures) | Published-policy fixture drift (`flex` unpublished) and date-rot; fail at baseline too |
 
 **Application defects** (incomplete/separate workstreams, out of B1 scope):
-| Suite | Count | Owning batch/workstream |
-|---|---|---|
-| `checkoutResourceLease.b8f3.test.cjs` | 6/45 | B8F3 resource lease (unreleased) |
-| `checkoutResourceFinalization.b8f4.test.cjs` | 45/94 | B8F4 resource finalization (unreleased) |
-| `finalizeIntent.batch2.test.cjs` | 21/33 | finalize-intent batch2 |
-| `paymentScheduleSp4.test.cjs` | 24/26 | split/deposit Sp4 |
-| `splitPaymentSp7Lifecycle.test.cjs` | 10/12 | split/deposit Sp7 |
-| `splitPaymentSp5Choice.test.cjs` | 3/5 | split/deposit Sp5 |
-| `checkoutCanonicalPaymentIntent.service.test.cjs` | 29/30 | split-offer in gate-off mode |
-| `promoVoucherPaymentIntentHotfix.test.cjs` | 1/5 | voucher/promo stale-PI hotfix |
-| `voucherRedemptionFinalizeAlignment.test.cjs` | 0/5 | voucher finalize alignment |
-| `winterVillageCommercialCatalog.test.cjs` | 5/9 | winter commercial catalog |
-| `paidBookingFinalizationObservability.batch1.test.cjs` | 17/19 | B3.0 duplicate-event dedupe / unlinked classification (the Daniela loop) |
+| Suite | Owning batch/workstream |
+|---|---|
+| `checkoutResourceFinalization.b8f4.test.cjs` (main matrix) | B8F4 resource finalization (unreleased) |
+| `checkoutResourceLease.b8f3.test.cjs` (main matrix) | B8F3 resource lease (unreleased) |
+| `finalizeIntent.batch2.test.cjs` | finalize-intent batch2 |
+| `paymentScheduleSp4.test.cjs` | split/deposit Sp4 |
+| `splitPaymentSp7Lifecycle.test.cjs` | split/deposit Sp7 |
+| `splitPaymentSp5Choice.test.cjs` | split/deposit Sp5 |
+| `checkoutCanonicalPaymentIntent.service.test.cjs` | split-offer in gate-off mode |
+| `promoVoucherPaymentIntentHotfix.test.cjs` | voucher/promo stale-PI hotfix |
+| `voucherRedemptionFinalizeAlignment.test.cjs` | voucher finalize alignment |
+| `winterVillageCommercialCatalog.test.cjs` | winter commercial catalog |
+| `paidBookingFinalizationObservability.batch1.test.cjs` | B3.0 duplicate-event dedupe / unlinked classification (the Daniela loop) |
+| Other full-suite failures (e.g. `cabinNightClaim.*`, `unitNightClaim.*`, `winterOperationsConfig`) | Pre-existing out-of-scope suites; largely date-rot on 2026-12-18 |
+
+E2E baseline failures (`corePaymentsNotificationsStabilityE2E.test.cjs` 3, `paymentPrepProductionBuildE2E.test.cjs` 1) reproduce identically with baseline `client/dist`: compiled-browser Continue stays disabled (30s timeout) and voucher tests return `500 CANCELLATION_POLICY_NOT_FOUND` because those tests seed only `Cabin`, not `CancellationPolicy` (`normal-stay-standard@v2`).
 
 ### 4.2 Client suites (pre-existing, out of scope)
 - `OpsRatePlans.test.jsx` (1) + `ratePlanFormUtils.test.js` (1) — source legitimately added `paymentTermCode`/`paymentTermVersion`; tests assert the old shape.
 - `OpsProductVisualCoverage.test.js` (1) — OPS nav grew 23 → 28.
 - `validate-media-assets.test.mjs` — a node:test file picked up by the vitest runner.
+- `OpsAppearanceProvider.test.jsx` — parallel full-run-only failure; passes solo 7/7 (flaky, not B1).
 
 ## 5. Non-blocking security recommendations
 

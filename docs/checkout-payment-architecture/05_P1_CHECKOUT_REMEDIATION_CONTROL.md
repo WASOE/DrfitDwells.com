@@ -2,10 +2,10 @@
 
 **Status:** LOCKED CONTROL FILE — REVIEW/APPROVAL REQUIRED  
 **Date:** 2026-12-15  
-**Last updated:** 2026-12-16 (B1 Correction Round 1 execution record appended — see §0.0)  
+**Last updated:** 2026-12-18 (B1 reconciled with B3.0 `origin/master` `28aaf006`; final verification record in §0.0.9)
 **Incident class:** P1 seasonal quote/PaymentIntent mismatch → captured duplicate payment + permanent paid-orphan loop  
 **Scope:** V2 direct accommodation checkout and its payment finalization/recovery/OPS surfaces  
-**Implementation status:** B1 CORRECTION ROUND 1 EXECUTED in the isolated worktree `/tmp/opencode/p1-b1-authoritative-checkout` (branch `fix/p1-b1-authoritative-checkout`, baseline `cb1b11e3ad7d35e4190c148217fa1f520041894d`). Changes are **uncommitted** and have **not** been deployed, merged, pushed, or released. No refund, production mutation, or production flag change was made. Awaiting a second independent audit before any commit/deploy decision. B2–B4 remain NOT AUTHORIZED and unimplemented.
+**Implementation status:** B1 is on branch `fix/p1-b1-authoritative-checkout`. Merge commit `e37951cc` reconciles `origin/master` `28aaf00651d7d365d538f0ddcea303748d20ff27` (B3.0 production closure) into the accepted B1 correction; the updated commit (with stale-test/doc/evidence reconciliation) has **not** been pushed, merged, deployed, or released. Production remains on `28aaf006` / `checkout-payment-v2-finalize-1`, payments remain enabled, and no B1 containment was activated. A fresh independent review is required for the updated commit; earlier acceptance of `3bd1edab`/`e37951cc` does not transfer to the changed commit. B2–B4 remain NOT AUTHORIZED and unimplemented.
 
 **Binding references (do not diverge without architecture review):**
 
@@ -21,11 +21,11 @@ This file controls only the P1 remediation batches **B1–B4** and the separate 
 
 ## 0.0 B1 Correction Round 1 — Execution Record (2026-12-16)
 
-This section records what was actually executed for B1 in the isolated worktree. It does **not** itself authorize any deployment, refund, or production mutation. Verdicts from the prior audit were **CORRECTIONS REQUIRED**; the items below are the corrections. A second independent audit is required before commit/deploy.
+This section records what was actually executed for B1 in the isolated worktree. It does **not** itself authorize any deployment, refund, or production mutation. Verdicts from the prior audit were **CORRECTIONS REQUIRED**; the items below are the corrections. The second independent audit accepted the corrected B1 implementation on 2026-12-16 (`08_P1_B1_AUDITS_AND_EVIDENCE.md` §2). On 2026-12-18 the branch was reconciled with `origin/master` `28aaf006` and stale B1-affected tests/docs were updated; a fresh independent review is required for that updated commit.
 
 ### 0.0.1 Contract version
 
-`shared/payments/productionPaymentContract.js` `paymentContractVersion` bumped **`checkout-payment-v2-finalize-1` → `checkout-payment-v2-recovery-2`**. All literal references updated across ops deploy-api-guarded (`PAYMENT_CONTRACT_MONITOR.md`, `deploy-api-guarded.cjs`), `scripts/lib/paymentContractCompiledRecord.mjs`, `scripts/verifyCheckoutPaymentPrepBuild.mjs`, release-safety artifact/smoke tests, `scripts/deploy-frontend-safe.test.mjs`, server payment-contract/flow-monitor tests, and the client handshake test. No `checkout-payment-v2-finalize-1` reference remains (grep-verified). `verifyCheckoutPaymentPrepBuild.mjs` exits 0 with `paymentContractVersion: checkout-payment-v2-recovery-2`.
+`shared/payments/productionPaymentContract.js` `paymentContractVersion` bumped **`checkout-payment-v2-finalize-1` → `checkout-payment-v2-recovery-2`**. All literal references updated across ops deploy-api-guarded (`PAYMENT_CONTRACT_MONITOR.md`, `deploy-api-guarded.cjs`), `scripts/lib/paymentContractCompiledRecord.mjs`, `scripts/verifyCheckoutPaymentPrepBuild.mjs`, release-safety artifact/smoke tests, `scripts/deploy-frontend-safe.test.mjs`, server payment-contract/flow-monitor tests, and the client handshake test. No active `checkout-payment-v2-finalize-1` reference remains; grep finds it only in the historical B3.0 deployment procedure and the incident-history sentence in `docs/runbooks/payment-contract-incident.md`. `verifyCheckoutPaymentPrepBuild.mjs` exits 0 with `paymentContractVersion: checkout-payment-v2-recovery-2`.
 
 ### 0.0.2 P0 — Axios recovery-token transmission + storage isolation
 
@@ -61,23 +61,37 @@ This section records what was actually executed for B1 in the isolated worktree.
 
 ### 0.0.7 Pre-existing baseline failures (NOT B1 regressions — verified)
 
-Thirteen checkout/payment suites fail **identically** at baseline `cb1b11e3` and in this worktree (same pass/fail counts; spot-checked `checkoutCanonicalPaymentIntent.service.test.cjs` 29/30 and `paymentPrepForensicReproduction.test.cjs` 1/3 byte-identical failure text). B1 did **not** regress any of them. They are caused by incomplete/separate workstreams and are recorded as **remaining release blockers**, not B1 defects:
+Full-suite comparison on 2026-12-18 (baseline `origin/master` `28aaf006` vs this branch):
 
-| Suite | Baseline → B1 | Failure class (fixture vs defect) |
-|---|---|---|
-| `checkoutResourceLease.b8f3.test.cjs` | 6/45 | B8F3 incomplete (resource lease; out of B1 scope) |
-| `checkoutResourceFinalization.b8f4.test.cjs` | 45/94 | B8F4 incomplete (resource finalization; out of B1 scope) |
-| `bookingCreateV2Finalize.test.cjs` | 1/10 | broken fixture (`stripeAmountCents` NaN from quote without slug/seasonal; out of B1 scope) |
-| `finalizeIntent.batch2.test.cjs` | 21/33 | finalize-intent batch2 incomplete (out of B1 scope) |
-| `paidBookingFinalizationObservability.batch1.test.cjs` | 17/19 | B3.0-related (payment_unlinked classification / duplicate-event dedupe) |
-| `paymentPrepForensicReproduction.test.cjs` | 1/3 | broken fixture (cabin missing stable slug → 500 not 409; pre-existing) |
-| `paymentScheduleSp4.test.cjs` | 24/26 | split/deposit Sp4 incomplete |
-| `splitPaymentSp7Lifecycle.test.cjs` | 10/12 | split/deposit Sp7 incomplete |
-| `splitPaymentSp5Choice.test.cjs` | 3/5 | split/deposit Sp5 incomplete |
-| `checkoutCanonicalPaymentIntent.service.test.cjs` | 29/30 | split offer in gate-off mode (split workstream) |
-| `promoVoucherPaymentIntentHotfix.test.cjs` | 1/5 | voucher/promo stale-PI hotfix incomplete |
-| `voucherRedemptionFinalizeAlignment.test.cjs` | 0/5 | voucher finalize alignment incomplete |
-| `winterVillageCommercialCatalog.test.cjs` | 5/9 | winter commercial catalog incomplete |
+| Run | Tests | Pass | Fail | Notes |
+|---|---|---|---|---|
+| Baseline `origin/master` full server suite | 5,187 | 4,794 | 393 | 50 failing files; includes date-rot (`220+` assertions at `checkIn: Check-in date must be today or in the future (Europe/Sofia)` because fixtures use now-past 2026 dates) and missing built `client/dist` on the E2E files |
+| Baseline E2E files with baseline `client/dist` built | 8 | 4 | 4 | `corePaymentsNotificationsStabilityE2E.test.cjs` 3 failures + `paymentPrepProductionBuildE2E.test.cjs` 1 failure |
+| This branch full server suite (after B1 stale-test fixes) | 5,199 | 4,814 | 385 | +12 B1 tests; all remaining failures are pre-existing baseline classes; E2E failures match the baseline-with-dist run exactly |
+
+The 13 known checkout/payment baseline-failing suites remain failures on both baseline and this branch (counts vary with date-rot; the full logs are the authoritative counts). B1 did **not** regress any of them:
+
+| Suite | Failure class (fixture vs defect) |
+|---|---|
+| `checkoutResourceLease.b8f3.test.cjs` | B8F3 incomplete (resource lease; out of B1 scope). Tests 4+5+8 remain fixture failures on both sides; error changed from baseline `finalizeIntent is required before creating a payable PaymentIntent` to branch `Checkout session not found` because B1 rejects client-minted cold-start IDs. |
+| `checkoutResourceFinalization.b8f4.test.cjs` | B8F4 incomplete (resource finalization; out of B1 scope). Test 41 adapted to assert B1's intentional `FINALIZE_INTENT_INVALID` / `CONFIRM_BODY_MISMATCH` rejection and now passes; test 2 confirmBody `ratePlan` aligned to the snapshot, but it still fails during seeding on the pre-existing unpublished `flex` cancellation-policy fixture (also fails baseline). Remaining failures are baseline date-rot/fixture failures. |
+| `bookingCreateV2Finalize.test.cjs` | broken fixture (`stripeAmountCents` NaN from quote without slug/seasonal; out of B1 scope) |
+| `finalizeIntent.batch2.test.cjs` | finalize-intent batch2 incomplete (out of B1 scope) |
+| `paidBookingFinalizationObservability.batch1.test.cjs` | B3.0-related (payment_unlinked classification / duplicate-event dedupe) |
+| `paymentPrepForensicReproduction.test.cjs` | broken fixture (cabin missing stable slug → 500 not 409; pre-existing) |
+| `paymentScheduleSp4.test.cjs` | split/deposit Sp4 incomplete |
+| `splitPaymentSp7Lifecycle.test.cjs` | split/deposit Sp7 incomplete |
+| `splitPaymentSp5Choice.test.cjs` | split/deposit Sp5 incomplete |
+| `checkoutCanonicalPaymentIntent.service.test.cjs` | split offer in gate-off mode (split workstream) |
+| `promoVoucherPaymentIntentHotfix.test.cjs` | voucher/promo stale-PI hotfix incomplete |
+| `voucherRedemptionFinalizeAlignment.test.cjs` | voucher finalize alignment incomplete |
+| `winterVillageCommercialCatalog.test.cjs` | winter commercial catalog incomplete |
+
+Additional baseline failure notes:
+- `coldStartStrictPaymentPreparation.test.cjs` was a B1-stale test (its fixtures assumed client-minted `checkoutId` cold starts). It was updated to seed server-issued sessions and adds test 0 asserting a client-minted ID is rejected with `CHECKOUT_SESSION_NOT_FOUND` without session/PI creation; **12/12 pass**.
+- `corePaymentsNotificationsStabilityE2E.test.cjs` + `paymentPrepProductionBuildE2E.test.cjs`: baseline full run had 6 extra failures solely from missing `client/dist` (7 core + 2 prep failures vs 3 core + 1 prep with dist). With baseline dist built, baseline and branch produce the **same 4 failures**: the two compiled-browser tests time out because Continue stays disabled, and the two voucher E2E tests return `500 CANCELLATION_POLICY_NOT_FOUND` (`normal-stay-standard@v2`); those tests seed only a `Cabin`, no `CancellationPolicy`. Not B1 regressions.
+- `giftVoucherBookingRedemptionLifecycle.test.cjs`: full run passed after an earlier flaky `Unable to deserialize cloned data` was rerun 3× 21/21 green. `giftVoucherBatch9Hardening.test.cjs`: baseline full run had 1 flaky failure; branch passes.
+- Client full run: **5 failed files / 147 passed (152), 4 failed tests / 1,472 passed (1,476)**. The 4 failing tests are the known pre-existing failures below; `OpsAppearanceProvider.test.jsx` failed only under the parallel full run and passes solo 7/7.
 
 Client baseline failures (pre-existing, out of B1 scope): `OpsRatePlans.test.jsx` (1), `ratePlanFormUtils.test.js` (1) — source legitimately added `paymentTermCode`/`paymentTermVersion` but the tests assert the old shape; `OpsProductVisualCoverage.test.js` (1) — OPS nav grew 23→28; `validate-media-assets.test.mjs` — `.mjs` picked up by vitest but is a node:test file.
 
@@ -85,13 +99,20 @@ These are documented, not skipped or weakened; they are outside the B1 correctio
 
 ### 0.0.8 Remaining release blockers (open)
 
-**Second independent audit: ACCEPTED (2026-12-16).** See `docs/checkout-payment-architecture/08_P1_B1_AUDITS_AND_EVIDENCE.md` for the full record.
+**Second independent audit of the original B1 correction: ACCEPTED (2026-12-16).** Fresh independent review is required for the updated commit (B3.0 reconciliation + stale-test/doc updates). See `docs/checkout-payment-architecture/08_P1_B1_AUDITS_AND_EVIDENCE.md` for the full record.
 
-1. ~~Second independent audit~~ — **done, ACCEPTED**.
-2. The 13 server + 4 client pre-existing baseline failures (owned by later batches / other workstreams) — full registry in `08_P1_B1_AUDITS_AND_EVIDENCE.md` §4.
+1. Fresh independent review of updated branch commit (supersedes earlier acceptance for release authorization).
+2. Pre-existing baseline failures owned by later batches / other workstreams (full registry in `08_P1_B1_AUDITS_AND_EVIDENCE.md` §4; both baseline `28aaf006` and this branch; no B1 regressions).
 3. Production worker config discrepancy (`FINALIZE_JOB_EXECUTE=1`, `ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE=1` vs `ecosystem.config.cjs`/control baseline) — see `docs/checkout-payment-architecture/06_P1_OPS_WORKER_CONFIG_CORRECTION.md`.
-4. Daniela duplicate-charge terminal reconciliation (B3.0) must precede any exact-target refund — see `docs/checkout-payment-architecture/07_B3_0_EMERGENCY_TERMINAL_RECONCILIATION.md`.
-5. No merge/deploy without explicit approval; B2–B4 remain unimplemented.
+4. ~~Daniela duplicate-charge terminal reconciliation (B3.0) must precede any exact-target refund~~ — **completed in production on 2026-12-18** (§0.3.1); keep original booking/payment preserved and preserve the historical record.
+5. No merge/deploy without explicit approval; B2–B4 remain unimplemented. Production remains `28aaf006` / `checkout-payment-v2-finalize-1` and payments remain enabled.
+
+### 0.0.9 `origin/master` reconciliation and final verification (2026-12-18)
+
+- Merged `origin/master` `28aaf00651d7d365d538f0ddcea303748d20ff27` (B3.0 closure + audit corrections) into `fix/p1-b1-authoritative-checkout` as merge commit `e37951cc`; no B3.0 field/guard/contract behavior was dropped, and B1 keeps `checkout-payment-v2-recovery-2`.
+- Verified B3.0 additive fields (`CheckoutSession.paymentDisposition`, `CheckoutFinalizationJob` terminal fields, issue terminal handling) coexist with B1 finalize snapshot authority and recovery-token changes.
+- Server full suite baseline vs branch comparison recorded in §0.0.7; client full run, release-safety gates (61 tests, `run-gate.mjs`, `run-browser-gate.mjs`, `ci-staging.mjs` 6/6 with 24 checks, `verifyCheckoutPaymentPrepBuild.mjs` with 237 assets) exercised against the reconciled branch. Final committed-SHA rebuild and gate rerun are recorded in the handoff.
+- Production read-only closure state reconfirmed (§0.3.1); no production mutation, deployment, push, or merge occurred during B1 resumption.
 
 ---
 
@@ -101,11 +122,15 @@ These are documented, not skipped or weakened; they are outside the B1 correctio
 
 | Item | Exact value |
 |---|---|
-| Clean reference worktree | `/tmp/opencode/release-master` detached at `cb1b11e3ad7d35e4190c148217fa1f520041894d` |
-| `origin/master` | `cb1b11e3ad7d35e4190c148217fa1f520041894d` |
+| Reference worktree | `/tmp/opencode/release-master` detached at `cb1b11e3ad7d35e4190c148217fa1f520041894d` (original B1 baseline) |
+| Original B1 `origin/master` | `cb1b11e3ad7d35e4190c148217fa1f520041894d` |
+| Reconciled `origin/master` (B3.0 closure, 2026-12-18) | `28aaf00651d7d365d538f0ddcea303748d20ff27` |
 | Local main workspace HEAD | `2a47276c38486db90ae57782ab09f02d1135b452` (`master`, behind `origin/master` by 155 commits, dirty; do not reset/clean) |
-| Production API release | `cb1b11e3ad7d35e4190c148217fa1f520041894d`, PM2 id `182`, name `driftdwells-production-cb1b11e3ad7d1a261366ee4` |
-| Production API health | `OK`, database `connected`, `DEPLOYED_GIT_SHA` matches `cb1b11e3…` |
+| Production API release at B1 baseline (historical) | `cb1b11e3ad7d35e4190c148217fa1f520041894d`, PM2 id `182`, name `driftdwells-production-cb1b11e3ad7d1a261366ee4` |
+| Production API health at B1 baseline (historical) | `OK`, database `connected`, `DEPLOYED_GIT_SHA` matches `cb1b11e3…` |
+| Production API release after B3.0 closure (2026-12-18) | `28aaf00651d7d365d538f0ddcea303748d20ff27`, release `/home/illoc/releases/api-28aaf006/server`, PM2 id `197` |
+| Production API health after B3.0 closure | `OK`, database `connected`, `applicationRelease: 28aaf006…`, `paymentContractVersion: checkout-payment-v2-finalize-1`, `stripeMode: live` |
+| Production worker roster after B3.0 closure | 12/12 online: PM2 `193` legacy arrival monitor on `api-cb1b11e3-arrival`; PM2 `197` API plus worker roles `198–207` on `api-28aaf006`; `verify-worker-provenance.cjs` → `ok: true`, `issues: []` |
 | Production frontend release | `/home/illoc/releases/frontend/releases/1439be051323fa85c8d4706c8f0d3172a5363196` (commit `1439be05`) |
 | Deployed frontend recovery flag | `VITE_CHECKOUT_RECOVERY_UX` compiled false in `ConfirmBooking-Dfi8jG2I.js` |
 | Open PRs (reference only) | `#6`, `#31`, `#63`, `#68` (draft), `#95` (draft) |
@@ -150,6 +175,25 @@ Disabled-protection rationale (reconfirmed, not an implementation defect to igno
 5. The guest retried with a new checkoutId; a second canonical PI was captured for the same commercial stay. Its webhook job failed permanently on `DUPLICATE_STAY_CONFLICT`; the second session remained paid/open, Payment unlinked.
 6. The paid-checkout reconciler (`server/services/checkout/reconcilePaidCheckoutFinalization.js`) re-selects the permanent-failure case every tick and calls `open_manual_review`, which upserts the same issue and bumps `occurrenceCount` without terminalizing it. Production monitor (`/home/illoc/bin/driftdwells-monitor.cjs`) matches repeated `paid_booking_finalization_failure` logs.
 7. Also confirmed: `GET /api/bookings/checkout-sessions/:checkoutId/status` returns `bookingId`/`bookingReference` based solely on possession of a checkoutId; checkoutId may be client-minted (`CHECKOUT_ID_PATTERN` accepts 8–128 chars), so the “unguessable checkoutId” auth assumption is not strong enough.
+
+### 0.3.1 Daniela terminal closure (B3.0 production, 2026-12-18)
+
+The separate B3.0 terminal-reconciliation release was deployed and the approved exact-target refund was executed. Production remains on `28aaf006` / `checkout-payment-v2-finalize-1`; the B1 `checkout-payment-v2-recovery-2` branch is **not** deployed.
+
+| Item | Final value |
+|---|---|
+| Duplicate checkout | `88e5d233-588c-4c80-9e80-f2537b73d476` / `pi_3UmrjYITK7w1tlgb0fBODIpN`; session `paymentDisposition: refunded` |
+| Duplicate Payment | `6b2103d132c4ce52c5d9cac7`, `refunded`, `reservationId: null` |
+| Duplicate finalization job | `6b2103d132c4ce52c5d9cad1`, `failed_permanent`, `resolutionStatus: terminal`, `DUPLICATE_STAY_CONFLICT` |
+| PaymentResolutionIssue | `6b2103f9edda8302f72d89b0`, `status: refunded`, `occurrenceCount: 3635`, `metadata.stripeRefundId: re_3UmrjYITK7w1tlgb01wzyp6T` |
+| Linked ManualReviewItem | `6b2103f9edda8302f72d89b3`, `resolved` |
+| Refund | Exactly `15000` EUR on duplicate charge `ch_3UmrjYITK7w1tlgb0mC01fus`; refund `re_3UmrjYITK7w1tlgb01wzyp6T`; idempotency key persisted at `/home/illoc/.pm2/refund-idempotency-key.txt` |
+| Original booking preserved | `6b210386f4e382b4714c62d0`, `confirmed`, `totalPrice: 150` |
+| Original Payment preserved | `6b21037b32c4ce52c5d9c9c3`, `paid` |
+| Original charge/PI preserved | `ch_3UmrcKITK7w1tlgb1ESHNbs7` / `pi_3UmrcKITK7w1tlgb15vYy3k3`: `succeeded`, `refunded: false`, `amount_refunded: 0` |
+| Temporary OPS token | `/home/illoc/.pm2/ops-token.txt` removed after use |
+
+Read-only stability recheck at 2026-12-18 06:54 UTC: health `OK`; PM2 12/12 online; reconciler error log unchanged since `2026-12-18 07:33:52 +0100`; issue `occurrenceCount` still `3635`; all Daniela states unchanged. No further payment/refund mutation was performed during B1 resumption.
 
 ### 0.4 Local reproduction (Stripe test mode only, no live money)
 
@@ -446,7 +490,7 @@ Use existing atomic mechanisms; never edit active webroots in place, never auto-
 
 ## 8. Minimum safe production containment
 
-**Current authorization:** none of the following is authorized/executed by this file. These are the minimum safe options for approval.
+**Current authorization:** none of the following is authorized/executed by this file. These are the minimum safe options for approval. As of 2026-12-18 the separately approved B3.0 terminal reconciliation and Daniela refund are complete (§0.3.1); no B1 containment was activated, payments remain enabled, and production remains on `28aaf006` until a separately approved B1 release.
 
 1. **Preferred no-code containment while B1 is pending:** stop new public card payment preparation at the boundary. Minimal approved combination:
    - Set `CHECKOUT_SESSION_V2=0` on the production API (guarded PM2 env change) so **new** checkout sessions receive `503 CHECKOUT_SESSION_V2_REQUIRED` and no new PaymentIntents are created; **and**
@@ -462,6 +506,8 @@ Use existing atomic mechanisms; never edit active webroots in place, never auto-
 ## 9. Daniela immediate controlled refund procedure (separate from full remediation release)
 
 **Objective:** Refund only the duplicate orphan capture `ch_3UmrjYITK7w1tlgb0mC01fus` / `pi_3UmrjYITK7w1tlgb0fBODIpN` (€150) and terminalize its OPS case without changing or re-confirming the original booking `6b210386f4e382b4714c62d0`, original PI `pi_3UmrcKITK7w1tlgb15vYy3k3`, or original Payment `6b21037b32c4ce52c5d9c9c3`.
+
+**Execution record (2026-12-18):** this procedure was executed under the separately approved B3.0 production closure. The duplicate charge was refunded exactly `15000` EUR and terminalized; the original booking/Payment/charge were preserved. Final evidence is in §0.3.1. The steps below remain the historical procedure of record.
 
 **Prerequisites / authority:** explicit written approval naming exact IDs/amount; no customer communication; refund uses Stripe live action only when approved (do not execute from this control file). Full B1–B4 release is not required, but **before refunding** one of the following terminal-suppression mechanisms must be active and verified for this case:
 
