@@ -57,7 +57,10 @@ The script seeds the current models directly:
 - Cabin type `a-frame` at €60/night, one parent cabin and one unit.
 - Active `normal-stay-standard` cancellation policy v2.
 - Active seasonal RatePlan `winter-cabin-stay-2026-27` v3 at €75/night per unit.
-- Stay 2027-01-15 → 2027-01-17 (2 nights), 2 adults.
+- Stay dates are generated at run time: check-in is **today (UTC) + 60 days**, check-out
+  **+ 2 nights**, and the RatePlan arrival window is check-in − 30 days to check-out
+  + 30 days. Never reintroduce fixed calendar dates; they rot.
+- 2 adults.
 
 Expected: public quote **€150**, legacy helper quote **€150**, Stripe amount
 **15000 EUR cents**. (Before the B1 fix the legacy helper produced €120 while Stripe
@@ -104,8 +107,23 @@ The run performs, in order:
 10. Recovery status without the token → 404 and no `bookingId`; with
     `X-Checkout-Recovery-Token` → 200 `confirmed`, no `bookingId` or `bookingReference`.
 11. Refunds the test charge with idempotency key
-    `local-b1-test-mode-cleanup:<paymentIntentId>:v1` and records the refund id/status/amount.
+    `local-b1-test-mode-cleanup:<paymentIntentId>:v1`, then asserts the refund is
+    `succeeded` for the full 15000 EUR and that the charge is `refunded: true` with
+    `amount_refunded: 15000`.
 12. Disconnects and stops the in-memory MongoDB.
+
+If any assertion fails after the PaymentIntent is confirmed, a `finally` block creates
+the same idempotent cleanup refund and asserts the full refund before rethrowing the
+original error. A failure before confirmation has no charge to clean up.
+
+## SHA binding and secret handling
+
+- Evidence includes `gitSha` (exact `HEAD`) and `gitDirty`. The script refuses to run
+  outside a Git checkout. Run it from a clean tree when the evidence is for review.
+- The recovery token, Stripe client secret, and secret key are registered at run time.
+  Error output and assertion messages are redacted; response bodies are never printed
+  raw (only status/success/code/message). Evidence is scanned for registered secrets and
+  known secret patterns before it is written.
 
 ## Successful evidence
 
@@ -117,6 +135,12 @@ refunded in full.
 | 2026-12-16 | B1 original | `pi_3UnB4TITK7w1tlgb2xVXA1RN` | `ch_3UnB4TITK7w1tlgb2Fk9jnEu` | `re_3UnB4TITK7w1tlgb2lH54PM4` | `6b22261fe1603857fb9be4ed` | ok, all invariants true |
 | 2026-12-18 | B1 candidate `b3ba42b4` (recovered exact script) | `pi_3UnxL8ITK7w1tlgb2PCYn9B5` | `ch_3UnxL8ITK7w1tlgb2ncJXL6r` | `re_3UnxL8ITK7w1tlgb2fRpJEnD` | `6b24fae8c5329bc07a8f1d83` | ok, all invariants true |
 | 2026-12-18 | B1 candidate `b3ba42b4` (repo script) | `pi_3UnxMhITK7w1tlgb2SYcNsKF` | `ch_3UnxMhITK7w1tlgb2OUWFGoz` | `re_3UnxMhITK7w1tlgb2ym0j97L` | `6b24fb48abdb833fcb9b67f0` | ok, all invariants true |
+| 2026-12-18 | B1 candidate `b16d3b15` + hardening (dirty tree) | `pi_3Unxc6ITK7w1tlgb1bqcEYgl` | `ch_3Unxc6ITK7w1tlgb1OW3hm7o` | `re_3Unxc6ITK7w1tlgb1jIrAxtF` | `6b24ff04844d05f4b499ffa3` | ok, full refund asserted |
+
+The cleanup path was also exercised by injecting an assertion failure after charge
+confirmation: the run exited 1, wrote no evidence, and the `finally` refund
+`re_3UnxcgITK7w1tlgb13LgS3FN` succeeded for 15000. An injected error carrying the
+recovery token and client secret printed `SECRET_A=[redacted] SECRET_B=[redacted]`.
 
 For every run the evidence contains `ok: true`, `stripeMode: "test"`, and:
 
@@ -171,9 +195,11 @@ For every run the evidence contains `ok: true`, `stripeMode: "test"`, and:
 ## If a run fails
 
 - A failure before PaymentIntent confirmation creates no charge; fix the fixture and re-run.
-- A failure after confirmation but before the cleanup refund can leave a captured
-  **test-mode** charge. Find the PaymentIntent in the Stripe test dashboard and refund its
-  charge, then record the refund id. Never retry against a live key.
+- A failure after confirmation triggers the automatic idempotent cleanup refund in the
+  `finally` block, and the original error is rethrown after the full refund is asserted.
+  If the reported error says the cleanup also failed, find the PaymentIntent in the
+  Stripe test dashboard, refund its charge manually, and record the refund id. Never
+  retry against a live key.
 - Do not "fix" the script by weakening assertions or by switching to the loopback Stripe
   double. The loopback double is a separate, faster staging gate
   (`scripts/release-safety/ci-staging.mjs`) and cannot prove real Stripe behavior.

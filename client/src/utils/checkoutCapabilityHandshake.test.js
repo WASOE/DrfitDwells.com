@@ -73,4 +73,30 @@ describe('checkout capability handshake', () => {
     expect(result.reason).toBe('payment_contract_version_mismatch');
     expect(result.shouldReload).toBe(false);
   });
+
+  it('fails closed for either single-sided contract skew during deploy or rollback', () => {
+    const legacyServer = {
+      ...serverContract,
+      paymentContractVersion: 'checkout-payment-v2-finalize-1'
+    };
+    const legacyClient = {
+      ...alignedClient,
+      paymentContractVersion: 'checkout-payment-v2-finalize-1'
+    };
+    const cases = [
+      ['new API + old frontend (API-first deploy)', serverContract, legacyClient, false],
+      ['old API + new frontend (frontend-first deploy)', legacyServer, alignedClient, false],
+      ['old API + old frontend (coordinated rollback)', legacyServer, legacyClient, true],
+      ['new API + new frontend (coordinated forward)', serverContract, alignedClient, true]
+    ];
+    for (const [label, server, client, ok] of cases) {
+      const result = evaluateCheckoutCapabilityCompatibility(server, client);
+      expect(result.ok, label).toBe(ok);
+      if (!ok) {
+        expect(result.reason, label).toBe('payment_contract_version_mismatch');
+        expect(result.shouldReload, label).toBe(false);
+        expect(customerMessageForCheckoutCapability(result), label).toMatch(/temporarily unavailable/i);
+      }
+    }
+  });
 });

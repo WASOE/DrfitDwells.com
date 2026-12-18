@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { buildPassingEvidence } from './report.mjs';
 import {
-  ARCHIVE, CHECKSUM, INVENTORY, PACKAGE_FILES, createPackage, sha256,
+  ARCHIVE, CHECKSUM, HISTORICAL_PAYMENT_CONTRACT_VERSION, INVENTORY, PACKAGE_FILES, createPackage, sha256,
   requireProductionKey, verifyPackage, verifyProductionBuild
 } from './production-artifact.mjs';
 import {
@@ -25,7 +25,7 @@ const trustedRun = () => ({
   conclusion: 'success', path: WORKFLOW, workflow_id: workflow.id, run_attempt: 1
 });
 
-function fixture(t, commit = COMMIT) {
+function fixture(t, commit = COMMIT, contract = 'checkout-payment-v2-recovery-2') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-production-test-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const root = path.join(directory, 'dist');
@@ -38,7 +38,7 @@ function fixture(t, commit = COMMIT) {
   fs.writeFileSync(path.join(root, 'assets', 'app.js'), `
     const stripeKey = "${KEY}";
     const markers = ["guestInfo", "legalAcceptance", "acceptedTermsAndCancellation"];
-    function contract(){return {paymentContractVersion:"checkout-payment-v2-recovery-2",
+    function contract(){return {paymentContractVersion:"${contract}",
       checkoutSessionV2:true,finalizeIntentPersist:true,finalizeIntentRequiredForPi:true,
       frontendRelease:"${commit}"}}
   `);
@@ -140,6 +140,29 @@ test('complete production artifact round-trip preserves nested and hidden files'
   assert.equal(fs.readFileSync(path.join(out, 'bg/wishlist/index.html'), 'utf8'), 'Bulgarian page');
   assert.throws(() => createPackage(root, pkg, COMMIT, KEY), /EEXIST/);
   assert.throws(() => verifyPackage(pkg, out, COMMIT, KEY), /must not exist/);
+});
+
+test('historical packaging is pinned to its exact contract without relaxing current builds', t => {
+  const historical = fixture(t, HISTORICAL_ROLLBACK, HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.doesNotThrow(() => createPackage(historical.root, historical.pkg, HISTORICAL_ROLLBACK, KEY));
+
+  const wrongHistorical = fixture(t, HISTORICAL_ROLLBACK, 'checkout-payment-v2-recovery-2');
+  assert.throws(
+    () => createPackage(wrongHistorical.root, wrongHistorical.pkg, HISTORICAL_ROLLBACK, KEY),
+    /expected checkout-payment-v2-finalize-1/
+  );
+
+  const historicalOnCurrent = fixture(t, COMMIT, HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.throws(
+    () => createPackage(historicalOnCurrent.root, historicalOnCurrent.pkg, COMMIT, KEY),
+    /expected checkout-payment-v2-recovery-2/
+  );
+
+  const unknown = fixture(t, HISTORICAL_ROLLBACK, 'checkout-payment-v9-unknown');
+  assert.throws(
+    () => createPackage(unknown.root, unknown.pkg, HISTORICAL_ROLLBACK, KEY),
+    /expected checkout-payment-v2-finalize-1/
+  );
 });
 
 test('missing, test and malformed public keys are refused', () => {
@@ -269,7 +292,7 @@ test('download verifies GitHub digest, complete inventory, exact contract and ev
 });
 
 test('pinned historical rollback verifies trusted workflow, independent release checks and package', t => {
-  const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK);
+  const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK, HISTORICAL_PAYMENT_CONTRACT_VERSION);
   createPackage(root, pkg, HISTORICAL_ROLLBACK, KEY);
   addEvidence(pkg, HISTORICAL_ROLLBACK);
   const zip = path.join(directory, 'package.zip');
@@ -297,7 +320,7 @@ for (const [label, options] of [
   ['changed attempt', { latest: { ...trustedRun(), run_attempt: 2 } }]
 ]) {
   test(`historical rollback rejects ${label}`, t => {
-    const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK);
+    const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK, HISTORICAL_PAYMENT_CONTRACT_VERSION);
     createPackage(root, pkg, HISTORICAL_ROLLBACK, KEY);
     addEvidence(pkg, HISTORICAL_ROLLBACK);
     const zip = path.join(directory, 'package.zip');

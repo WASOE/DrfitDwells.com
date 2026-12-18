@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { pathToFileURL } = require('node:url');
 const { execFileSync, spawnSync } = require('node:child_process');
 
 // Read by the API process itself at startup (server.js post-connect runtime).
@@ -490,7 +491,21 @@ function listeners(port) {
   });
 }
 
-async function checkHttp(port, token, expectedSha = null) {
+async function releasePaymentContract(root) {
+  let contract;
+  try {
+    contract = await import(pathToFileURL(path.join(root, 'shared/payments/productionPaymentContract.js')).href);
+  } catch {
+    fail('Release payment contract module could not be loaded');
+  }
+  const version = contract.PRODUCTION_PAYMENT_CONTRACT_VERSION;
+  if (typeof version !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(version)) {
+    fail('Release payment contract version is missing or malformed');
+  }
+  return version;
+}
+
+async function checkHttp(port, token, expectedSha = null, expectedContract = 'checkout-payment-v2-recovery-2') {
   if (!token) fail('Existing authorized Ops token required');
   const checkIn = new Date(Date.now() + 60 * 86400_000).toISOString().slice(0, 10);
   const checkOut = new Date(Date.now() + 62 * 86400_000).toISOString().slice(0, 10);
@@ -499,7 +514,7 @@ async function checkHttp(port, token, expectedSha = null) {
     ['/api/bookings/config', body => body.success === true],
     ['/api/bookings/checkout-capabilities', body =>
       body.success === true && body.contractVersion === 2 &&
-      body.paymentContractVersion === 'checkout-payment-v2-recovery-2' &&
+      body.paymentContractVersion === expectedContract &&
       body.checkoutSessionV2 === true &&
       body.finalizeIntentPersist === true &&
       body.finalizeIntentRequiredForPi === true &&
@@ -593,7 +608,7 @@ async function startProbe(plan, role) {
     const bound = listeners(port);
     if (probe.pm2_env.restart_time !== 0 || bound.length !== 1 ||
         bound[0].pid !== probe.pid || bound[0].host !== '127.0.0.1') fail('Probe identity gate failed');
-    await checkHttp(port, process.env.OPS_VERIFY_TOKEN, item.sha);
+    await checkHttp(port, process.env.OPS_VERIFY_TOKEN, item.sha, await releasePaymentContract(root));
     const after = getApps();
     if (apps.some(app => {
       const now = after.find(value => value.pm2_env.pm_id === app.pm2_env.pm_id);
@@ -674,7 +689,9 @@ async function main() {
       currentAttestation: prepared.current.attestation,
       listeners: Object.fromEntries([5000, 5001, 5002].map(port => [port, listeners(port)]))
     });
-    for (const port of [5000, 5001, 5002]) await checkHttp(port, process.env.OPS_VERIFY_TOKEN);
+    for (const [port, role] of [[5000, 'current'], [5001, 'candidate'], [5002, 'rollback']]) {
+      await checkHttp(port, process.env.OPS_VERIFY_TOKEN, null, await releasePaymentContract(prepared[role].root));
+    }
   };
   await preflight();
   if (!args.includes('--cutover')) {
@@ -744,7 +761,7 @@ async function main() {
       if (/EADDRINUSE|uncaughtException|unhandledRejection|MongoServerError|FATAL/i.test(errorLog)) {
         fail('New API has a critical startup/runtime error');
       }
-      await checkHttp(5000, process.env.OPS_VERIFY_TOKEN, prepared[role].sha);
+      await checkHttp(5000, process.env.OPS_VERIFY_TOKEN, prepared[role].sha, await releasePaymentContract(prepared[role].root));
     },
     monitor: async id => {
       for (let i = 0; i < 12; i++) {
@@ -758,7 +775,7 @@ async function main() {
       const bound = listeners(5000);
       if (!current || current.pm2_env.status !== 'online' || bound.length !== 1 || bound[0].pid !== current.pid) return false;
       try {
-        await checkHttp(5000, process.env.OPS_VERIFY_TOKEN);
+        await checkHttp(5000, process.env.OPS_VERIFY_TOKEN, null, await releasePaymentContract(prepared.current.root));
         return true;
       } catch {
         return false;
@@ -803,6 +820,7 @@ module.exports = {
   validateTopology,
   cutover,
   checkHttp,
+  releasePaymentContract,
   linkSharedUploads,
   SHARED_UPLOADS
 };

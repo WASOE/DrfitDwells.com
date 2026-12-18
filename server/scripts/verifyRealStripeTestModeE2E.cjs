@@ -14,9 +14,56 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 
 const REPO = path.resolve(__dirname, '../..');
 const SERVER_DIR = path.join(REPO, 'server');
+
+const REGISTERED_SECRETS = new Set();
+function registerSecret(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (text.length >= 8) REGISTERED_SECRETS.add(text);
+}
+const SECRET_PATTERNS = [
+  /sk_(?:test|live)_[A-Za-z0-9_]+/g,
+  /pk_(?:test|live)_[A-Za-z0-9_]+/g,
+  /whsec_[A-Za-z0-9_]+/g,
+  /(?:pi|seti)_[A-Za-z0-9]+_secret_[A-Za-z0-9]+/g,
+  /cs_(?:test|live)_[A-Za-z0-9_]+/g,
+  /(?:client_secret|recoveryToken|recovery_token)["']?\s*[:=]\s*["']?[A-Za-z0-9_-]+/gi,
+  /Bearer\s+[A-Za-z0-9._-]{8,}/g
+];
+function redact(value) {
+  let text = String(value ?? '');
+  for (const secret of REGISTERED_SECRETS) text = text.split(secret).join('[redacted]');
+  for (const pattern of SECRET_PATTERNS) text = text.replace(pattern, '[redacted]');
+  return text;
+}
+function responseSummary(response) {
+  const body = response?.body || {};
+  return redact(JSON.stringify({ status: response?.status, success: body.success, code: body.code, message: body.message }));
+}
+function assertNoRegisteredSecrets(text, label) {
+  for (const secret of REGISTERED_SECRETS) {
+    assert.equal(text.includes(secret), false, `${label} contains a registered secret`);
+  }
+  for (const pattern of SECRET_PATTERNS) {
+    pattern.lastIndex = 0;
+    const found = pattern.test(text);
+    pattern.lastIndex = 0;
+    assert.equal(found, false, `${label} contains a secret pattern`);
+  }
+}
+function gitState() {
+  try {
+    return {
+      gitSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO, encoding: 'utf8' }).trim(),
+      gitDirty: execFileSync('git', ['status', '--porcelain'], { cwd: REPO, encoding: 'utf8' }).trim().length > 0
+    };
+  } catch {
+    return { gitSha: null, gitDirty: null };
+  }
+}
 
 function readDotenvValue(file, key) {
   const text = fs.readFileSync(file, 'utf8');
@@ -35,6 +82,11 @@ const ENV_FILE = process.env.B1_STRIPE_TEST_ENV_FILE || path.join(REPO, 'server/
 const TEST_KEY = readDotenvValue(ENV_FILE, 'STRIPE_SECRET_KEY');
 if (!TEST_KEY.startsWith('sk_test_')) {
   throw new Error(`${ENV_FILE} does not contain a Stripe test-mode key (sk_test_ required).`);
+}
+registerSecret(TEST_KEY);
+const GIT = gitState();
+if (!GIT.gitSha) {
+  throw new Error('Exact Git SHA is required for SHA-bound evidence; run from a Git checkout.');
 }
 
 process.env.NODE_ENV = 'test';
@@ -68,12 +120,35 @@ const bookingQuoteService = require(path.join(SERVER_DIR, 'services/bookingQuote
 const legal = require(path.join(SERVER_DIR, 'config/legalAcceptance'));
 const { createStripeClient } = require(path.join(SERVER_DIR, 'config/stripeClient'));
 
+const DAY_MS = 86400000;
+const utcDateOnly = date => date.toISOString().slice(0, 10);
+
+async function refundTestCharge(stripe, chargeId, piId) {
+  const refund = await stripe.refunds.create(
+    { charge: chargeId, reason: 'requested_by_customer', metadata: { purpose: 'local_b1_test_mode_cleanup' } },
+    { idempotencyKey: `local-b1-test-mode-cleanup:${piId}:v1` }
+  );
+  return { id: refund.id, status: refund.status, amount: refund.amount, currency: refund.currency };
+}
+
+async function assertFullRefund(stripe, chargeId, refund) {
+  assert.equal(refund.status, 'succeeded', 'cleanup refund did not succeed');
+  assert.equal(refund.amount, 15000, 'cleanup refund did not return the full amount');
+  assert.equal(refund.currency, 'eur', 'cleanup refund currency mismatch');
+  const charge = await stripe.charges.retrieve(chargeId);
+  assert.equal(charge.refunded, true, 'charge is not marked fully refunded');
+  assert.equal(charge.amount_refunded, 15000, 'charge amount_refunded is not the full amount');
+  return { chargeRefunded: charge.refunded, chargeAmountRefunded: charge.amount_refunded };
+}
+
 async function main() {
   process.env.MONGOMS_SYSTEM_BINARY = '/usr/bin/mongod';
   const mongo = await MongoMemoryServer.create({ binary: { systemBinary: '/usr/bin/mongod' } });
   let stripe;
   let chargeId = null;
+  let piId = null;
   let testRefund = null;
+  let primaryError = null;
   try {
     await mongoose.connect(mongo.getUri(), { serverSelectionTimeoutMS: 15000 });
     await Promise.all([
@@ -83,6 +158,13 @@ async function main() {
       CabinNightClaim.syncIndexes(),
       PaymentResolutionIssue.syncIndexes()
     ]);
+
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    const checkInDate = new Date(today.getTime() + 60 * DAY_MS);
+    const checkOutDate = new Date(checkInDate.getTime() + 2 * DAY_MS);
+    const checkIn = utcDateOnly(checkInDate);
+    const checkOut = utcDateOnly(checkOutDate);
 
     const cabinType = await CabinType.create({
       name: 'A-Frame',
@@ -145,8 +227,8 @@ async function main() {
       status: 'active',
       type: 'seasonal_stay',
       currency: 'EUR',
-      arrivalWindowStart: new Date('2026-12-01T00:00:00.000Z'),
-      arrivalWindowEnd: new Date('2027-03-31T00:00:00.000Z'),
+      arrivalWindowStart: new Date(checkInDate.getTime() - 30 * DAY_MS),
+      arrivalWindowEnd: new Date(checkOutDate.getTime() + 30 * DAY_MS),
       bookingWindowStart: null,
       bookingWindowEnd: null,
       minNights: 2,
@@ -171,8 +253,6 @@ async function main() {
       }]
     });
 
-    const checkIn = '2027-01-15';
-    const checkOut = '2027-01-17';
     const guestInfo = {
       firstName: 'Local',
       lastName: 'B1Verify',
@@ -207,14 +287,14 @@ async function main() {
       experienceKeys: []
     };
     const quoteRes = await request(app).post('/api/bookings/quote').send(quotePayload);
-    assert.equal(quoteRes.status, 200, JSON.stringify(quoteRes.body));
+    assert.equal(quoteRes.status, 200, responseSummary(quoteRes));
     const publicQuote = quoteRes.body.data;
     assert.equal(publicQuote.totalPrice, 150);
 
     const legacyQuote = await bookingQuoteService.computeQuoteFromEntity(
       cabinType,
-      new Date('2027-01-15T12:00:00.000Z'),
-      new Date('2027-01-17T12:00:00.000Z'),
+      new Date(`${checkIn}T12:00:00.000Z`),
+      new Date(`${checkOut}T12:00:00.000Z`),
       2,
       0,
       [],
@@ -231,13 +311,15 @@ async function main() {
       legalAcceptance,
       expectedSessionVersion: 1
     });
-    assert.equal(prepRes.status, 200, JSON.stringify(prepRes.body));
+    assert.equal(prepRes.status, 200, responseSummary(prepRes));
     assert.equal(prepRes.body.success, true);
     assert.equal(prepRes.body.flowVersion, 'v2');
     const checkoutId = prepRes.body.checkoutId;
     const recoveryToken = prepRes.body.recoveryToken;
+    registerSecret(recoveryToken);
+    registerSecret(prepRes.body.clientSecret);
     assert.ok(checkoutId && recoveryToken);
-    const piId = prepRes.body.canonicalPaymentIntentId;
+    piId = prepRes.body.canonicalPaymentIntentId;
     assert.ok(piId && piId.startsWith('pi_'));
     assert.equal(prepRes.body.stripeAmountCents, 15000);
 
@@ -250,6 +332,7 @@ async function main() {
     assert.equal(confirmed.amount, 15000);
     assert.equal(confirmed.amount_received, 15000);
     chargeId = typeof confirmed.latest_charge === 'string' ? confirmed.latest_charge : confirmed.latest_charge?.id || null;
+    assert.ok(chargeId, 'confirmed PaymentIntent did not expose a charge id');
 
     // Prove B1 V2 finalize never calls the legacy quote helper.
     const originalLegacy = bookingQuoteService.computeQuoteFromEntity;
@@ -275,7 +358,7 @@ async function main() {
       bookingQuoteService.computeQuoteFromEntity = originalLegacy;
     }
     assert.equal(legacyQuoteCalledDuringFinalize, false);
-    assert.equal(bookRes.status, 201, JSON.stringify(bookRes.body));
+    assert.equal(bookRes.status, 201, responseSummary(bookRes));
     assert.equal(bookRes.body.success, true);
 
     const booking = await Booking.findOne({ checkoutId }).lean();
@@ -300,7 +383,7 @@ async function main() {
       guestInfo,
       legalAcceptance
     });
-    assert.equal(replayRes.status, 200, JSON.stringify(replayRes.body));
+    assert.equal(replayRes.status, 200, responseSummary(replayRes));
     assert.equal(replayRes.body.idempotentReplay, true);
     assert.equal(await Booking.countDocuments({ checkoutId }), 1);
     assert.equal(await Booking.countDocuments({ stripePaymentIntentId: piId }), 1);
@@ -318,20 +401,15 @@ async function main() {
     assert.equal(authStatus.body.bookingReference, undefined);
 
     if (chargeId) {
-      const refund = await stripe.refunds.create(
-        { charge: chargeId, reason: 'requested_by_customer', metadata: { purpose: 'local_b1_test_mode_cleanup' } },
-        { idempotencyKey: `local-b1-test-mode-cleanup:${piId}:v1` }
-      );
-      testRefund = {
-        id: refund.id,
-        status: refund.status,
-        amount: refund.amount,
-        currency: refund.currency
-      };
+      testRefund = await refundTestCharge(stripe, chargeId, piId);
+      Object.assign(testRefund, await assertFullRefund(stripe, chargeId, testRefund));
     }
 
     const evidence = {
       ok: true,
+      gitSha: GIT.gitSha,
+      gitDirty: GIT.gitDirty,
+      script: 'server/scripts/verifyRealStripeTestModeE2E.cjs',
       stripeMode: TEST_KEY.startsWith('sk_test_') ? 'test' : 'unknown',
       stripeApiHost: 'api.stripe.com (test key only; no live key loaded)',
       localMongo: 'MongoMemoryServer systemBinary /usr/bin/mongod',
@@ -398,14 +476,30 @@ async function main() {
     };
     const outPath =
       process.env.B1_STRIPE_EVIDENCE_PATH || path.join(os.tmpdir(), 'b1-real-stripe-test-mode-e2e.evidence.json');
-    fs.writeFileSync(outPath, JSON.stringify(evidence, null, 2));
-    console.log(JSON.stringify(evidence, null, 2));
+    const serialized = JSON.stringify(evidence, null, 2);
+    assertNoRegisteredSecrets(serialized, 'evidence');
+    fs.writeFileSync(outPath, serialized);
+    console.log(serialized);
+  } catch (error) {
+    primaryError = error;
   } finally {
+    if (chargeId && !testRefund) {
+      try {
+        testRefund = await refundTestCharge(stripe, chargeId, piId);
+        testRefund.cleanupAfterFailure = true;
+        Object.assign(testRefund, await assertFullRefund(stripe, chargeId, testRefund));
+      } catch (cleanupError) {
+        primaryError = new Error(
+          `${redact(primaryError?.message || 'test failed')}; test-charge cleanup also failed: ${redact(cleanupError.message)}`
+        );
+      }
+    }
     await mongoose.disconnect().catch(() => {});
     await mongo.stop().catch(() => {});
   }
+  if (primaryError) throw primaryError;
 }
 main().catch((err) => {
-  console.error(JSON.stringify({ ok: false, error: String(err?.stack || err?.message || err).replace(/sk_(?:test|live)_[A-Za-z0-9_]+/g, 'sk_[redacted]') }));
+  console.error(redact(JSON.stringify({ ok: false, error: String(err?.stack || err?.message || err) })));
   process.exitCode = 1;
 });

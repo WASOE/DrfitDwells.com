@@ -28,6 +28,7 @@ const {
   readRebookOwnershipCounts,
   cutover,
   checkHttp,
+  releasePaymentContract,
   linkSharedUploads
 } = require('./deploy-api-guarded.cjs');
 
@@ -713,6 +714,66 @@ test('HTTP capabilities gate refuses missing finalize flags', async () => {
   };
   try {
     await assert.rejects(checkHttp(5001, 'test-token', 'a'.repeat(40)), /endpoint gate/);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('release payment contract is read from the probed release, not hardcoded', async () => {
+  const directories = [];
+  const makeRoot = (source = null) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'release-contract-'));
+    directories.push(root);
+    if (source !== null) {
+      fs.mkdirSync(path.join(root, 'shared/payments'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'shared/payments/productionPaymentContract.js'), source);
+    }
+    return root;
+  };
+  try {
+    assert.equal(
+      await releasePaymentContract(makeRoot("export const PRODUCTION_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-finalize-1';\n")),
+      'checkout-payment-v2-finalize-1'
+    );
+    assert.equal(
+      await releasePaymentContract(makeRoot("export const PRODUCTION_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-recovery-2';\n")),
+      'checkout-payment-v2-recovery-2'
+    );
+    await assert.rejects(() => releasePaymentContract(makeRoot()), /payment contract module could not be loaded/);
+    await assert.rejects(() => releasePaymentContract(makeRoot('export const other = true;\n')), /missing or malformed/);
+  } finally {
+    for (const directory of directories) fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('HTTP capabilities gate accepts the rollback release contract but rejects skew', async () => {
+  const original = global.fetch;
+  global.fetch = async (url) => {
+    let body = { success: true };
+    if (url.includes('/api/health')) body = { status: 'OK', database: 'connected' };
+    if (url.includes('checkout-capabilities')) {
+      body = {
+        success: true,
+        contractVersion: 2,
+        paymentContractVersion: 'checkout-payment-v2-finalize-1',
+        checkoutSessionV2: true,
+        finalizeIntentPersist: true,
+        finalizeIntentRequiredForPi: true,
+        applicationRelease: 'a'.repeat(40)
+      };
+    }
+    if (url.includes('/api/availability')) body.data = { cabins: [] };
+    if (url.includes('/api/ops/session')) body.data = { authenticated: true };
+    if (url.includes('/api/ops/readiness/summary')) body.data = { readinessByModule: {} };
+    return { ok: true, json: async () => body };
+  };
+  try {
+    await checkHttp(5002, 'test-token', 'a'.repeat(40), 'checkout-payment-v2-finalize-1');
+    await assert.rejects(
+      () => checkHttp(5002, 'test-token', 'a'.repeat(40), 'checkout-payment-v2-recovery-2'),
+      /endpoint gate/
+    );
+    await assert.rejects(() => checkHttp(5002, 'test-token', 'a'.repeat(40)), /endpoint gate/);
   } finally {
     global.fetch = original;
   }

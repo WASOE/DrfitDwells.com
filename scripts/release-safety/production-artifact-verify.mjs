@@ -17,13 +17,14 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assertApacheEvidence, assertBrowserEvidence, assertStagingEvidence } from './report.mjs';
 import {
-  ARCHIVE, MAX_BYTES, PACKAGE_FILES, requireCommit, requireProductionKey, sha256, verifyPackage
+  ARCHIVE, HISTORICAL_ROLLBACK, MAX_BYTES, PACKAGE_FILES, requireCommit, requireProductionKey, sha256, verifyPackage
 } from './production-artifact.mjs';
+
+export { HISTORICAL_ROLLBACK };
 
 export const REPOSITORY = 'WASOE/DrfitDwells.com';
 export const WORKFLOW = '.github/workflows/production-artifact.yml';
 export const RELEASE_WORKFLOW = '.github/workflows/release-safety.yml';
-export const HISTORICAL_ROLLBACK = '9baa749f76afd88f1fe3122414ce9c8ef8217f45';
 export const HISTORICAL_WORKFLOW_SHA256 = '89e904d7869a3f1db0d54c6f494b5fe12b36404f95d33e64cb9d711e0d7f2a24';
 export const artifactName = (commit, attempt) => `production-frontend-${commit}-${attempt}`;
 export const rollbackArtifactName = attempt => `production-rollback-${HISTORICAL_ROLLBACK}-${attempt}`;

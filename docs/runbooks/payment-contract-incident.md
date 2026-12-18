@@ -87,6 +87,23 @@ Preferred rollback is to restore a frontend and API pair that share one contract
 - To leave Checkout V2: set `CHECKOUT_SESSION_V2=0` and deploy a frontend built with `VITE_CHECKOUT_SESSION_V2` off. Do not leave a V2 frontend pointed at a legacy API.
 - Restart the API after the env change and rerun the health, capability, and manifest checks. A V2-off API will fail the production capability watchdog, which expects the V2 contract. Use the manifest verifier against the rolled-back manifest instead, and treat watchdog `PAYMENT_CONTRACT_MISMATCH` as expected until the V2 contract is restored.
 
+### Coordinated contract-version deployment and rollback
+
+The client handshake compares the compiled frontend contract with `GET /api/bookings/checkout-capabilities`. When the contract version changes, deploy and roll back the API and frontend **together**:
+
+| API contract | Frontend contract | Handshake | Checkout |
+|---|---|---|---|
+| `checkout-payment-v2-finalize-1` | `checkout-payment-v2-finalize-1` | ok | allowed (pre-B1 pair) |
+| `checkout-payment-v2-recovery-2` | `checkout-payment-v2-recovery-2` | ok | allowed (B1 pair) |
+| `checkout-payment-v2-recovery-2` | `checkout-payment-v2-finalize-1` | blocked `payment_contract_version_mismatch` | no PaymentIntent; "temporarily unavailable" |
+| `checkout-payment-v2-finalize-1` | `checkout-payment-v2-recovery-2` | blocked `payment_contract_version_mismatch` | no PaymentIntent; "temporarily unavailable" |
+
+The handshake implementation is unchanged between `28aaf006` and B1, and `client/src/utils/checkoutCapabilityHandshake.test.js` locks this matrix. A single-sided deploy or rollback is fail-closed, never a silent charge, but it must not be left as a steady state.
+
+API rollback probe: `deploy-api-guarded.cjs` reads the expected contract from the release being probed (`shared/payments/productionPaymentContract.js`) instead of hardcoding the current contract. `--rollback` therefore verifies the rollback release's own contract, while any skew between the probed release and the live response still fails. The forward candidate check remains on `checkout-payment-v2-recovery-2`.
+
+Frontend artifact-verified rollback: `production-artifact.mjs` and `production-smoke.mjs` still enforce the current contract on the artifact being activated, so `atomic-production.mjs rollback` across a contract bump is refused. For a cross-contract rollback, use the snapshot shell rollback (`rollback.mjs`) for the frontend together with the verified API rollback, or add an explicit rollback contract mode in a separately reviewed change. Do not bypass the verifier.
+
 Do not roll back by deleting PaymentIntents or bookings from the incident window.
 
 ## 6. When it is safe to resolve the Manual Review item

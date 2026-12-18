@@ -20,6 +20,17 @@ export const CHECKSUM = `${ARCHIVE}.sha256`;
 export const PACKAGE_FILES = [ARCHIVE, INVENTORY, CHECKSUM, 'apache-evidence.json', 'browser-evidence.json'];
 export const MAX_BYTES = 1024 * 1024 * 1024;
 
+// The one historical rollback build is verified against the contract it was
+// actually compiled with. This exception is keyed to the exact SHA and the
+// exact contract version; every other commit must match the current contract.
+export const HISTORICAL_ROLLBACK = '9baa749f76afd88f1fe3122414ce9c8ef8217f45';
+export const HISTORICAL_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-finalize-1';
+
+export function expectedPaymentContractVersion(commit) {
+  requireCommit(commit);
+  return commit === HISTORICAL_ROLLBACK ? HISTORICAL_PAYMENT_CONTRACT_VERSION : undefined;
+}
+
 export function requireCommit(commit) {
   if (!/^[a-f0-9]{40}$/.test(commit || '')) throw new Error('A full lowercase commit SHA is required');
 }
@@ -42,13 +53,16 @@ export function sha256(file) {
 export function verifyProductionBuild(root, commit, key) {
   requireCommit(commit);
   requireProductionKey(key);
-  const assessment = assessPaymentContractBundle(root, { env: {
-    VITE_FRONTEND_RELEASE: commit,
-    VITE_STRIPE_PUBLISHABLE_KEY: key,
-    VITE_CHECKOUT_SESSION_V2: '1',
-    VITE_FINALIZE_INTENT_PERSIST: '1',
-    VITE_FINALIZE_INTENT_REQUIRED_FOR_PI: '1'
-  } });
+  const assessment = assessPaymentContractBundle(root, {
+    expectedContractVersion: expectedPaymentContractVersion(commit),
+    env: {
+      VITE_FRONTEND_RELEASE: commit,
+      VITE_STRIPE_PUBLISHABLE_KEY: key,
+      VITE_CHECKOUT_SESSION_V2: '1',
+      VITE_FINALIZE_INTENT_PERSIST: '1',
+      VITE_FINALIZE_INTENT_REQUIRED_FOR_PI: '1'
+    }
+  });
   if (!assessment.ok) throw new Error(`Production compiled contract rejected: ${assessment.errors.join('; ')}`);
   const inventory = createInventory(root, commit, 'production');
   const keys = new Set();
