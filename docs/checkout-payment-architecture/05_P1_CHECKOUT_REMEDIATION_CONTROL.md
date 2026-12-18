@@ -111,7 +111,10 @@ These are documented, not skipped or weakened; they are outside the B1 correctio
 
 - Merged `origin/master` `28aaf00651d7d365d538f0ddcea303748d20ff27` (B3.0 closure + audit corrections) into `fix/p1-b1-authoritative-checkout` as merge commit `e37951cc`; no B3.0 field/guard/contract behavior was dropped, and B1 keeps `checkout-payment-v2-recovery-2`.
 - Verified B3.0 additive fields (`CheckoutSession.paymentDisposition`, `CheckoutFinalizationJob` terminal fields, issue terminal handling) coexist with B1 finalize snapshot authority and recovery-token changes.
-- Server full suite baseline vs branch comparison recorded in §0.0.7; client full run, release-safety gates (61 tests, `run-gate.mjs`, `run-browser-gate.mjs`, `ci-staging.mjs` 6/6 with 24 checks, `verifyCheckoutPaymentPrepBuild.mjs` with 237 assets) exercised against the reconciled branch. Final committed-SHA rebuild and gate rerun are recorded in the handoff.
+- Server full suite with `client/dist` on both sides: baseline `28aaf006` 5,185 / 4,799 pass / 386 fail vs branch `b3ba42b4` 5,199 / 4,814 pass / 385 fail; **0 new failing identities, 1 resolved, 385 unchanged** (details in `08_P1_B1_AUDITS_AND_EVIDENCE.md` §3.5).
+- Real Stripe test-mode E2E re-run at `b3ba42b4` with the recovered 2026-12-16 procedure: test-mode PI `pi_3UnxL8ITK7w1tlgb2PCYn9B5` succeeded €150, booking finalized, invariants true, cleanup refund `re_3UnxL8ITK7w1tlgb2fRpJEnD` succeeded. Test mode only; procedure permanently documented in `docs/runbooks/real-stripe-test-mode-e2e.md`.
+- Release gates at `b3ba42b4`: release-safety 61/61, `run-gate.mjs` exit 0 (artifact ok; `deployOk: false` only for missing staging env), browser gate 18/18, `ci-staging.mjs` 6/6 with 24 checks, `verifyCheckoutPaymentPrepBuild.mjs` exit 0 with 237 assets and contract `checkout-payment-v2-recovery-2`.
+- GitHub CI for `b3ba42b4`: arrival guard and four of five Release safety jobs pass; the historical rollback build job fails because the pinned historical build is `checkout-payment-v2-finalize-1` while B1 expects `checkout-payment-v2-recovery-2`. The same job failed on `3bd1edab` and passes on master `28aaf006`; this needs a release-safety decision and was not changed in B1.
 - Production read-only closure state reconfirmed (§0.3.1); no production mutation, deployment, push, or merge occurred during B1 resumption.
 
 ---

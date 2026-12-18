@@ -6,6 +6,8 @@ The contract version for this B1 release candidate is `checkout-payment-v2-recov
 
 Do not print Stripe secrets, client secrets, guest details, or request bodies while following these steps.
 
+Related: for the real Stripe test-mode end-to-end verification (test key only, in-memory database, no production), see `docs/runbooks/real-stripe-test-mode-e2e.md`.
+
 ## 1. Capability mismatch diagnosis
 
 1. Read `GET /api/health`. Confirm `status` is `OK`. Note `applicationRelease`, `frontendRelease`, and `paymentContractVersion` only.
