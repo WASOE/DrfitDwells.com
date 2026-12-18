@@ -102,7 +102,7 @@ The handshake implementation is unchanged between `28aaf006` and B1, and `client
 
 API rollback probe: `deploy-api-guarded.cjs` reads the expected contract from the release being probed (`shared/payments/productionPaymentContract.js`) instead of hardcoding the current contract. `--rollback` therefore verifies the rollback release's own contract, while any skew between the probed release and the live response still fails. The forward candidate check remains on `checkout-payment-v2-recovery-2`.
 
-Frontend artifact-verified rollback: `production-artifact.mjs` and `production-smoke.mjs` still enforce the current contract on the artifact being activated, so `atomic-production.mjs rollback` across a contract bump is refused. For a cross-contract rollback, use the snapshot shell rollback (`rollback.mjs`) for the frontend together with the verified API rollback, or add an explicit rollback contract mode in a separately reviewed change. Do not bypass the verifier.
+Frontend artifact-verified rollback: `atomic-production.mjs rollback` uses an explicit rollback contract mode. The rollback target artifact is verified against its own agreed compiled contract (a missing or conflicting contract still fails), while forward staging/deploy and the current release still require `checkout-payment-v2-recovery-2`. The post-switch smoke compares the live API contract with the rollback release's contract, so a mismatched API/frontend pair still fails. Perform the API rollback first; the frontend rollback smoke expects the rollback API contract. Do not bypass the verifier.
 
 Do not roll back by deleting PaymentIntents or bookings from the incident window.
 

@@ -483,11 +483,23 @@ async function main() {
   } catch (error) {
     primaryError = error;
   } finally {
-    if (chargeId && !testRefund) {
+    if (piId && !testRefund) {
       try {
-        testRefund = await refundTestCharge(stripe, chargeId, piId);
-        testRefund.cleanupAfterFailure = true;
-        Object.assign(testRefund, await assertFullRefund(stripe, chargeId, testRefund));
+        const cleanupStripe = stripe || createStripeClient({ STRIPE_SECRET_KEY: TEST_KEY });
+        if (!chargeId) {
+          const intent = await cleanupStripe.paymentIntents.retrieve(piId, { expand: ['latest_charge'] });
+          if (intent.status === 'succeeded' && intent.amount_received > 0) {
+            const latest = intent.latest_charge;
+            chargeId = typeof latest === 'string' ? latest : latest?.id || null;
+          } else if (['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(intent.status)) {
+            await cleanupStripe.paymentIntents.cancel(piId).catch(() => {});
+          }
+        }
+        if (chargeId) {
+          testRefund = await refundTestCharge(cleanupStripe, chargeId, piId);
+          testRefund.cleanupAfterFailure = true;
+          Object.assign(testRefund, await assertFullRefund(cleanupStripe, chargeId, testRefund));
+        }
       } catch (cleanupError) {
         primaryError = new Error(
           `${redact(primaryError?.message || 'test failed')}; test-charge cleanup also failed: ${redact(cleanupError.message)}`

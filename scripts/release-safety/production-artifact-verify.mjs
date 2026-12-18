@@ -170,7 +170,7 @@ export function verifyRequiredReleaseChecks({ commit, api, directory }) {
   return { runId: String(run.id), runAttempt: run.run_attempt, artifacts: digests, recheck };
 }
 
-export function downloadProductionArtifact({ runId, commit, destination, key, api = gh }) {
+export function downloadProductionArtifact({ runId, commit, destination, key, api = gh, expectedContractVersion }) {
   requireCommit(commit);
   requireProductionKey(key);
   if (!/^[1-9]\d*$/.test(String(runId))) throw new Error('Invalid workflow run ID');
@@ -203,7 +203,7 @@ export function downloadProductionArtifact({ runId, commit, destination, key, ap
     }
     unpackDownload(archive, temporary);
     assertEvidence(temporary, commit, runId);
-    const inventory = verifyPackage(temporary, destination, commit, key);
+    const inventory = verifyPackage(temporary, destination, commit, key, { expectedContractVersion });
     createdOutput = true;
     // Success is returned only after a final check for concurrent reruns/deletion.
     const latest = api(`${base}/runs/${runId}`);

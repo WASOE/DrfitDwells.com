@@ -197,9 +197,11 @@ For every run the evidence contains `ok: true`, `stripeMode: "test"`, and:
 - A failure before PaymentIntent confirmation creates no charge; fix the fixture and re-run.
 - A failure after confirmation triggers the automatic idempotent cleanup refund in the
   `finally` block, and the original error is rethrown after the full refund is asserted.
-  If the reported error says the cleanup also failed, find the PaymentIntent in the
-  Stripe test dashboard, refund its charge manually, and record the refund id. Never
-  retry against a live key.
+  If confirmation succeeded but the response was lost or an assertion failed before
+  `chargeId` was assigned, cleanup retrieves the known PaymentIntent, resolves its charge,
+  and refunds it. If the reported error says the cleanup also failed, find the
+  PaymentIntent in the Stripe test dashboard, refund its charge manually, and record the
+  refund id. Never retry against a live key.
 - Do not "fix" the script by weakening assertions or by switching to the loopback Stripe
   double. The loopback double is a separate, faster staging gate
   (`scripts/release-safety/ci-staging.mjs`) and cannot prove real Stripe behavior.

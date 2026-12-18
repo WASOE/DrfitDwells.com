@@ -165,6 +165,24 @@ test('historical packaging is pinned to its exact contract without relaxing curr
   );
 });
 
+test('rollback verification accepts the agreed contract only when explicitly scoped', t => {
+  const legacy = fixture(t, COMMIT, HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.throws(() => verifyProductionBuild(legacy.root, COMMIT, KEY), /expected checkout-payment-v2-recovery-2/);
+  assert.doesNotThrow(() => verifyProductionBuild(legacy.root, COMMIT, KEY, { expectedContractVersion: null }));
+
+  const missing = fixture(t, COMMIT, '');
+  assert.throws(
+    () => verifyProductionBuild(missing.root, COMMIT, KEY, { expectedContractVersion: null }),
+    /payment contract version is missing/i
+  );
+
+  const historical = fixture(t, HISTORICAL_ROLLBACK, 'checkout-payment-v9-unknown');
+  assert.throws(
+    () => verifyProductionBuild(historical.root, HISTORICAL_ROLLBACK, KEY, { expectedContractVersion: null }),
+    /expected checkout-payment-v2-finalize-1/
+  );
+});
+
 test('missing, test and malformed public keys are refused', () => {
   for (const key of [undefined, '', 'sk_live_secret', 'pk_test_example', 'pk_live_abc\n', 'pk_live_abc def']) {
     assert.throws(() => requireProductionKey(key), /production Stripe/);

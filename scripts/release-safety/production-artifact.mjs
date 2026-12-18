@@ -50,11 +50,12 @@ export function sha256(file) {
   return hash.digest('hex');
 }
 
-export function verifyProductionBuild(root, commit, key) {
+export function verifyProductionBuild(root, commit, key, { expectedContractVersion } = {}) {
   requireCommit(commit);
   requireProductionKey(key);
+  const pinnedContract = expectedPaymentContractVersion(commit);
   const assessment = assessPaymentContractBundle(root, {
-    expectedContractVersion: expectedPaymentContractVersion(commit),
+    expectedContractVersion: pinnedContract !== undefined ? pinnedContract : expectedContractVersion,
     env: {
       VITE_FRONTEND_RELEASE: commit,
       VITE_STRIPE_PUBLISHABLE_KEY: key,
@@ -116,7 +117,7 @@ with tarfile.open(archive, 'r:') as tar:
                 shutil.copyfileobj(source, output)
 `;
 
-export function verifyPackage(directory, destination, commit, key) {
+export function verifyPackage(directory, destination, commit, key, options = {}) {
   requireCommit(commit);
   requireProductionKey(key);
   if (fs.existsSync(destination)) throw new Error('Extraction destination must not exist');
@@ -129,7 +130,7 @@ export function verifyPackage(directory, destination, commit, key) {
   try {
     execFileSync('python3', ['-c', EXTRACT_TAR, archive, destination, String(MAX_BYTES)], { stdio: 'pipe' });
     verifyInventory(destination, inventory);
-    verifyProductionBuild(destination, commit, key);
+    verifyProductionBuild(destination, commit, key, options);
     return inventory;
   } catch (error) {
     if (fs.existsSync(destination)) fs.rmSync(destination, { recursive: true, force: true });

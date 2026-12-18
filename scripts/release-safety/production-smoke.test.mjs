@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { hasWishlist, observeTestSubdomain, scriptFromRelease, smokeProduction, verifyTestSubdomainBaseline } from './production-smoke.mjs';
 
-function fake({ broken, redirect } = {}) {
+function fake({ broken, redirect, contract = 'checkout-payment-v2-recovery-2' } = {}) {
   return async (url, options) => {
     const route = url.pathname;
     if (redirect && route === '/api/ops/session') {
@@ -15,7 +15,7 @@ function fake({ broken, redirect } = {}) {
       '/api/health': { status: 'OK', database: 'connected' },
       '/api/bookings/config': { success: true },
       '/api/bookings/checkout-capabilities': { success: true, contractVersion: 2,
-        paymentContractVersion: 'checkout-payment-v2-recovery-2', checkoutSessionV2: true,
+        paymentContractVersion: contract, checkoutSessionV2: true,
         finalizeIntentPersist: true, finalizeIntentRequiredForPi: true },
       '/api/ops/session': { success: true, data: { authenticated: true } },
       '/api/ops/corporate-gift-leads': { success: true, data: { items: [], total: 0 } },
@@ -75,6 +75,16 @@ test('rejects an unexpected running API release when requested', async () => {
     expectedApiRelease: 'a'.repeat(40), fetchImpl: fake() }), /api\/health/);
   await assert.rejects(smokeProduction({ token: 'ops-test', releaseAsset: '/assets/app-abc.js',
     expectedApiRelease: 'main', fetchImpl: fake() }), /full lowercase SHA/);
+});
+
+test('smoke enforces the requested contract for a coordinated rollback', async () => {
+  const legacy = 'checkout-payment-v2-finalize-1';
+  assert.deepEqual(await smokeProduction({ token: 'ops-test', releaseAsset: '/assets/app-abc.js',
+    expectedContractVersion: legacy, fetchImpl: fake({ contract: legacy }) }), { ok: true, mode: 'read-only' });
+  await assert.rejects(smokeProduction({ token: 'ops-test', releaseAsset: '/assets/app-abc.js',
+    expectedContractVersion: legacy, fetchImpl: fake() }), /checkout-capabilities/);
+  await assert.rejects(smokeProduction({ token: 'ops-test', releaseAsset: '/assets/app-abc.js',
+    expectedContractVersion: 'not-a-contract', fetchImpl: fake() }), /contract version is invalid/);
 });
 
 test('captures and enforces actual HTTP and HTTPS test-subdomain behavior', async () => {

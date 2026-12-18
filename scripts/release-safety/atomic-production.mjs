@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activatePreparedRelease, prepareRelease, recoverActivation } from './atomic-frontend.mjs';
 import { downloadProductionArtifact } from './production-artifact-verify.mjs';
+import { assessPaymentContractBundle } from '../lib/verifyPaymentContractBundle.mjs';
 import { verifySymlinkProductionAssets } from './production-assets.mjs';
 import { hasWishlist, observeTestSubdomain, scriptFromRelease, smokeProduction, verifyTestSubdomainBaseline } from './production-smoke.mjs';
 
@@ -15,6 +16,13 @@ function requireInputs({ commit, previousCommit, apiCommit, token, originIp, key
   for (const value of [commit, previousCommit, apiCommit]) if (!/^[a-f0-9]{40}$/.test(value || '')) throw new Error('Full lowercase candidate, previous and API commit SHAs are required');
   if (commit === previousCommit) throw new Error('Candidate and previous commits must differ');
   if (!token?.trim() || !key?.trim() || !net.isIP(originIp || '')) throw new Error('OPS_VERIFY_TOKEN, VITE_STRIPE_PUBLISHABLE_KEY and DRIFT_ORIGIN_IP are required');
+}
+
+export function contractFromRelease(directory) {
+  const assessment = assessPaymentContractBundle(directory, { expectedContractVersion: null });
+  const version = assessment.compiled?.paymentContractVersion;
+  if (!version) throw new Error('Release has no agreed compiled payment contract');
+  return version;
 }
 
 export function stageAtomicProduction({ runId, commit, releases = `${BASE}/releases`, state = `${BASE}/state`, sharedAssets = `${BASE}/shared-assets`, stableTest = `${BASE}/stable-test/root`, key, download = downloadProductionArtifact }) {
@@ -29,7 +37,7 @@ export function stageAtomicProduction({ runId, commit, releases = `${BASE}/relea
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
 }
 
-export async function deployAtomicProduction({ runId, commit, previousRunId, previousCommit, apiCommit,
+export async function deployAtomicProduction({ runId, commit, previousRunId, previousCommit, apiCommit, rollback = false,
   releases = `${BASE}/releases`, state = `${BASE}/state`, pointer = `${BASE}/current`, sharedAssets = `${BASE}/shared-assets`, stableTest = `${BASE}/stable-test/root`,
   token, originIp, key, download = downloadProductionArtifact, smoke = smokeProduction, verifyAssets = verifySymlinkProductionAssets,
   observeTest = observeTestSubdomain, verifyTest = verifyTestSubdomainBaseline }) {
@@ -39,24 +47,38 @@ export async function deployAtomicProduction({ runId, commit, previousRunId, pre
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-atomic-production-'));
   try {
     const previous = download({ runId: previousRunId, commit: previousCommit, destination: path.join(temporary, 'previous'), key });
-    const candidate = download({ runId, commit, destination: path.join(temporary, 'candidate'), key });
+    const candidate = download({
+      runId,
+      commit,
+      destination: path.join(temporary, 'candidate'),
+      key,
+      ...(rollback ? { expectedContractVersion: null } : {})
+    });
     if (previous?.ok !== true || candidate?.ok !== true) throw new Error('Artifact provenance verification failed');
+    const candidateContract = rollback ? contractFromRelease(path.join(temporary, 'candidate')) : undefined;
     const target = fs.existsSync(path.join(releases, commit)) ? path.join(releases, commit) : prepareRelease({
       source: path.join(temporary, 'candidate'), inventory: candidate.inventory, releases, sharedAssets, stableTest
     });
-    const check = release => smoke({ token, releaseAsset: scriptFromRelease(release), wishlist: hasWishlist(release), expectedApiRelease: apiCommit });
+    const check = (release, expectedContractVersion = undefined) => smoke({
+      token,
+      releaseAsset: scriptFromRelease(release),
+      wishlist: hasWishlist(release),
+      expectedApiRelease: apiCommit,
+      expectedContractVersion
+    });
     const assets = candidate.inventory.files.filter(file => file.path.startsWith('assets/'));
     let testBaseline;
     return activatePreparedRelease({ releases, state, pointer, candidate: target, inventory: candidate.inventory, sharedAssets, stableTest,
       preflight: async ({ previous: active }) => {
-        if (active !== current || (await check(active))?.ok !== true) return { ok: false };
+        if (active !== current || (await check(active, rollback ? candidateContract : undefined))?.ok !== true) return { ok: false };
         testBaseline = await observeTest({ originIp });
         return { ok: true };
       }, smoke: async () => {
-        if ((await verifyAssets({ sharedAssets, assets, originIp }))?.ok !== true || (await check(target))?.ok !== true) return { ok: false };
+        if ((await verifyAssets({ sharedAssets, assets, originIp }))?.ok !== true ||
+            (await check(target, rollback ? candidateContract : undefined))?.ok !== true) return { ok: false };
         return verifyTest(testBaseline, { originIp });
       }, rollbackSmoke: async () => {
-        if ((await check(current))?.ok !== true) return { ok: false };
+        if ((await check(current, rollback ? candidateContract : undefined))?.ok !== true) return { ok: false };
         return verifyTest(testBaseline, { originIp });
       } });
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
@@ -67,7 +89,13 @@ export async function recoverAtomicProduction({ previousCommit, apiCommit, relea
   const expected = path.join(fs.realpathSync(releases), previousCommit);
   return recoverActivation({ releases, state, pointer, rollbackSmoke: async ({ previous }) => {
     if (previous !== expected) return { ok: false };
-    return smoke({ token, releaseAsset: scriptFromRelease(previous), wishlist: hasWishlist(previous), expectedApiRelease: apiCommit });
+    return smoke({
+      token,
+      releaseAsset: scriptFromRelease(previous),
+      wishlist: hasWishlist(previous),
+      expectedApiRelease: apiCommit,
+      expectedContractVersion: contractFromRelease(previous)
+    });
   } });
 }
 
@@ -78,7 +106,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     let result;
     if (operation === 'stage' && values.length === 2) result = stageAtomicProduction({ ...common, runId: values[0], commit: values[1] });
     else if (operation === 'deploy' && values.length === 5) result = await deployAtomicProduction({ ...common, runId: values[0], commit: values[1], previousRunId: values[2], previousCommit: values[3], apiCommit: values[4] });
-    else if (operation === 'rollback' && values.length === 5) result = await deployAtomicProduction({ ...common, runId: values[0], commit: values[1], previousRunId: values[2], previousCommit: values[3], apiCommit: values[4] });
+    else if (operation === 'rollback' && values.length === 5) result = await deployAtomicProduction({ ...common, runId: values[0], commit: values[1], previousRunId: values[2], previousCommit: values[3], apiCommit: values[4], rollback: true });
     else if (operation === 'recover' && values.length === 2) result = await recoverAtomicProduction({ ...common, previousCommit: values[0], apiCommit: values[1] });
     else throw new Error('Usage: atomic-production.mjs stage <run> <sha> | deploy|rollback <candidate-run> <candidate-sha> <current-run> <current-sha> <api-sha> | recover <previous-sha> <api-sha>');
     console.log(JSON.stringify(result));
