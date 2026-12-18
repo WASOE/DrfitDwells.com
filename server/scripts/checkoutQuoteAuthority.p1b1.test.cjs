@@ -489,10 +489,13 @@ test('B1 finalize uses persisted snapshot: seasonal PI succeeds without legacy q
   });
 
   let res;
+  const previousDomainFlag = process.env.FINALIZE_DOMAIN_SERVICE;
+  process.env.FINALIZE_DOMAIN_SERVICE = '1';
   try {
     res = await request(app)
       .post('/api/bookings')
       .set('X-Forwarded-For', '10.90.0.22')
+      .set('X-Checkout-Recovery-Token', recoveryToken)
       .send({
         checkoutId,
         paymentIntentId: canonicalPaymentIntentId,
@@ -505,6 +508,8 @@ test('B1 finalize uses persisted snapshot: seasonal PI succeeds without legacy q
         legalAcceptance: buildLegalAcceptance()
       });
   } finally {
+    if (previousDomainFlag === undefined) delete process.env.FINALIZE_DOMAIN_SERVICE;
+    else process.env.FINALIZE_DOMAIN_SERVICE = previousDomainFlag;
     legacySpy.mock.restore();
   }
 
@@ -527,6 +532,7 @@ test('B1 finalize uses persisted snapshot: seasonal PI succeeds without legacy q
   const replay = await request(app)
     .post('/api/bookings')
     .set('X-Forwarded-For', '10.90.0.23')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
     .send({
       checkoutId,
       paymentIntentId: canonicalPaymentIntentId,
@@ -544,6 +550,86 @@ test('B1 finalize uses persisted snapshot: seasonal PI succeeds without legacy q
   assert.ok(recoveryToken);
 });
 
+test('B1 finalize and replay require the recovery token before returning booking data', async () => {
+  const stripe = createStripeTestDouble();
+  setStripe(stripe);
+  const prep = await request(app)
+    .post('/api/bookings/create-payment-intent')
+    .set('X-Forwarded-For', '10.90.0.41')
+    .send(buildPublicPayload());
+  assert.equal(prep.status, 200, JSON.stringify(prep.body));
+  const { checkoutId, canonicalPaymentIntentId, recoveryToken } = prep.body;
+  stripe.markSucceeded(canonicalPaymentIntentId);
+  const finalizeBody = { ...buildPublicPayload(), checkoutId, paymentIntentId: canonicalPaymentIntentId };
+
+  const noToken = await request(app)
+    .post('/api/bookings')
+    .set('X-Forwarded-For', '10.90.0.42')
+    .send(finalizeBody);
+  assert.equal(noToken.status, 404);
+  assert.equal(noToken.body.code, 'CHECKOUT_SESSION_NOT_FOUND');
+  assert.equal(noToken.body.bookingId, undefined);
+
+  const wrongToken = await request(app)
+    .post('/api/bookings')
+    .set('X-Forwarded-For', '10.90.0.43')
+    .set('X-Checkout-Recovery-Token', 'x'.repeat(43))
+    .send(finalizeBody);
+  assert.equal(wrongToken.status, 404);
+  assert.equal(wrongToken.body.message, noToken.body.message);
+  assert.equal(await Booking.countDocuments({ checkoutId }), 0);
+
+  const allowed = await request(app)
+    .post('/api/bookings')
+    .set('X-Forwarded-For', '10.90.0.44')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
+    .send(finalizeBody);
+  assert.equal(allowed.status, 201, JSON.stringify(allowed.body));
+  assert.equal(await Booking.countDocuments({ checkoutId }), 1);
+
+  const replayNoToken = await request(app)
+    .post('/api/bookings')
+    .set('X-Forwarded-For', '10.90.0.45')
+    .send(finalizeBody);
+  assert.equal(replayNoToken.status, 404);
+  assert.equal(replayNoToken.body.bookingId, undefined);
+
+  const replayWithToken = await request(app)
+    .post('/api/bookings')
+    .set('X-Forwarded-For', '10.90.0.46')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
+    .send(finalizeBody);
+  assert.equal(replayWithToken.status, 200, JSON.stringify(replayWithToken.body));
+  assert.equal(replayWithToken.body.idempotentReplay, true);
+});
+
+test('B1 pre-B1 session without a stored hash is authorized only by exact PI proof', async () => {
+  const stripe = createStripeTestDouble();
+  setStripe(stripe);
+  const prep = await request(app)
+    .post('/api/bookings/create-payment-intent')
+    .set('X-Forwarded-For', '10.90.0.51')
+    .send(buildPublicPayload());
+  assert.equal(prep.status, 200, JSON.stringify(prep.body));
+  const { checkoutId, canonicalPaymentIntentId } = prep.body;
+  stripe.markSucceeded(canonicalPaymentIntentId);
+  await CheckoutSession.updateOne({ checkoutId }, { $unset: { recoveryTokenHash: '' } });
+
+  const wrongPi = await request(app)
+    .post('/api/bookings')
+    .set('X-Forwarded-For', '10.90.0.52')
+    .send({ ...buildPublicPayload(), checkoutId, paymentIntentId: 'pi_wrong_legacy' });
+  assert.equal(wrongPi.status, 404);
+  assert.equal(wrongPi.body.code, 'CHECKOUT_SESSION_NOT_FOUND');
+
+  const proven = await request(app)
+    .post('/api/bookings')
+    .set('X-Forwarded-For', '10.90.0.53')
+    .send({ ...buildPublicPayload(), checkoutId, paymentIntentId: canonicalPaymentIntentId });
+  assert.equal(proven.status, 201, JSON.stringify(proven.body));
+  assert.equal(await Booking.countDocuments({ checkoutId }), 1);
+});
+
 test('B1 captured payment mismatch returns paid needs-review, never false 400 payment failure', async () => {
   const stripe = createStripeTestDouble();
   setStripe(stripe);
@@ -553,7 +639,7 @@ test('B1 captured payment mismatch returns paid needs-review, never false 400 pa
     .set('X-Forwarded-For', '10.90.0.31')
     .send(buildPublicPayload());
   assert.equal(prep.status, 200, JSON.stringify(prep.body));
-  const { checkoutId, canonicalPaymentIntentId } = prep.body;
+  const { checkoutId, canonicalPaymentIntentId, recoveryToken } = prep.body;
   stripe.markSucceeded(canonicalPaymentIntentId, { amountReceived: 15000 });
 
   // Client sends a stale/wrong price hint after capture; snapshot remains authority
@@ -561,6 +647,7 @@ test('B1 captured payment mismatch returns paid needs-review, never false 400 pa
   const res = await request(app)
     .post('/api/bookings')
     .set('X-Forwarded-For', '10.90.0.32')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
     .send({
       checkoutId,
       paymentIntentId: canonicalPaymentIntentId,
@@ -643,6 +730,7 @@ test('B1 recovery endpoints require token and never expose booking identifiers',
   const finalizeRes = await request(app)
     .post('/api/bookings')
     .set('X-Forwarded-For', '10.90.0.42')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
     .send({
       checkoutId,
       paymentIntentId: canonicalPaymentIntentId,
@@ -680,6 +768,7 @@ test('B1 recovery status hides booking identifier from authorized polling too', 
   const finalizeRes = await request(app)
     .post('/api/bookings')
     .set('X-Forwarded-For', '10.90.0.52')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
     .send({
       checkoutId,
       paymentIntentId: canonicalPaymentIntentId,
@@ -713,12 +802,13 @@ test('B1 captured payment amount mismatch returns paid needs-review, not false 4
     .set('X-Forwarded-For', '10.90.0.61')
     .send(buildPublicPayload());
   assert.equal(prep.status, 200, JSON.stringify(prep.body));
-  const { checkoutId, canonicalPaymentIntentId } = prep.body;
+  const { checkoutId, canonicalPaymentIntentId, recoveryToken } = prep.body;
   stripe.markSucceeded(canonicalPaymentIntentId, { amountReceived: 14999 });
 
   const res = await request(app)
     .post('/api/bookings')
     .set('X-Forwarded-For', '10.90.0.62')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
     .send({
       checkoutId,
       paymentIntentId: canonicalPaymentIntentId,
@@ -754,7 +844,7 @@ test('B1 superseded captured PaymentIntent can never create a booking', async ()
     .set('X-Forwarded-For', '10.90.0.71')
     .send(buildPublicPayload());
   assert.equal(prep.status, 200, JSON.stringify(prep.body));
-  const { checkoutId, canonicalPaymentIntentId } = prep.body;
+  const { checkoutId, canonicalPaymentIntentId, recoveryToken } = prep.body;
   stripe.markSucceeded(canonicalPaymentIntentId);
 
   await CheckoutSession.updateOne(
@@ -770,6 +860,7 @@ test('B1 superseded captured PaymentIntent can never create a booking', async ()
   const res = await request(app)
     .post('/api/bookings')
     .set('X-Forwarded-For', '10.90.0.72')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
     .send({
       checkoutId,
       paymentIntentId: canonicalPaymentIntentId,
@@ -901,4 +992,11 @@ test('B1 pre-token legacy session still finalizes previously issued PI through P
   assert.equal(res.status, 201, JSON.stringify(res.body));
   assert.equal(await Booking.countDocuments({ checkoutId }), 1);
   assert.equal(await Booking.countDocuments({ stripePaymentIntentId: canonicalPaymentIntentId }), 1);
+});
+
+test('B1 V2 finalize is awaited so route async errors reach the error handler', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '../routes/bookingRoutes.js'), 'utf8');
+  assert.match(source, /return await executeV2BookingFinalize\(/);
 });

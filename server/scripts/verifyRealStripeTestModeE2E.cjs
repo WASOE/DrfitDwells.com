@@ -343,7 +343,9 @@ async function main() {
     };
     let bookRes;
     try {
-      bookRes = await request(app).post('/api/bookings').send({
+      bookRes = await request(app).post('/api/bookings')
+        .set('X-Checkout-Recovery-Token', recoveryToken)
+        .send({
         ...quotePayload,
         checkoutId,
         paymentIntentId: piId,
@@ -376,7 +378,9 @@ async function main() {
     assert.equal(await PaymentResolutionIssue.countDocuments({ paymentIntentId: piId }), 0);
 
     // Idempotent replay: same checkoutId/PI returns 200 and creates no second booking.
-    const replayRes = await request(app).post('/api/bookings').send({
+    const replayRes = await request(app).post('/api/bookings')
+      .set('X-Checkout-Recovery-Token', recoveryToken)
+      .send({
       ...quotePayload,
       checkoutId,
       paymentIntentId: piId,

@@ -133,6 +133,29 @@ function throwVerificationFailure(errorCode, message, details = null) {
   return err;
 }
 
+function throwUncapturedPayment(paymentIntentId, status, details = {}) {
+  const normalizedStatus = String(status || '').toLowerCase();
+  const err = new CheckoutSessionError(
+    CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_USABLE,
+    'Payment has not been captured successfully',
+    {
+      paymentIntentId: paymentIntentId || null,
+      paymentIntentStatus: normalizedStatus || null,
+      ...details,
+      verificationErrorCode: DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED,
+      permanent: false
+    }
+  );
+  err.verificationErrorCode = DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED;
+  err.paymentNotCaptured = true;
+  err.ambiguousPayment =
+    !normalizedStatus ||
+    ['processing', 'requires_action', 'requires_confirmation', 'requires_capture'].includes(normalizedStatus);
+  err.needsReview = false;
+  err.requiresManualReview = false;
+  return err;
+}
+
 function needsStripePayment(session) {
   return !NO_PAYMENT_CANONICAL_PI_OPTIONAL_STATUSES.has(session.status);
 }
@@ -465,12 +488,16 @@ function verifySucceededPaymentIntentAgainstSession({ session, paymentIntent }) 
   }
 
   const piId = String(pi.id || '').trim();
-  if (String(pi.status || '').toLowerCase() !== 'succeeded') {
-    throw throwVerificationFailure(
-      DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED,
-      'PaymentIntent status is not succeeded',
-      { paymentIntentId: piId || null }
-    );
+  const piStatus = String(pi.status || '').toLowerCase();
+  if (piStatus !== 'succeeded') {
+    throw throwUncapturedPayment(piId, piStatus);
+  }
+  const explicitCapturedAmount = pi.amount_received != null ? Number(pi.amount_received) : null;
+  if (pi.captured === false || (explicitCapturedAmount != null && (!Number.isFinite(explicitCapturedAmount) || explicitCapturedAmount <= 0))) {
+    throw throwUncapturedPayment(piId, piStatus, {
+      captured: pi.captured !== false,
+      amountReceived: Number.isFinite(explicitCapturedAmount) ? explicitCapturedAmount : null
+    });
   }
 
   const superseded = (session.supersededPaymentIntentIds || []).map(String);
@@ -560,7 +587,12 @@ function verifySucceededPaymentIntentAgainstSession({ session, paymentIntent }) 
     }
   }
 
-  const amountReceived = Number(pi.amount_received != null ? pi.amount_received : pi.amount);
+  const amountReceived = pi.amount_received != null ? Number(pi.amount_received) : Number(pi.amount);
+  if (!Number.isFinite(amountReceived) || amountReceived <= 0) {
+    throw throwUncapturedPayment(piId, piStatus, {
+      amountReceived: Number.isFinite(amountReceived) ? amountReceived : null
+    });
+  }
   const {
     resolveExpectedChargeCents
   } = require('../splitPaymentChoiceService');

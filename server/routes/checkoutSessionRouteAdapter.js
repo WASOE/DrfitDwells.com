@@ -12,8 +12,7 @@ const {
   assertSessionUsable,
   CHECKOUT_SESSION_ERROR_CODES,
   getRecoveryTokenFromRequest,
-  verifyCheckoutRecoveryToken,
-  takeIssuedRecoveryToken
+  verifyCheckoutRecoveryToken
 } = require('../services/checkout/checkoutSessionService');
 const { isCheckoutSessionError, CheckoutSessionError } = require('../services/checkout/checkoutSessionErrors');
 const {
@@ -107,12 +106,14 @@ function mapCheckoutSessionErrorToHttp(err) {
     safeDetails.checkoutId = err.details.checkoutId;
   }
   // If session creation succeeded but later preparation failed before the
-  // normal success DTO was built, release the one-time recovery token here so
-  // the client can continue with the server-issued checkoutId instead of
-  // being locked out by its own capability token.
+  // normal success DTO was built, the service attaches the one-time recovery
+  // token to this request's error details. Return it so the client can continue
+  // with the server-issued checkoutId instead of being locked out.
   if (safeDetails.checkoutId && safeDetails.recoveryToken == null) {
-    const issuedToken = takeIssuedRecoveryToken(safeDetails.checkoutId);
-    if (issuedToken) safeDetails.recoveryToken = issuedToken;
+    const detailsToken = typeof err?.details?.recoveryToken === 'string'
+      ? err.details.recoveryToken.trim()
+      : '';
+    if (detailsToken) safeDetails.recoveryToken = detailsToken;
   }
 
   const correlationId = mintPaymentPrepCorrelationId();
@@ -296,7 +297,7 @@ function formatV2CreatePaymentIntentResponse(dto) {
   };
 }
 
-async function assertPublicCheckoutSessionAccess(req, checkoutId) {
+async function assertPublicCheckoutSessionAccess(req, checkoutId, { legacyPaymentIntentId = null } = {}) {
   const normalized = typeof checkoutId === 'string' ? checkoutId.trim() : '';
   if (!normalized) {
     throw new CheckoutSessionError(
@@ -306,13 +307,22 @@ async function assertPublicCheckoutSessionAccess(req, checkoutId) {
   }
   const session = await loadSessionOrThrow(normalized);
   const token = getRecoveryTokenFromRequest(req);
-  if (!verifyCheckoutRecoveryToken(session, token)) {
-    throw new CheckoutSessionError(
-      CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
-      'Checkout session not found'
-    );
+  if (verifyCheckoutRecoveryToken(session, token)) return session;
+  // Pre-B1 compatibility: sessions created before recovery-token issuance have
+  // no stored hash. They are authorized only by proof of the exact canonical
+  // PaymentIntent already persisted on that session, never by a bare checkoutId.
+  const hasStoredToken = typeof session.recoveryTokenHash === 'string' && session.recoveryTokenHash.trim();
+  const suppliedPi = typeof legacyPaymentIntentId === 'string' ? legacyPaymentIntentId.trim() : '';
+  const canonicalPi = session.canonicalPaymentIntentId ? String(session.canonicalPaymentIntentId) : '';
+  if (!hasStoredToken && suppliedPi && canonicalPi && suppliedPi.length === canonicalPi.length) {
+    const a = Buffer.from(suppliedPi, 'utf8');
+    const b = Buffer.from(canonicalPi, 'utf8');
+    if (a.length === b.length && require('node:crypto').timingSafeEqual(a, b)) return session;
   }
-  return session;
+  throw new CheckoutSessionError(
+    CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+    'Checkout session not found'
+  );
 }
 
 /**

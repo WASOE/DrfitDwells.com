@@ -94,7 +94,6 @@ const {
 } = require('../services/checkout/checkoutFinalizeService');
 const {
   getRecoveryTokenFromRequest,
-  takeIssuedRecoveryToken,
   claimLegacyCheckoutRecoveryToken
 } = require('../services/checkout/checkoutSessionService');
 const {
@@ -1123,7 +1122,8 @@ router.post('/create-payment-intent', paymentIntentLimiter, bookingQuoteBodyVali
           err?.checkoutId ||
           null;
         if (failedCheckoutId) {
-          const issuedRecoveryToken = takeIssuedRecoveryToken(String(failedCheckoutId));
+          const issuedRecoveryToken =
+            typeof err?.details?.recoveryToken === 'string' ? err.details.recoveryToken : null;
           return res.status(500).json({
             success: false,
             code: 'PAYMENT_PREPARATION_FAILED',
@@ -1839,6 +1839,18 @@ router.post('/', bookingCreateLimiter, [
         );
       }
 
+      if (v2Err?.paymentNotCaptured) {
+        return res.status(409).json({
+          success: false,
+          code: v2Err.ambiguousPayment ? 'PAYMENT_PROCESSING' : 'PAYMENT_NOT_CAPTURED',
+          message: v2Err.ambiguousPayment
+            ? 'We are still confirming your payment. Please do not pay again; we will show the status here.'
+            : 'Your payment was not captured. No completed charge was recorded for this attempt.',
+          checkoutId,
+          canRetryPayment: false
+        });
+      }
+
       const permanentPaidReview =
         paymentIntentIdForReview &&
         (v2Err?.needsReview === true ||
@@ -1971,7 +1983,15 @@ router.post('/', bookingCreateLimiter, [
     if (checkoutId && isValidCheckoutId(checkoutId)) {
       const isV2FinalizeRequest = await shouldUseCheckoutSessionV2(checkoutId);
       if (isV2FinalizeRequest) {
-        return executeV2BookingFinalize({
+        try {
+          await assertPublicCheckoutSessionAccess(req, checkoutId, {
+            legacyPaymentIntentId: paymentIntentId
+          });
+        } catch (accessErr) {
+          if (isCheckoutSessionError(accessErr)) return sendCheckoutSessionError(res, accessErr);
+          throw accessErr;
+        }
+        return await executeV2BookingFinalize({
           checkoutId,
           cabinId,
           cabinTypeId,
@@ -2007,6 +2027,14 @@ router.post('/', bookingCreateLimiter, [
             paymentIntentId: paymentIntentId ? String(paymentIntentId).trim() : null
           };
           if (replayBooking && bookingMatchesCheckoutFingerprint(replayBooking, earlyCheckoutFingerprint)) {
+            try {
+              await assertPublicCheckoutSessionAccess(req, checkoutId, {
+                legacyPaymentIntentId: paymentIntentId
+              });
+            } catch (accessErr) {
+              if (isCheckoutSessionError(accessErr)) return sendCheckoutSessionError(res, accessErr);
+              throw accessErr;
+            }
             return res.status(200).json(
               buildCreateBookingSuccessPayload({
                 booking: replayBooking,

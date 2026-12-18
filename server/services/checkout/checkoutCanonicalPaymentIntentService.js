@@ -6,9 +6,14 @@ const {
   refreshCheckoutSessionQuote,
   loadSessionOrThrow,
   assertSessionUsable,
-  normalizeCheckoutSessionInput,
-  takeIssuedRecoveryToken
+  normalizeCheckoutSessionInput
 } = require('./checkoutSessionService');
+const {
+  runWithCheckoutRequestContext,
+  setIssuedRecoveryToken,
+  getIssuedRecoveryToken,
+  getIssuedCheckoutId
+} = require('./checkoutRequestContext');
 const {
   getPaymentChoice,
   resolveExpectedChargeCents,
@@ -252,7 +257,7 @@ function buildEnsureDto(session, extras = {}) {
     requiresPaymentIntentRefresh: Boolean(extras.requiresPaymentIntentRefresh),
     noPaymentRequired: Boolean(extras.noPaymentRequired),
     canonicalPaymentIntentSucceeded: Boolean(extras.canonicalPaymentIntentSucceeded),
-    recoveryToken: extras.recoveryToken || takeIssuedRecoveryToken(session.checkoutId) || null,
+    recoveryToken: extras.recoveryToken || getIssuedRecoveryToken() || null,
     splitPaymentOffer: (() => {
       try {
         const { formatPublicSplitOffer } = require('../splitPaymentChoiceService');
@@ -733,7 +738,9 @@ async function ensureSessionFromQuote({
   checkoutId, input, quote, metadata, expectedSessionVersion = null
 }) {
   if (!checkoutId) {
-    return createCheckoutSession({ input, quote, metadata });
+    const created = await createCheckoutSession({ input, quote, metadata });
+    setIssuedRecoveryToken(created.recoveryToken, created.session?.checkoutId);
+    return created;
   }
 
   try {
@@ -803,12 +810,29 @@ async function tryReuseCanonicalPaymentIntent({ session, stripe, redemptionId })
  * Default-off B8F3 resource-lease gate: missing/unknown → legacy path unchanged.
  */
 async function ensureCanonicalPaymentIntent(args = {}) {
-  const leaseService = require('./checkoutResourceLeaseService');
-  const gateOn = leaseService.isCheckoutResourceLeaseGateEnabled(args);
-  if (!gateOn) {
-    return ensureCanonicalPaymentIntentLegacy(args);
-  }
-  return ensureCanonicalPaymentIntentWithResourceLease(args);
+  return runWithCheckoutRequestContext(async () => {
+    try {
+      const leaseService = require('./checkoutResourceLeaseService');
+      const gateOn = leaseService.isCheckoutResourceLeaseGateEnabled(args);
+      if (!gateOn) {
+        return await ensureCanonicalPaymentIntentLegacy(args);
+      }
+      return await ensureCanonicalPaymentIntentWithResourceLease(args);
+    } catch (err) {
+      const recoveryToken = getIssuedRecoveryToken();
+      if (recoveryToken && err && typeof err === 'object') {
+        err.details = {
+          ...(err.details && typeof err.details === 'object' ? err.details : {}),
+          recoveryToken,
+          ...(err.details?.checkoutId || getIssuedCheckoutId()
+            ? { checkoutId: err.details?.checkoutId || getIssuedCheckoutId() }
+            : {})
+        };
+        if (!err.checkoutId && getIssuedCheckoutId()) err.checkoutId = getIssuedCheckoutId();
+      }
+      throw err;
+    }
+  });
 }
 
 /**

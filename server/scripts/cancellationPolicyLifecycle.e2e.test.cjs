@@ -306,6 +306,7 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
 
   const bookingRes = await request(app)
     .post('/api/bookings')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.99.0.2')
     .send({
       cabinId: String(cabin._id),

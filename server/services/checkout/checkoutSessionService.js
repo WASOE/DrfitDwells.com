@@ -22,13 +22,12 @@ const {
   releaseStayCreditReservation,
   StayCreditError
 } = require('../stayCreditService');
+const { setIssuedRecoveryToken } = require('./checkoutRequestContext');
 
 const CHECKOUT_ID_PATTERN = /^[A-Za-z0-9:_-]{8,128}$/;
 const DEFAULT_SESSION_TTL_MS = 48 * 60 * 60 * 1000;
 const RECOVERY_TOKEN_BYTES = 32;
 const RECOVERY_TOKEN_HEADER = 'x-checkout-recovery-token';
-const ISSUED_RECOVERY_TOKEN_TTL_MS = 10 * 60 * 1000;
-const issuedRecoveryTokens = new Map();
 
 function mintCheckoutId() {
   if (typeof crypto.randomUUID === 'function') {
@@ -72,30 +71,6 @@ function verifyCheckoutRecoveryToken(session, token) {
   const b = Buffer.from(suppliedHash, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
-}
-
-function rememberIssuedRecoveryToken(checkoutId, token) {
-  if (!checkoutId || !token) return;
-  const now = Date.now();
-  if (issuedRecoveryTokens.size > 500) {
-    for (const [key, value] of issuedRecoveryTokens.entries()) {
-      if (!value || value.expiresAt <= now) issuedRecoveryTokens.delete(key);
-    }
-  }
-  issuedRecoveryTokens.set(String(checkoutId), {
-    token: String(token),
-    expiresAt: now + ISSUED_RECOVERY_TOKEN_TTL_MS
-  });
-}
-
-function takeIssuedRecoveryToken(checkoutId) {
-  const key = String(checkoutId || '').trim();
-  if (!key) return null;
-  const entry = issuedRecoveryTokens.get(key);
-  if (!entry) return null;
-  issuedRecoveryTokens.delete(key);
-  if (entry.expiresAt <= Date.now()) return null;
-  return entry.token;
 }
 
 /**
@@ -503,8 +478,6 @@ async function createCheckoutSession({ input, quote, metadata = null, checkoutId
     })
   );
 
-  rememberIssuedRecoveryToken(session.checkoutId, recoveryToken);
-
   return {
     session,
     quoteSnapshotHash,
@@ -814,6 +787,5 @@ module.exports = {
   hashCheckoutRecoveryToken,
   claimLegacyCheckoutRecoveryToken,
   getRecoveryTokenFromRequest,
-  verifyCheckoutRecoveryToken,
-  takeIssuedRecoveryToken
+  verifyCheckoutRecoveryToken
 };

@@ -902,6 +902,12 @@ export function mapCreateBookingErrorMessage(err, fallback) {
   if (code === 'PAYMENT_INTENT_ALREADY_USED') {
     return 'This payment has already been processed. We couldn\'t create another booking from the same payment. If you were charged, please check your booking confirmation email or contact support with your payment reference.';
   }
+  if (code === 'PAYMENT_PROCESSING') {
+    return 'We are still confirming your payment. Please do not pay again; we will show the status here.';
+  }
+  if (code === 'PAYMENT_NOT_CAPTURED') {
+    return 'Your payment was not captured. No completed charge was recorded for this attempt.';
+  }
   if (code === 'CHECKOUT_ID_CONFLICT') {
     return 'We already received this booking attempt. Please refresh to view the latest result.';
   }
@@ -2857,8 +2863,19 @@ const ConfirmBooking = () => {
         }
       });
       if (stripeError) {
+        const ambiguousStatus = stripeError.payment_intent?.status;
+        if (ambiguousStatus && ['processing', 'requires_action', 'requires_capture'].includes(ambiguousStatus)) {
+          enterCheckoutRecovery(checkoutId, formData.email);
+          return;
+        }
         setStripeError(stripeError.message || t('confirm.paymentFailed'));
         setSubmitLoading(false);
+        return;
+      }
+      if (paymentIntent && ['processing', 'requires_action', 'requires_capture'].includes(paymentIntent.status)) {
+        // Ambiguous confirmation: the payment may still succeed. Never invite
+        // another payment; switch to the read-only recovery panel instead.
+        enterCheckoutRecovery(checkoutId, formData.email);
         return;
       }
       if (paymentIntent?.status === 'succeeded') {
@@ -2891,6 +2908,10 @@ const ConfirmBooking = () => {
         }
       }
     } catch (err) {
+      if (err.response?.data?.code === 'PAYMENT_PROCESSING') {
+        enterCheckoutRecovery(checkoutId, formData.email);
+        return;
+      }
       if (err.response?.status === 409 && err.response?.data?.refundInitiated && err.response?.data?.paymentIntentId) {
         const d = err.response.data;
         const params = new URLSearchParams();

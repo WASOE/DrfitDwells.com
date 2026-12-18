@@ -59,6 +59,7 @@ export async function deployAtomicProduction({ runId, commit, previousRunId, pre
     if (rollback && (typeof candidateContract !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(candidateContract))) {
       throw new Error('Rollback artifact has no independently established payment contract');
     }
+    const currentContract = rollback ? contractFromVerifiedRelease(current) : undefined;
     const target = fs.existsSync(path.join(releases, commit)) ? path.join(releases, commit) : prepareRelease({
       source: path.join(temporary, 'candidate'), inventory: candidate.inventory, releases, sharedAssets, stableTest
     });
@@ -81,7 +82,7 @@ export async function deployAtomicProduction({ runId, commit, previousRunId, pre
             (await check(target, rollback ? candidateContract : undefined))?.ok !== true) return { ok: false };
         return verifyTest(testBaseline, { originIp });
       }, rollbackSmoke: async () => {
-        if ((await check(current, rollback ? candidateContract : undefined))?.ok !== true) return { ok: false };
+        if ((await check(current, rollback ? currentContract : undefined))?.ok !== true) return { ok: false };
         return verifyTest(testBaseline, { originIp });
       } });
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }

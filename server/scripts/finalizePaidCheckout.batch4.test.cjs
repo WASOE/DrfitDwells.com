@@ -636,7 +636,33 @@ test('12: Stripe verification failure (not succeeded)', async () => {
     }),
     (err) =>
       err instanceof CheckoutSessionError &&
-      err.verificationErrorCode === DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED
+      err.verificationErrorCode === DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED &&
+      err.paymentNotCaptured === true &&
+      err.needsReview === false &&
+      err.details?.permanent === false
+  );
+});
+
+test('13: succeeded PI without a captured amount is not a paid review', async () => {
+  const cabin = await createCabin();
+  const { session, paymentIntentId, finalizeIntentHash } = await seedPaidSession({ cabin });
+  const pi = buildSucceededPi({ session, paymentIntentId, finalizeIntentHash });
+  pi.amount_received = 0;
+  const stripe = createStripeStub({ [paymentIntentId]: pi });
+
+  await assert.rejects(
+    finalizePaidCheckout({
+      checkoutId: session.checkoutId,
+      paymentIntentId,
+      source: 'frontend',
+      dependencies: { stripe }
+    }),
+    (err) =>
+      err instanceof CheckoutSessionError &&
+      err.paymentNotCaptured === true &&
+      err.needsReview === false &&
+      err.requiresManualReview === false &&
+      err.details?.permanent === false
   );
 });
 

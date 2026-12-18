@@ -321,6 +321,11 @@ test('search, quote, capabilities, voucher initiation, and seasonal snapshot', a
 
   evidence.originHost = new URL(base).hostname;
   evidence.stripeMode = health.body.stripeMode;
+  evidence.stripeApiHost = health.body.ciStaging.stripeApiHost;
+  evidence.databaseName = health.body.ciStaging.databaseName;
+  evidence.responses = [
+    { step: 'quote', status: quote.status, success: quote.body.success === true }
+  ];
   evidence.checks.availability = true;
   evidence.checks.capabilities = true;
   evidence.checks.contractVersion = capabilities.body.paymentContractVersion;
@@ -482,9 +487,22 @@ test('server authoritative checkout: token bootstrap, finalize-intent, paid webh
   expect(JSON.stringify(status.body)).not.toMatch(/gate@example\.com|paymentIntent|client_secret|guestInfo|quoteSnapshot/i);
 
   evidence.responses = [
+    ...(evidence.responses || []),
+    {
+      step: 'finalize-intent',
+      status: finalizedIntent.status,
+      success: finalizedIntent.body.success === true,
+      finalizeIntentHash: finalizedIntent.body.finalizeIntentHash || null
+    },
+    {
+      step: 'create-payment-intent',
+      status: payment.status,
+      success: payment.body.success === true,
+      clientSecret: redactedSecret
+    }
+  ];
+  evidence.lifecycleResponses = [
     { step: 'bootstrap', status: bootstrap.status, success: false, hasServerIssuedId: true, hasRecoveryToken: true },
-    { step: 'finalize-intent', status: finalizedIntent.status, success: finalizedIntent.body.success === true },
-    { step: 'create-payment-intent', status: payment.status, success: payment.body.success === true, clientSecret: redactedSecret },
     { step: 'webhook', status: webhookRes.status, success: webhookRes.body.received === true },
     { step: 'booking-finalize', status: created.status, success: true },
     { step: 'replay', status: replay.status, idempotentReplay: true },

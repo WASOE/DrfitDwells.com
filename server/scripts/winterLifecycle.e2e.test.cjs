@@ -244,6 +244,7 @@ async function finalizeAndBook({ body, checkoutId, guest, legal, ipPrefix }) {
 
   const bookingRes = await request(app)
     .post('/api/bookings')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', `${ipPrefix}.2`)
     .send({
       ...body,
