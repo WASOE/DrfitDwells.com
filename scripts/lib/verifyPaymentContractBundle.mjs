@@ -111,11 +111,7 @@ export function assessPaymentContractBundle(
   } else if (!compiled) {
     errors.push('Compiled checkout bundle contains conflicting payment-contract objects.');
   } else {
-    if (expectedContractVersion === null) {
-      if (!compiled.paymentContractVersion) {
-        errors.push('Compiled payment contract version is missing.');
-      }
-    } else if (compiled.paymentContractVersion !== expectedContractVersion) {
+    if (compiled.paymentContractVersion !== expectedContractVersion) {
       errors.push(
         `Compiled payment contract version is ${compiled.paymentContractVersion || 'missing'}, expected ${expectedContractVersion}.`
       );

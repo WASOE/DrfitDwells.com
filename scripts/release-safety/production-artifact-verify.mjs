@@ -17,7 +17,7 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assertApacheEvidence, assertBrowserEvidence, assertStagingEvidence } from './report.mjs';
 import {
-  ARCHIVE, HISTORICAL_ROLLBACK, MAX_BYTES, PACKAGE_FILES, requireCommit, requireProductionKey, sha256, verifyPackage
+  ARCHIVE, HISTORICAL_PAYMENT_CONTRACT_VERSION, HISTORICAL_ROLLBACK, MAX_BYTES, PACKAGE_FILES, requireCommit, requireProductionKey, sha256, verifyPackage
 } from './production-artifact.mjs';
 
 export { HISTORICAL_ROLLBACK };
@@ -167,10 +167,24 @@ export function verifyRequiredReleaseChecks({ commit, api, directory }) {
     if (latest.run_attempt !== run.run_attempt) throw new Error('Release safety run attempt changed during download');
   };
   recheck();
-  return { runId: String(run.id), runAttempt: run.run_attempt, artifacts: digests, recheck };
+  return {
+    runId: String(run.id),
+    runAttempt: run.run_attempt,
+    artifacts: digests,
+    recheck,
+    paymentContractVersion: evidence.staging?.checks?.contractVersion ?? null
+  };
 }
 
-export function downloadProductionArtifact({ runId, commit, destination, key, api = gh, expectedContractVersion }) {
+export function downloadProductionArtifact({
+  runId,
+  commit,
+  destination,
+  key,
+  api = gh,
+  expectedContractVersion,
+  contractFromVerifiedEvidence = false
+}) {
   requireCommit(commit);
   requireProductionKey(key);
   if (!/^[1-9]\d*$/.test(String(runId))) throw new Error('Invalid workflow run ID');
@@ -195,6 +209,19 @@ export function downloadProductionArtifact({ runId, commit, destination, key, ap
   let createdOutput = false;
   try {
     const releaseChecks = verifyRequiredReleaseChecks({ commit, api, directory: temporary });
+    let contractVersion = expectedContractVersion;
+    if (contractFromVerifiedEvidence) {
+      const established = commit === HISTORICAL_ROLLBACK
+        ? HISTORICAL_PAYMENT_CONTRACT_VERSION
+        : releaseChecks.paymentContractVersion;
+      if (typeof established !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(established)) {
+        throw new Error('Verified release evidence does not establish a payment contract version');
+      }
+      if (contractVersion && contractVersion !== established) {
+        throw new Error('Requested contract does not match verified release evidence');
+      }
+      contractVersion = established;
+    }
     const archive = path.join(temporary, 'download.zip');
     // Never use an artifact-provided URL, repository, archive name or shell command.
     api(`${base}/artifacts/${artifact.id}/zip`, archive);
@@ -203,7 +230,7 @@ export function downloadProductionArtifact({ runId, commit, destination, key, ap
     }
     unpackDownload(archive, temporary);
     assertEvidence(temporary, commit, runId);
-    const inventory = verifyPackage(temporary, destination, commit, key, { expectedContractVersion });
+    const inventory = verifyPackage(temporary, destination, commit, key, { expectedContractVersion: contractVersion });
     createdOutput = true;
     // Success is returned only after a final check for concurrent reruns/deletion.
     const latest = api(`${base}/runs/${runId}`);
@@ -216,6 +243,7 @@ export function downloadProductionArtifact({ runId, commit, destination, key, ap
       releaseChecks: { workflow: RELEASE_WORKFLOW, workflowRunId: releaseChecks.runId,
         runAttempt: releaseChecks.runAttempt, artifacts: releaseChecks.artifacts },
       workflowRunId: String(runId), runAttempt: run.run_attempt,
+      paymentContractVersion: contractVersion ?? null,
       artifactId: artifact.id, artifactDigest: artifact.digest, archiveSha256: sha256(path.join(temporary, ARCHIVE)),
       files: inventory.files.length, inventory };
   } catch (error) {

@@ -165,22 +165,66 @@ test('historical packaging is pinned to its exact contract without relaxing curr
   );
 });
 
-test('rollback verification accepts the agreed contract only when explicitly scoped', t => {
+test('rollback verification requires a concrete expected contract', t => {
   const legacy = fixture(t, COMMIT, HISTORICAL_PAYMENT_CONTRACT_VERSION);
   assert.throws(() => verifyProductionBuild(legacy.root, COMMIT, KEY), /expected checkout-payment-v2-recovery-2/);
-  assert.doesNotThrow(() => verifyProductionBuild(legacy.root, COMMIT, KEY, { expectedContractVersion: null }));
-
-  const missing = fixture(t, COMMIT, '');
+  assert.doesNotThrow(() => verifyProductionBuild(legacy.root, COMMIT, KEY, {
+    expectedContractVersion: HISTORICAL_PAYMENT_CONTRACT_VERSION
+  }));
   assert.throws(
-    () => verifyProductionBuild(missing.root, COMMIT, KEY, { expectedContractVersion: null }),
-    /payment contract version is missing/i
+    () => verifyProductionBuild(legacy.root, COMMIT, KEY, { expectedContractVersion: null }),
+    /Expected payment contract version is invalid/
   );
 
   const historical = fixture(t, HISTORICAL_ROLLBACK, 'checkout-payment-v9-unknown');
   assert.throws(
-    () => verifyProductionBuild(historical.root, HISTORICAL_ROLLBACK, KEY, { expectedContractVersion: null }),
+    () => verifyProductionBuild(historical.root, HISTORICAL_ROLLBACK, KEY, {
+      expectedContractVersion: 'checkout-payment-v2-recovery-2'
+    }),
     /expected checkout-payment-v2-finalize-1/
   );
+});
+
+test('rollback download binds its contract to verified release evidence', t => {
+  const { root, pkg, directory } = fixture(t);
+  createPackage(root, pkg, COMMIT, KEY);
+  addEvidence(pkg, COMMIT);
+  const zip = path.join(directory, 'package.zip');
+  zipPackage(pkg, zip);
+
+  const mismatched = path.join(directory, 'output-mismatched-contract');
+  const { api: mismatchApi } = fakeApi(zip, {
+    mutateStaging: value => ({ ...value, checks: { contractVersion: HISTORICAL_PAYMENT_CONTRACT_VERSION } })
+  });
+  assert.throws(
+    () => downloadProductionArtifact({
+      runId: RUN_ID, commit: COMMIT, key: KEY, destination: mismatched,
+      api: mismatchApi, contractFromVerifiedEvidence: true
+    }),
+    /expected checkout-payment-v2-finalize-1/
+  );
+  assert.equal(fs.existsSync(mismatched), false);
+
+  const matched = path.join(directory, 'output-matched-contract');
+  const { api: matchedApi } = fakeApi(zip, {
+    mutateStaging: value => ({ ...value, checks: { contractVersion: 'checkout-payment-v2-recovery-2' } })
+  });
+  const result = downloadProductionArtifact({
+    runId: RUN_ID, commit: COMMIT, key: KEY, destination: matched,
+    api: matchedApi, contractFromVerifiedEvidence: true
+  });
+  assert.equal(result.paymentContractVersion, 'checkout-payment-v2-recovery-2');
+
+  const missing = path.join(directory, 'output-missing-contract');
+  const { api: missingApi } = fakeApi(zip);
+  assert.throws(
+    () => downloadProductionArtifact({
+      runId: RUN_ID, commit: COMMIT, key: KEY, destination: missing,
+      api: missingApi, contractFromVerifiedEvidence: true
+    }),
+    /does not establish a payment contract version/
+  );
+  assert.equal(fs.existsSync(missing), false);
 });
 
 test('missing, test and malformed public keys are refused', () => {

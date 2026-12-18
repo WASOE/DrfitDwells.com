@@ -18,8 +18,8 @@ function requireInputs({ commit, previousCommit, apiCommit, token, originIp, key
   if (!token?.trim() || !key?.trim() || !net.isIP(originIp || '')) throw new Error('OPS_VERIFY_TOKEN, VITE_STRIPE_PUBLISHABLE_KEY and DRIFT_ORIGIN_IP are required');
 }
 
-export function contractFromRelease(directory) {
-  const assessment = assessPaymentContractBundle(directory, { expectedContractVersion: null });
+export function contractFromVerifiedRelease(directory) {
+  const assessment = assessPaymentContractBundle(directory, { expectedContractVersion: undefined });
   const version = assessment.compiled?.paymentContractVersion;
   if (!version) throw new Error('Release has no agreed compiled payment contract');
   return version;
@@ -52,10 +52,13 @@ export async function deployAtomicProduction({ runId, commit, previousRunId, pre
       commit,
       destination: path.join(temporary, 'candidate'),
       key,
-      ...(rollback ? { expectedContractVersion: null } : {})
+      ...(rollback ? { contractFromVerifiedEvidence: true } : {})
     });
     if (previous?.ok !== true || candidate?.ok !== true) throw new Error('Artifact provenance verification failed');
-    const candidateContract = rollback ? contractFromRelease(path.join(temporary, 'candidate')) : undefined;
+    const candidateContract = rollback ? candidate.paymentContractVersion : undefined;
+    if (rollback && (typeof candidateContract !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(candidateContract))) {
+      throw new Error('Rollback artifact has no independently established payment contract');
+    }
     const target = fs.existsSync(path.join(releases, commit)) ? path.join(releases, commit) : prepareRelease({
       source: path.join(temporary, 'candidate'), inventory: candidate.inventory, releases, sharedAssets, stableTest
     });
@@ -94,7 +97,7 @@ export async function recoverAtomicProduction({ previousCommit, apiCommit, relea
       releaseAsset: scriptFromRelease(previous),
       wishlist: hasWishlist(previous),
       expectedApiRelease: apiCommit,
-      expectedContractVersion: contractFromRelease(previous)
+      expectedContractVersion: contractFromVerifiedRelease(previous)
     });
   } });
 }

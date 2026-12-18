@@ -53,6 +53,10 @@ export function sha256(file) {
 export function verifyProductionBuild(root, commit, key, { expectedContractVersion } = {}) {
   requireCommit(commit);
   requireProductionKey(key);
+  if (expectedContractVersion !== undefined &&
+      (typeof expectedContractVersion !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(expectedContractVersion))) {
+    throw new Error('Expected payment contract version is invalid');
+  }
   const pinnedContract = expectedPaymentContractVersion(commit);
   const assessment = assessPaymentContractBundle(root, {
     expectedContractVersion: pinnedContract !== undefined ? pinnedContract : expectedContractVersion,
