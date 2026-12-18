@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { coordinatedRollback, recoverCoordinatedRollback } from './coordinated-rollback.mjs';
+import { coordinatedRollback, recoverCoordinatedRollback, workerPlanningTopology } from './coordinated-rollback.mjs';
 
 const old = 'a'.repeat(40);
 const target = 'b'.repeat(40);
@@ -37,9 +37,9 @@ function fixture(t) {
   for (const dir of [prior, next, restored]) fs.mkdirSync(dir, { recursive: true });
   const planPath = path.join(journalDir, 'forward.json');
   fs.writeFileSync(planPath, JSON.stringify({
-    current: { sha: old, root: prior, manifest: 'prior.manifest.json' },
-    candidate: { sha: target, root: next, manifest: 'next.manifest.json' },
-    rollback: { sha: old, root: prior, manifest: 'prior.manifest.json' }
+    current: { id: 31, sha: old, root: prior, manifest: 'prior.manifest.json' },
+    candidate: { id: 40, sha: target, root: next, manifest: 'next.manifest.json' },
+    rollback: { id: 41, sha: old, root: prior, manifest: 'prior.manifest.json' }
   }), { mode: 0o600 });
   const config = {
     api: {
@@ -55,11 +55,20 @@ function fixture(t) {
     },
     workers: { currentRoot: prior, targetRoot: next, restoreRoot: restored }
   };
-  const live = { api: { sha: old, root: prior, contract: contractOld }, workers: prior };
+  const live = { api: { id: 31, sha: old, root: prior, contract: contractOld }, workers: prior };
   const calls = [];
   const io = {
     observeApi: async () => ({ ...live.api }),
     stageTarget: async () => path.join(releases, target),
+    forwardPreflight: async () => ({
+      status: 'preflight_passed', currentId: 31, candidateId: 40, rollbackId: 41
+    }),
+    verifyReverse: async () => ({
+      candidate: { status: 'release_verified', role: 'candidate', sha: old, root: restored,
+        paymentContractVersion: contractOld },
+      rollback: { status: 'release_verified', role: 'rollback', sha: target, root: next,
+        paymentContractVersion: contractTarget }
+    }),
     observeWorkers: (sha, releaseRoot) => {
       calls.push(['observeWorkers', sha, releaseRoot]);
       assert.equal(live.api.sha, sha);
@@ -188,4 +197,80 @@ test('a concurrent recovery cannot race the coordinated cutover', async t => {
   releaseForward();
   await operation;
   assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinator.lock')), false);
+});
+
+test('reverse candidate attestation and contract must pass before any API cutover', async t => {
+  const f = fixture(t);
+  f.io.verifyReverse = async () => ({
+    candidate: { status: 'release_verified', role: 'rollback', sha: old,
+      root: f.restored, paymentContractVersion: contractOld },
+    rollback: { status: 'release_verified', role: 'rollback', sha: target,
+      root: f.next, paymentContractVersion: contractTarget }
+  });
+  await assert.rejects(coordinatedRollback(f.config, f), /Reverse candidate\/rollback guard compatibility/);
+  assert.equal(f.calls.some(call => call[0] === 'forward'), false);
+  assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinated-rollback.json')), false);
+});
+
+test('recovery resumes when the separate restored candidate API is already live', async t => {
+  const f = fixture(t);
+  f.live.api = { id: 55, sha: old, root: f.restored, contract: contractOld };
+  f.live.workers = f.next;
+  fs.unlinkSync(f.pointer);
+  fs.symlinkSync(path.join(f.config.frontend.releases, target), f.pointer);
+  fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
+    JSON.stringify({ version: 1, phase: 'workers', currentApi: old, targetApi: target }), { mode: 0o600 });
+  const recovered = await recoverCoordinatedRollback(f.config, f);
+  assert.equal(recovered.restored, true);
+  assert.equal(f.calls.some(call => call[0] === 'restore'), false);
+  assert.equal(f.live.workers, f.restored);
+  const repeat = await recoverCoordinatedRollback(f.config, f);
+  assert.equal(repeat.alreadyRestored, true);
+  assert.equal(f.calls.some(call => call[0] === 'restore'), false);
+});
+
+test('a same-contract but wrong API SHA never clears the restoration journal', async t => {
+  const f = fixture(t);
+  f.live.api = { id: 55, sha: 'c'.repeat(40), root: f.restored, contract: contractOld };
+  fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
+    JSON.stringify({ version: 1, phase: 'api', currentApi: old, targetApi: target }), { mode: 0o600 });
+  await assert.rejects(recoverCoordinatedRollback(f.config, f), /Observed API is not the expected release/);
+  assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinated-rollback.json')), true);
+});
+
+test('a wrong worker release or frontend SHA retains the journal despite the correct API', async t => {
+  const f = fixture(t);
+  f.live.api = { id: 55, sha: old, root: f.restored, contract: contractOld };
+  f.live.workers = f.next;
+  fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
+    JSON.stringify({ version: 1, phase: 'workers', currentApi: old, targetApi: target }), { mode: 0o600 });
+  f.io.sync = async () => {};
+  await assert.rejects(recoverCoordinatedRollback(f.config, f), /Expected values to be strictly equal/);
+  assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinated-rollback.json')), true);
+  f.io.sync = async (_sha, root) => { f.live.workers = root; };
+  fs.unlinkSync(f.pointer);
+  fs.symlinkSync(path.join(f.config.frontend.releases, target), f.pointer);
+  f.io.restoreFrontend = async () => {};
+  await assert.rejects(recoverCoordinatedRollback(f.config, f), /Observed frontend pointer/);
+  assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinated-rollback.json')), true);
+});
+
+test('only guard-preflight-identified loopback probes are excluded for the one-API worker planner', t => {
+  const f = fixture(t);
+  const plan = JSON.parse(fs.readFileSync(f.config.api.forwardPlan));
+  const api = (role, port) => ({
+    name: `driftdwells-${role.id}`, pid: role.id + 100,
+    pm2_env: { pm_id: role.id, pm_exec_path: path.join(role.root, 'server/server.js'),
+      pm_cwd: path.join(role.root, 'server'), APP_RELEASE: role.sha,
+      PORT: String(port), status: 'online' }
+  });
+  const worker = { name: 'driftdwells-finalize-worker',
+    pm2_env: { pm_id: 7, pm_exec_path: path.join(f.prior, 'server/scripts/runCheckoutFinalizationWorker.js') } };
+  const three = [api(plan.current, 5000), api(plan.candidate, 5001), api(plan.rollback, 5002), worker];
+  assert.deepEqual(workerPlanningTopology(three, { activeId: 31, guardPlan: plan }), [three[0], worker]);
+  assert.throws(() => workerPlanningTopology([...three, api({ ...plan.candidate, id: 99 }, 5003)],
+    { activeId: 31, guardPlan: plan }), /probe topology changed/);
+  assert.throws(() => workerPlanningTopology(three, { activeId: 99, guardPlan: plan }), /probe topology changed/);
+  three[1].pm2_env.PORT = '5000';
+  assert.throws(() => workerPlanningTopology(three, { activeId: 31, guardPlan: plan }), /probe topology changed/);
 });

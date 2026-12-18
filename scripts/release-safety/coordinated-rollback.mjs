@@ -72,9 +72,30 @@ async function observeApi() {
     root: path.dirname(app.pm2_env.pm_cwd), contract: capabilities.paymentContractVersion };
 }
 
-function observeWorkers(sha, root) {
+export function workerPlanningTopology(currentApps, { activeId, guardPlan } = {}) {
+  if (!guardPlan) return currentApps;
+  const expected = [
+    [guardPlan.current, 5000], [guardPlan.candidate, 5001], [guardPlan.rollback, 5002]
+  ];
+  const apis = currentApps.filter(app => /\/server\.js$/.test(app.pm2_env?.pm_exec_path || ''));
+  if (apis.length !== 3 || activeId !== guardPlan.current.id ||
+      expected.some(([role, port]) => {
+        const app = apis.find(item => item.pm2_env.pm_id === role.id);
+        return !app || app.pm2_env.status !== 'online' || Number(app.pm2_env.PORT) !== port ||
+          app.pm2_env.APP_RELEASE !== role.sha ||
+          app.pm2_env.pm_cwd !== path.join(fs.realpathSync(role.root), 'server');
+      })) throw new Error('Guarded API probe topology changed after read-only preflight');
+  // The worker planner requires exactly one API. The deployment guard has
+  // already checked all three live processes, listeners and worker roles;
+  // only the two exact, identified loopback probes are excluded here.
+  return currentApps.filter(app => ![guardPlan.candidate.id, guardPlan.rollback.id].includes(app.pm2_env?.pm_id));
+}
+
+function observeWorkers(sha, root, guarded = undefined) {
   const currentApps = apps();
-  const plan = planWorkerReleaseSync({ apps: currentApps, targetSha: sha, releaseRoot: root });
+  const plan = planWorkerReleaseSync({
+    apps: workerPlanningTopology(currentApps, guarded), targetSha: sha, releaseRoot: root
+  });
   const issues = verifyAppliedTopology({ apps: currentApps, releaseRoot: fs.realpathSync(root) });
   if (!plan.ok || plan.actions.some(action => action.action !== 'up_to_date') || issues.length) {
     throw new Error('Observed worker release/roles/flags do not match the requested API release');
@@ -99,12 +120,12 @@ function assertFrontend(config, commit) {
   }
 }
 
-function assertPair(config, api, frontendCommit, workerRoot, observe = observeWorkers) {
-  assertApi(api, { sha: api.sha, root: workerRoot });
+function assertPair(config, api, expectedApi, frontendCommit, workerRoot, observe = observeWorkers, guarded = undefined) {
+  assertApi(api, expectedApi);
   assertFrontend(config, frontendCommit);
   const contract = contractFromVerifiedRelease(pointerRelease(config));
   if (api.contract !== contract) throw new Error('Independently observed frontend/API contracts disagree');
-  observe(api.sha, workerRoot);
+  observe(expectedApi.sha, workerRoot, guarded);
 }
 
 function validate(config) {
@@ -151,6 +172,7 @@ function reversePlan(config, currentId) {
 
 function makeDefaultIO(config, journalDir) {
   const planPath = path.join(journalDir, 'reverse-api-plan.json');
+  const validationPath = path.join(journalDir, 'reverse-release-validation.json');
   const frontend = config.frontend;
   const deploy = (target, current, apiSha) => deployAtomicProduction({
     runId: target.runId, commit: target.commit,
@@ -172,6 +194,14 @@ function makeDefaultIO(config, journalDir) {
       releases: frontend.releases, state: frontend.state,
       sharedAssets: frontend.sharedAssets, stableTest: frontend.stableTest
     }).release,
+    forwardPreflight: () => run(GUARD, [config.api.forwardPlan]),
+    verifyReverse: initialId => {
+      if (fs.existsSync(validationPath)) throw new Error('Reverse release validation already exists');
+      save(validationPath, reversePlan(config, initialId));
+      const candidate = run(GUARD, [validationPath, '--verify-candidate']);
+      const rollback = run(GUARD, [validationPath, '--verify-rollback']);
+      return { candidate, rollback };
+    },
     forward: () => {
       run(GUARD, [config.api.forwardPlan]); // fresh read-only preflight
       return run(GUARD, [config.api.forwardPlan, '--cutover']);
@@ -211,7 +241,8 @@ function makeDefaultIO(config, journalDir) {
       if (fs.existsSync(path.join(frontend.state || '/home/illoc/releases/frontend/state', 'activation.json'))) {
         return recoverAtomicProduction({
           previousCommit: frontend.current.commit, apiCommit: config.api.current.sha,
-          token: process.env.OPS_VERIFY_TOKEN
+          token: process.env.OPS_VERIFY_TOKEN,
+          releases: frontend.releases, state: frontend.state, pointer: frontend.pointer
         });
       }
       if (pointerRelease(config) !== path.join(fs.realpathSync(frontend.releases || '/home/illoc/releases/frontend/releases'), frontend.current.commit)) {
@@ -231,11 +262,30 @@ async function rollbackCore(config, { io, journalDir } = {}) {
   const actions = io || makeDefaultIO(config, journalDir);
   const initial = await actions.observeApi();
   assertApi(initial, config.api.current);
-  assertPair(config, initial, config.frontend.current.commit, config.workers.currentRoot, actions.observeWorkers);
+  const preflight = await actions.forwardPreflight();
+  const forwardPlan = JSON.parse(fs.readFileSync(config.api.forwardPlan, 'utf8'));
+  if (preflight.status !== 'preflight_passed' || preflight.currentId !== initial.id ||
+      preflight.candidateId !== forwardPlan.candidate.id ||
+      preflight.rollbackId !== forwardPlan.rollback.id) {
+    throw new Error('Forward API guard preflight did not establish the specified live topology');
+  }
+  assertPair(config, initial, config.api.current, config.frontend.current.commit,
+    config.workers.currentRoot, actions.observeWorkers, { activeId: initial.id, guardPlan: forwardPlan });
   // The target contract is compiled from an independently verified, staged
   // production artifact before any API or worker mutation.
   const staged = await actions.stageTarget();
   const targetContract = contractFromVerifiedRelease(staged);
+  const reverse = await actions.verifyReverse(initial.id);
+  if (reverse.candidate?.status !== 'release_verified' || reverse.candidate.role !== 'candidate' ||
+      reverse.candidate.sha !== config.api.restoreCandidate.sha ||
+      reverse.candidate.root !== fs.realpathSync(config.api.restoreCandidate.root) ||
+      reverse.candidate.paymentContractVersion !== initial.contract ||
+      reverse.rollback?.status !== 'release_verified' || reverse.rollback.role !== 'rollback' ||
+      reverse.rollback.sha !== config.api.restoreRollback.sha ||
+      reverse.rollback.root !== fs.realpathSync(config.api.restoreRollback.root) ||
+      reverse.rollback.paymentContractVersion !== targetContract) {
+    throw new Error('Reverse candidate/rollback guard compatibility is not established');
+  }
   save(journal, { version: 1, phase: 'prepared', currentApi: initial.sha, targetApi: config.api.target.sha });
   try {
     await actions.forward();
@@ -249,7 +299,8 @@ async function rollbackCore(config, { io, journalDir } = {}) {
     actions.observeWorkers(target.sha, config.workers.targetRoot);
     save(journal, { version: 1, phase: 'workers', currentApi: initial.sha, targetApi: target.sha });
     await actions.activateFrontend();
-    assertPair(config, await actions.observeApi(), config.frontend.target.commit, config.workers.targetRoot, actions.observeWorkers);
+    assertPair(config, await actions.observeApi(), config.api.target, config.frontend.target.commit,
+      config.workers.targetRoot, actions.observeWorkers);
     fs.unlinkSync(journal);
     return { ok: true, apiSha: target.sha, frontendSha: config.frontend.target.commit };
   } catch (error) {
@@ -267,18 +318,30 @@ async function recoverCore(config, { io, journalDir } = {}) {
     throw new Error('A private (0700) coordinator state directory is required');
   }
   const journal = path.join(journalDir, 'coordinated-rollback.json');
-  if (!fs.existsSync(journal)) throw new Error('No coordinated rollback journal');
+  const actions = io || makeDefaultIO(config, journalDir);
+  if (!fs.existsSync(journal)) {
+    const observed = await actions.observeApi();
+    const expected = fs.realpathSync(observed.root) === fs.realpathSync(config.api.restoreCandidate.root)
+      ? config.api.restoreCandidate : config.api.current;
+    const workerRoot = expected === config.api.restoreCandidate
+      ? config.workers.restoreRoot : config.workers.currentRoot;
+    assertPair(config, observed, expected, config.frontend.current.commit,
+      workerRoot, actions.observeWorkers);
+    return { ok: true, restored: true, alreadyRestored: true };
+  }
   const pending = JSON.parse(fs.readFileSync(journal, 'utf8'));
   if (pending.version !== 1 || !['prepared', 'api', 'workers'].includes(pending.phase) ||
       pending.currentApi !== config.api.current.sha || pending.targetApi !== config.api.target.sha) {
     throw new Error('Coordinated rollback journal does not match the protected release plan');
   }
-  const actions = io || makeDefaultIO(config, journalDir);
   const observed = await actions.observeApi();
   if (observed.sha === config.api.target.sha) {
+    assertApi(observed, config.api.target);
     await actions.restore();
   } else {
-    assertApi(observed, config.api.current);
+    const expected = fs.realpathSync(observed.root) === fs.realpathSync(config.api.restoreCandidate.root)
+      ? config.api.restoreCandidate : config.api.current;
+    assertApi(observed, expected);
   }
   const restored = await actions.observeApi();
   const root = fs.realpathSync(restored.root) === fs.realpathSync(config.api.restoreCandidate.root)
@@ -287,7 +350,9 @@ async function recoverCore(config, { io, journalDir } = {}) {
   await actions.sync(config.api.current.sha, root);
   actions.observeWorkers(config.api.current.sha, root);
   await actions.restoreFrontend();
-  assertPair(config, await actions.observeApi(), config.frontend.current.commit, root, actions.observeWorkers);
+  assertPair(config, await actions.observeApi(),
+    root === config.workers.restoreRoot ? config.api.restoreCandidate : config.api.current,
+    config.frontend.current.commit, root, actions.observeWorkers);
   fs.unlinkSync(journal);
   return { ok: true, restored: true };
 }

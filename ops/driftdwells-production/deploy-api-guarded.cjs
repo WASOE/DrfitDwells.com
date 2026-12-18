@@ -625,10 +625,30 @@ async function startProbe(plan, role) {
   }
 }
 
+// Read-only compatibility check for a reverse-plan release before the forward
+// cutover. The probe itself still runs all runtime/HTTP gates after promotion;
+// this does not substitute for either the probe or the three-process preflight.
+async function verifyPlannedRelease(item, role, { releasesRoot = '/home/illoc/releases' } = {}) {
+  if (!['candidate', 'rollback'].includes(role)) fail('Unknown guarded release role');
+  const root = fs.realpathSync(item.root);
+  if (!root.startsWith(`${fs.realpathSync(releasesRoot)}${path.sep}`)) fail('Release is outside isolated releases');
+  const attestation = verifyRelease(root, item, role);
+  assertReleaseArrivalSources(root, attestation);
+  const dotenv = require(path.join(root, 'server/node_modules/dotenv'));
+  const env = dotenv.parse(fs.readFileSync(path.join(root, 'server/.env')));
+  assertArrivalConfiguration(role, env);
+  execFileSync(process.execPath, ['--test', 'server/scripts/apiStartupNoIndexDdl.test.cjs'], {
+    cwd: root, timeout: 30_000, stdio: 'pipe',
+    env: { ...process.env, MONGODB_URI: 'mongodb://127.0.0.1:1/no_connection_expected', MONGO_URI: 'mongodb://127.0.0.1:1/no_connection_expected' }
+  });
+  return { role, sha: item.sha, root, paymentContractVersion: await releasePaymentContract(root),
+    attestation: attestation || null };
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  if (args.length !== 1 && !(args.length === 2 && ['--cutover', '--candidate', '--rollback'].includes(args[1]))) {
-    fail('Usage: deploy-api-guarded.cjs <protected-plan.json> [--candidate|--rollback|--cutover]');
+  if (args.length !== 1 && !(args.length === 2 && ['--cutover', '--candidate', '--rollback', '--verify-candidate', '--verify-rollback'].includes(args[1]))) {
+    fail('Usage: deploy-api-guarded.cjs <protected-plan.json> [--candidate|--rollback|--cutover|--verify-candidate|--verify-rollback]');
   }
   const planPath = path.resolve(args[0]);
   if (fs.statSync(planPath).mode & 0o077) fail('Deployment plan must be private (0600)');
@@ -638,6 +658,11 @@ async function main() {
   }
   if (plan.deferSave !== undefined && typeof plan.deferSave !== 'boolean') {
     fail('deferSave must be a boolean');
+  }
+  if (['--verify-candidate', '--verify-rollback'].includes(args[1])) {
+    const role = args[1].slice('--verify-'.length);
+    console.log(JSON.stringify({ status: 'release_verified', ...await verifyPlannedRelease(plan[role], role) }));
+    return;
   }
   if (['--candidate', '--rollback'].includes(args[1])) {
     console.log(JSON.stringify({ status: 'probe_verified', ...await startProbe(plan, args[1].slice(2)) }));
@@ -821,6 +846,7 @@ module.exports = {
   cutover,
   checkHttp,
   releasePaymentContract,
+  verifyPlannedRelease,
   linkSharedUploads,
   SHARED_UPLOADS
 };
