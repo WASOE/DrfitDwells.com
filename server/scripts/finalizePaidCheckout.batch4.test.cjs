@@ -816,3 +816,70 @@ test('flag defaults: FINALIZE_DOMAIN_SERVICE off; FINALIZE_JOB_EXECUTE off', () 
   assert.equal(featureFlags.isFinalizeJobExecuteEnabled(), false);
   assert.ok(getFinalizeLockVisibilityMs() >= 60 * 1000);
 });
+
+test('14: Stripe network failure is never a paid review', async () => {
+  const cabin = await createCabin();
+  const { session, paymentIntentId } = await seedPaidSession({ cabin });
+  const stripe = {
+    paymentIntents: {
+      retrieve: async () => {
+        throw new Error('socket hang up');
+      }
+    }
+  };
+  await assert.rejects(
+    finalizePaidCheckout({
+      checkoutId: session.checkoutId,
+      paymentIntentId,
+      source: 'frontend',
+      dependencies: { stripe }
+    }),
+    (err) =>
+      err instanceof CheckoutSessionError &&
+      err.stripeUnavailable === true &&
+      err.paymentNotCaptured === true &&
+      err.verificationErrorCode === DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED &&
+      err.needsReview === false &&
+      err.details?.permanent === false
+  );
+});
+
+test('15: missing PaymentIntent is never a paid review', async () => {
+  const cabin = await createCabin();
+  const { session, paymentIntentId } = await seedPaidSession({ cabin });
+  const stripe = createStripeStub({});
+  await assert.rejects(
+    finalizePaidCheckout({
+      checkoutId: session.checkoutId,
+      paymentIntentId,
+      source: 'frontend',
+      dependencies: { stripe }
+    }),
+    (err) =>
+      err instanceof CheckoutSessionError &&
+      err.stripeUnavailable === true &&
+      err.paymentNotCaptured === true &&
+      err.ambiguousPayment === false &&
+      err.needsReview === false &&
+      err.details?.permanent === false
+  );
+});
+
+test('16: unavailable Stripe client is never a paid review', async () => {
+  const cabin = await createCabin();
+  const { session, paymentIntentId } = await seedPaidSession({ cabin });
+  await assert.rejects(
+    finalizePaidCheckout({
+      checkoutId: session.checkoutId,
+      paymentIntentId,
+      source: 'frontend',
+      dependencies: { stripe: null }
+    }),
+    (err) =>
+      err instanceof CheckoutSessionError &&
+      err.stripeUnavailable === true &&
+      err.paymentNotCaptured === true &&
+      err.needsReview === false &&
+      err.details?.permanent === false
+  );
+});

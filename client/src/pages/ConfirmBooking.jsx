@@ -52,6 +52,7 @@ import {
   clearCheckoutRecoveryState
 } from '../utils/checkoutRecoveryStorage';
 import {
+  isAmbiguousStripeConfirmation,
   mapStatusToPanelPhase,
   shouldHidePaymentControls,
   shouldStartPollingAfterBookingCreateFailure
@@ -2863,8 +2864,7 @@ const ConfirmBooking = () => {
         }
       });
       if (stripeError) {
-        const ambiguousStatus = stripeError.payment_intent?.status;
-        if (ambiguousStatus && ['processing', 'requires_action', 'requires_capture'].includes(ambiguousStatus)) {
+        if (isAmbiguousStripeConfirmation({ error: stripeError })) {
           enterCheckoutRecovery(checkoutId, formData.email);
           return;
         }
@@ -2872,7 +2872,7 @@ const ConfirmBooking = () => {
         setSubmitLoading(false);
         return;
       }
-      if (paymentIntent && ['processing', 'requires_action', 'requires_capture'].includes(paymentIntent.status)) {
+      if (isAmbiguousStripeConfirmation({ paymentIntent })) {
         // Ambiguous confirmation: the payment may still succeed. Never invite
         // another payment; switch to the read-only recovery panel instead.
         enterCheckoutRecovery(checkoutId, formData.email);
@@ -2909,6 +2909,12 @@ const ConfirmBooking = () => {
       }
     } catch (err) {
       if (err.response?.data?.code === 'PAYMENT_PROCESSING') {
+        enterCheckoutRecovery(checkoutId, formData.email);
+        return;
+      }
+      if (!err.response && isAmbiguousStripeConfirmation({ error: err })) {
+        // Network/timeout/unknown failure after confirmation started: the
+        // original payment outcome is unresolved, so do not offer another try.
         enterCheckoutRecovery(checkoutId, formData.email);
         return;
       }

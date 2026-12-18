@@ -12,6 +12,23 @@ const api = axios.create({
 
 const isDev = import.meta.env.DEV;
 
+function checkoutIdForRequest(config) {
+  const url = config?.url || '';
+  const sessionMatch = url.match(/^\/bookings\/checkout-sessions\/([^/?]+)/);
+  if (sessionMatch) {
+    try {
+      return decodeURIComponent(sessionMatch[1]).trim();
+    } catch {
+      return '';
+    }
+  }
+  const data = config?.data;
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    return typeof data.checkoutId === 'string' ? data.checkoutId.trim() : '';
+  }
+  return '';
+}
+
 api.interceptors.request.use(
   (config) => {
     if (isDev) console.log(`API Request: ${config.method?.toUpperCase()} ${config.url}`);
@@ -27,11 +44,16 @@ api.interceptors.request.use(
         config.headers.Authorization = `Bearer ${token}`;
       }
     }
+    const method = String(config.method || 'get').toLowerCase();
     if (
       u.startsWith('/bookings/checkout-sessions/') ||
-      u.startsWith('/bookings/create-payment-intent')
+      u.startsWith('/bookings/create-payment-intent') ||
+      (u === '/bookings' && method === 'post')
     ) {
-      const recoveryToken = getStoredCheckoutRecoveryToken();
+      // The token is a capability for one checkoutId only. Never send it for a
+      // different session, and never send a stale token on a new-session call.
+      const checkoutId = checkoutIdForRequest(config);
+      const recoveryToken = checkoutId ? getStoredCheckoutRecoveryToken(checkoutId) : null;
       if (recoveryToken) {
         config.headers['X-Checkout-Recovery-Token'] = recoveryToken;
       }

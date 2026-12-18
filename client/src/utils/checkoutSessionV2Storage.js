@@ -172,11 +172,13 @@ export function clearCheckoutSessionV2Storage() {
  * B1: read the checkout recovery capability token for the API interceptor.
  * The token is kept in sessionStorage only; never placed in URLs or logged.
  */
-export function getStoredCheckoutRecoveryToken() {
+export function getStoredCheckoutRecoveryToken(expectedCheckoutId = '') {
   try {
     const raw = sessionStorage.getItem(CHECKOUT_SESSION_V2_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
+    const expected = trimString(expectedCheckoutId);
+    if (expected && trimString(parsed?.checkoutId) !== expected) return null;
     const token = trimString(parsed?.recoveryToken);
     return token || null;
   } catch {

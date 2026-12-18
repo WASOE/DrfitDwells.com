@@ -6,6 +6,7 @@ import test from 'node:test';
 import { createInventory } from './frontend-inventory.mjs';
 import { prepareRelease } from './atomic-frontend.mjs';
 import { deployAtomicProduction, contractFromVerifiedRelease, recoverAtomicProduction } from './atomic-production.mjs';
+import { scriptFromRelease, smokeProduction } from './production-smoke.mjs';
 
 function thaw(dir) {
   try { fs.chmodSync(dir, 0o755); } catch {}
@@ -22,6 +23,41 @@ function artifact(root, commit, label, contract = null) {
       frontendRelease:"${commit}"}}
   ` : label);
   return { dir, inventory: createInventory(dir, commit, 'production') };
+}
+
+/**
+ * Run the real production smoke (not a stubbed {ok:true}) against a controlled
+ * fetch that serves exactly the requested release asset and contract.
+ */
+function realSmoke(args, servedContract = args.expectedContractVersion) {
+  return smokeProduction({
+    origin: 'https://driftdwells.com',
+    token: 'token',
+    ...args,
+    fetchImpl: async (url) => {
+      const route = new URL(url).pathname;
+      if (route === '/api/health') {
+        return Response.json({ status: 'OK', database: 'connected', applicationRelease: args.expectedApiRelease });
+      }
+      if (route === '/api/bookings/config') return Response.json({ success: true });
+      if (route === '/api/bookings/checkout-capabilities') {
+        return Response.json({
+          success: true,
+          contractVersion: 2,
+          paymentContractVersion: servedContract,
+          checkoutSessionV2: true,
+          finalizeIntentPersist: true,
+          finalizeIntentRequiredForPi: true
+        });
+      }
+      if (route === '/api/ops/session') return Response.json({ success: true, data: { authenticated: true } });
+      if (route === '/api/ops/readiness/summary') return Response.json({ success: true, data: { readinessByModule: {} } });
+      return new Response(
+        `<html><script type="module" src="${args.releaseAsset}"></script></html>`,
+        { headers: { 'content-type': 'text/html' } }
+      );
+    }
+  });
 }
 
 test('candidate-only assets are checked at the origin only after the pointer switch', async t => {
@@ -81,11 +117,11 @@ test('rollback verifies and smokes the rollback release contract, not the curren
       ...(contractFromVerifiedEvidence ? { paymentContractVersion: 'checkout-payment-v2-finalize-1' } : {})
     };
   };
-  const smokeContracts = [];
-  await deployAtomicProduction({ runId: '2', commit, previousRunId: '1', previousCommit,
+  const smokeCalls = [];
+  const result = await deployAtomicProduction({ runId: '2', commit, previousRunId: '1', previousCommit,
     apiCommit: 'c'.repeat(40), releases, state, pointer, sharedAssets, stableTest, rollback: true,
     token: 'token', originIp: '127.0.0.1', key: 'pk_live_mock', download,
-    smoke: async ({ expectedContractVersion }) => { smokeContracts.push(expectedContractVersion); return { ok: true }; },
+    smoke: async args => { smokeCalls.push(args); return realSmoke(args); },
     observeTest: async () => [{ protocol: 'http:' }, { protocol: 'https:' }],
     verifyTest: async () => ({ ok: true }), verifyAssets: async () => ({ ok: true }) });
   const candidateDownload = downloads.find(item => item.requested === commit);
@@ -94,8 +130,16 @@ test('rollback verifies and smokes the rollback release contract, not the curren
   assert.equal('expectedContractVersion' in candidateDownload, false);
   assert.equal('contractFromVerifiedEvidence' in previousDownload, false);
   assert.equal('expectedContractVersion' in previousDownload, false);
-  assert.ok(smokeContracts.length > 0);
-  assert.ok(smokeContracts.every(value => value === 'checkout-payment-v2-finalize-1'));
+  const target = path.join(fs.realpathSync(releases), commit);
+  assert.equal(result.active, target);
+  assert.deepEqual(smokeCalls.map(call => call.expectedContractVersion), [
+    'checkout-payment-v2-finalize-1',
+    'checkout-payment-v2-finalize-1'
+  ]);
+  assert.deepEqual(smokeCalls.map(call => call.releaseAsset), [
+    scriptFromRelease(fs.realpathSync(previous)),
+    scriptFromRelease(target)
+  ]);
 });
 
 test('recovery contract requires one agreed compiled contract', t => {
@@ -128,25 +172,36 @@ test('failed rollback activation restores the current frontend and smokes the co
       ...(contractFromVerifiedEvidence ? { paymentContractVersion: 'checkout-payment-v2-finalize-1' } : {})
     };
   };
-  let smokeCalls = 0;
-  const smokeContracts = [];
+  const smokeCalls = [];
   await assert.rejects(deployAtomicProduction({
     runId: '2', commit, previousRunId: '1', previousCommit,
     apiCommit: 'c'.repeat(40), releases, state, pointer, sharedAssets, stableTest, rollback: true,
     token: 'token', originIp: '127.0.0.1', key: 'pk_live_mock', download,
-    smoke: async ({ expectedContractVersion }) => {
-      smokeCalls += 1;
-      smokeContracts.push(expectedContractVersion);
-      return { ok: smokeCalls !== 2 };
+    smoke: async args => {
+      smokeCalls.push(args);
+      try {
+        // Real smoke failure on the target: the API still reports the current
+        // contract while the rollback target expects its own contract.
+        return smokeCalls.length === 2
+          ? await realSmoke(args, 'checkout-payment-v2-recovery-2')
+          : await realSmoke(args);
+      } catch (err) {
+        return { ok: false, error: err.message };
+      }
     },
     observeTest: async () => [{ protocol: 'http:' }, { protocol: 'https:' }],
     verifyTest: async () => ({ ok: true }), verifyAssets: async () => ({ ok: true })
   }), /Smoke failed/);
-  assert.equal(smokeCalls, 3);
-  assert.deepEqual(smokeContracts, [
+  assert.equal(smokeCalls.length, 3);
+  assert.deepEqual(smokeCalls.map(call => call.expectedContractVersion), [
     'checkout-payment-v2-finalize-1',
     'checkout-payment-v2-finalize-1',
     'checkout-payment-v2-recovery-2'
+  ]);
+  assert.deepEqual(smokeCalls.map(call => call.releaseAsset), [
+    scriptFromRelease(fs.realpathSync(previous)),
+    scriptFromRelease(path.join(fs.realpathSync(releases), commit)),
+    scriptFromRelease(fs.realpathSync(previous))
   ]);
   assert.equal(fs.realpathSync(pointer), fs.realpathSync(previous));
 });
@@ -166,7 +221,7 @@ test('interrupted activation recovery smokes the restored release contract', asy
   fs.writeFileSync(path.join(state, 'activation.json'), JSON.stringify({
     version: 1, previous, candidate, pointer, phase: 'switched'
   }));
-  const contracts = [];
+  const calls = [];
   const recovered = await recoverAtomicProduction({
     previousCommit,
     apiCommit: 'c'.repeat(40),
@@ -174,12 +229,15 @@ test('interrupted activation recovery smokes the restored release contract', asy
     state,
     pointer,
     token: 'token',
-    smoke: async ({ expectedContractVersion }) => {
-      contracts.push(expectedContractVersion);
-      return { ok: true };
+    smoke: async args => {
+      calls.push(args);
+      return realSmoke(args);
     }
   });
   assert.equal(recovered.active, fs.realpathSync(previous));
   assert.equal(fs.realpathSync(pointer), fs.realpathSync(previous));
-  assert.deepEqual(contracts, ['checkout-payment-v2-recovery-2']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].releaseAsset, scriptFromRelease(fs.realpathSync(previous)));
+  assert.equal(calls[0].expectedContractVersion, 'checkout-payment-v2-recovery-2');
+  assert.equal(calls[0].expectedApiRelease, 'c'.repeat(40));
 });

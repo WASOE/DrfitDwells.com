@@ -121,4 +121,46 @@ describe('checkout recovery token Axios interceptor', () => {
     }
     expect(captured[0].headers['X-Checkout-Recovery-Token']).toBeUndefined();
   });
+
+  it('attaches the recovery token to POST /bookings only for the matching checkoutId', async () => {
+    writeCheckoutSessionV2Storage({
+      checkoutId: 'chk_api_finalize',
+      commercialBoundaryKey: BOUNDARY,
+      quoteSnapshotHash: 'quote_hash',
+      sessionVersion: 3,
+      canonicalPaymentIntentId: 'pi_api_finalize',
+      recoveryToken: 'recovery-token-finalize',
+      clientSecretPresent: false,
+      voucherRedemptionId: null,
+      stripeAmountCents: 15000,
+      noPaymentRequired: false
+    });
+    const captured = [];
+    const previous = api.defaults.adapter;
+    api.defaults.adapter = captureAdapter(captured);
+    try {
+      // Card finalization and voucher-only finalization share bookingAPI.create.
+      await bookingAPI.create({
+        checkoutId: 'chk_api_finalize',
+        paymentIntentId: 'pi_api_finalize',
+        cabinId: 'cabin-api-test'
+      });
+      await bookingAPI.create({
+        checkoutId: 'chk_api_finalize',
+        cabinId: 'cabin-api-test',
+        noPaymentRequired: true
+      });
+      await bookingAPI.create({
+        checkoutId: 'chk_api_other',
+        paymentIntentId: 'pi_api_finalize',
+        cabinId: 'cabin-api-test'
+      });
+    } finally {
+      api.defaults.adapter = previous;
+    }
+    expect(captured).toHaveLength(3);
+    expect(captured[0].headers['X-Checkout-Recovery-Token']).toBe('recovery-token-finalize');
+    expect(captured[1].headers['X-Checkout-Recovery-Token']).toBe('recovery-token-finalize');
+    expect(captured[2].headers['X-Checkout-Recovery-Token']).toBeUndefined();
+  });
 });

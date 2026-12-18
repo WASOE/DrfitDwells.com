@@ -423,7 +423,7 @@ function fakeIO(failure = null) {
       failure = null;
       throw Error(`failed:${name}`);
     }
-    if (name === 'start') return serial++;
+    if (name === 'start') return args[0] === 'rollback' ? 41 : serial++;
     if (name === 'currentHealthy') return false;
   };
   const io = Object.fromEntries(
@@ -470,6 +470,9 @@ for (const failure of ['start', 'verify', 'monitor', 'checkWorkers']) {
     assert.ok(restore >= 0);
     const completed = calls.slice(restore).map(call => call[0]);
     assert.deepEqual(completed.slice(0, 3), ['start', 'verify', 'checkWorkers']);
+    const restoredVerify = calls.slice(restore).find(call => call[0] === 'verify');
+    assert.equal(restoredVerify[1], 41, 'must verify the exact rollback process id');
+    assert.equal(restoredVerify[2], 'rollback', 'must verify the rollback role, not a fresh API');
     assert.equal(completed.at(-1), 'save');
     assert.ok(completed.slice(3, -1).every(name => name === 'remove'));
   });

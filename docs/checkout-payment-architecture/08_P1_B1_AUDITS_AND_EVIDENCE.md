@@ -60,14 +60,28 @@ The third review rejected release acceptance and raised eight findings. Correcti
 
 Test-count correction: the previously documented `68/68` for `production-artifact` + `production-smoke` + `atomic-production` was wrong; at `e14c2b62` it was **69/69**. After these corrections it is **70/70** (the combined release-safety run including `release-gate` is 79/79).
 
+### 2.4 Fourth independent review (2026-12-18, `b2ed217e`) — verdict: RELEASE ACCEPTANCE REJECTED
+
+Four findings remained. Status after correction: **corrected, pending independent review** (they are not marked accepted here).
+
+| # | Finding | Correction | Targeted evidence |
+|---|---|---|---|
+| 1 | Recovery token not attached to actual browser `POST /bookings` finalization (redirect recovery, voucher-only), and token identity not verified. | The Axios interceptor attaches `X-Checkout-Recovery-Token` to `POST /bookings` and only when the stored token's `checkoutId` matches the request payload. Redirect recovery uses the same client path. | Compiled-browser staging tests 6 and 7 drive the real client to `POST /bookings` and assert the header equals the preparation token and the body `checkoutId` equals the session; staging **8/8**. Voucher-only shares `bookingAPI.create`; `api.test.js` proves the token is attached for a `noPaymentRequired` payload (a full voucher-only browser flow needs a redeemable voucher fixture not present in staging). |
+| 2 | Stripe retrieval failures could establish capture or permanent paid review. | Network failure, missing PaymentIntent and unavailable Stripe client now throw non-permanent `STRIPE_RETRIEVE_FAILED` with `paymentNotCaptured`, `needsReview: false`, `permanent: false`; a missing PI is not marked ambiguous. | `finalizePaidCheckout.batch4.test.cjs` **17/17** (three new tests). |
+| 3 | Coordinated frontend/API/worker restoration and interrupted recovery were not genuinely verified. | Rollback artifact contract comes from verified staging evidence. Tests now run the real `smokeProduction` and assert the exact release asset, contract and API release per phase, plus pointer identity after success, failed activation and interrupted recovery. The API rollback probe reads the probed release's contract and the restoration test asserts the exact rollback PM2 id/role and the worker gate before save. | Release-safety **79/79**; `deploy-api-guarded.test.cjs` **63/63**. |
+| 4 | Ambiguous Stripe confirmation network failures, including errors without PaymentIntent status. | `isAmbiguousStripeConfirmation` treats processing/action/capture and errors without a definitive PI status as unresolved, while card/validation errors stay retryable. The client enters read-only recovery on those outcomes and does not render a pay-again action until the original outcome is established. | `checkoutRecoveryUx.batch9.test.jsx`, `ConfirmBooking.v2.test.jsx`, `api.test.js`, storage and handshake **91/91**. |
+
+Publication gate: the generated `staging-evidence.json` (8/8 staging tests, `sha`/`workflowRunId` bound) passes the production `assertStagingEvidence` with zero errors; `responses` is exactly `quote, finalize-intent, create-payment-intent` and lifecycle rows stay in `lifecycleResponses`.
+
 ## 3. Test evidence
 
-### 3.1 Apache/Playwright compiled-browser staging gate (6/6)
-`node scripts/release-safety/ci-staging.mjs` → **6 passed** (20.3s). `staging-evidence.json`: 24 checks all `true`, `paymentContractVersion: checkout-payment-v2-recovery-2`, no secrets/token/client-secret.
+### 3.1 Apache/Playwright compiled-browser staging gate (8/8)
+`node scripts/release-safety/ci-staging.mjs` → **8 passed**. `staging-evidence.json` is SHA/run bound, passes the production `assertStagingEvidence`, records `paymentContractVersion: checkout-payment-v2-recovery-2`, and contains no secrets/token/client-secret.
 
-Steps: (1) search/quote/capabilities/voucher/seasonal snapshot; (2) server-authoritative token bootstrap → finalize-intent → signed paid webhook → actual `POST /api/bookings` finalize → replay + recovery-auth uniformity; (3) compiled-browser server-issued identity + recovery-token header on existing-session sync; (4) compiled-browser truthful recovery panel → `confirmed` without booking id; (5) pre-B1 legacy claim + legacy paid finalize; (6) checkout navigation stays on the isolated origin.
+Steps: (1) search/quote/capabilities/voucher/seasonal snapshot; (2) server-authoritative token bootstrap → finalize-intent → signed paid webhook → actual `POST /api/bookings` finalize → replay + recovery-auth uniformity; (3) compiled-browser server-issued identity + recovery-token header on existing-session sync; (4) compiled-browser truthful recovery panel → `confirmed` without booking id; (5) pre-B1 legacy claim + legacy paid finalize; (6) compiled-browser finalization `POST /bookings` with matching recovery token; (7) compiled-browser redirect recovery finalization with matching recovery token; (8) checkout navigation stays on the isolated origin.
 
 ### 3.2 B1-specific server suites (all green)
+Counts in this subsection are the second-audit snapshot; current counts for the changed suites are in §2.3 and §2.4.
 - `checkoutQuoteAuthority.p1b1.test.cjs` — 13/13
 - `checkoutSessionRoutes.test.cjs` — 13/13
 - `checkoutRecoveryStatus.batch9.test.cjs` — 13/13

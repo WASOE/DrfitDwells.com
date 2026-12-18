@@ -100,6 +100,11 @@ function mapCheckoutSessionErrorToHttp(err) {
     if (details.expectedSessionVersion != null) {
       safeDetails.expectedSessionVersion = details.expectedSessionVersion;
     }
+    if (Array.isArray(details.mismatchedFields)) {
+      safeDetails.mismatchedFields = details.mismatchedFields
+        .filter((field) => typeof field === 'string')
+        .slice(0, 20);
+    }
   }
   // Always surface checkoutId when the server already minted a session for this attempt.
   if (!safeDetails.checkoutId && err?.details?.checkoutId) {

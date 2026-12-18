@@ -4,6 +4,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/react';
 import {
+  isAmbiguousStripeConfirmation,
   shouldEnterRecoveryAfterPayment,
   mapStatusToPanelPhase,
   shouldHidePaymentControls,
@@ -56,6 +57,15 @@ describe('checkout recovery flow helpers', () => {
         paymentMayHaveSucceeded: true
       })
     ).toBe(true);
+  });
+
+  it('14b) ambiguous Stripe confirmation never offers another payment', () => {
+    expect(isAmbiguousStripeConfirmation({ paymentIntent: { status: 'processing' } })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: { payment_intent: { status: 'requires_action' } } })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: { type: 'network_error' } })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: new Error('socket hang up') })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: { type: 'card_error' } })).toBe(false);
+    expect(isAmbiguousStripeConfirmation({ paymentIntent: { status: 'requires_payment_method' } })).toBe(false);
   });
 
   it('16) finalizing maps to confirming phase', () => {

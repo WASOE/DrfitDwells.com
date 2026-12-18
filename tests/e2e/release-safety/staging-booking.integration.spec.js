@@ -42,6 +42,9 @@ const evidence = {
 };
 
 test.describe.configure({ mode: 'serial' });
+// Service workers bypass page.route(); the compiled-browser tests must intercept
+// Stripe.js deterministically, so block them for this staging spec.
+test.use({ serviceWorkers: 'block' });
 
 function writeEvidence() {
   const serialized = JSON.stringify(evidence, null, 2);
@@ -207,30 +210,43 @@ function stripeJsStubSource() {
           elements: function () {
             return {
               create: function () {
-                return {
+                var handlers = {};
+                var element = {
                   mount: function (el) {
                     if (el) {
                       el.innerHTML = '<div data-testid="staging-payment-element">Staging payment element</div>';
                     }
+                    setTimeout(function () {
+                      (handlers.ready || []).forEach(function (handler) { handler(); });
+                    }, 0);
                     return Promise.resolve();
                   },
                   destroy: function () {},
-                  on: function () {},
+                  on: function (event, handler) {
+                    handlers[event] = handlers[event] || [];
+                    handlers[event].push(handler);
+                  },
                   update: function () {},
                   blur: function () {}
                 };
+                this.__element = element;
+                return element;
               },
-              getElement: function () { return null; },
+              getElement: function () { return this.__element || null; },
               update: function () {},
               submit: function () { return Promise.resolve({}); },
               fetchUpdates: function () { return Promise.resolve(); }
             };
           },
           confirmPayment: function () {
+            if (window.__stagingPaymentResult) {
+              return Promise.resolve({ paymentIntent: window.__stagingPaymentResult });
+            }
             return Promise.resolve({ error: { message: 'Staging payment element is simulated; no card is charged.' } });
           },
           confirmCardPayment: function () { return Promise.resolve({ error: { message: 'simulated' } }); },
-          createPaymentMethod: function () { return Promise.resolve({ error: { message: 'simulated' } }); }
+          createPaymentMethod: function () { return Promise.resolve({ error: { message: 'simulated' } }); },
+          createToken: function () { return Promise.resolve({}); }
         };
       }
       window.Stripe = createStripe;
@@ -813,6 +829,150 @@ test('pre-B1 session compatibility claim and legacy paid finalization through Ap
     legacyPaidFinalizeThroughPost: true
   };
   evidence.steps.push({ step: 'legacy-session-compatibility', ok: true });
+  writeEvidence();
+});
+
+test('compiled browser finalization posts the matching recovery token', async ({ page }) => {
+  const base = stagingBase();
+  const dates = stagingDates(60);
+  await page.goto(`${base}/stays/ci-staging-cabin/confirm?checkIn=${dates.checkIn}&checkOut=${dates.checkOut}&adults=2&children=0`);
+  await expect(page.locator('#confirm-first-name')).toBeVisible();
+  await page.fill('#confirm-first-name', 'CI');
+  await page.fill('#confirm-last-name', 'Finalize');
+  await page.fill('#confirm-email', 'browser-finalize@example.com');
+  await page.fill('#confirm-phone', '+359888000001');
+  await page.check('#confirm-agreed-to-terms');
+  await page.check('#confirm-agreed-to-activity-risk');
+
+  const prepResponsePromise = page.waitForResponse(
+    (res) => res.url().includes('/api/bookings/create-payment-intent') && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Continue to secure payment' }).click();
+  const prepResponse = await prepResponsePromise;
+  expect(prepResponse.status()).toBe(200);
+  const prepBody = await prepResponse.json();
+  expect(prepBody.recoveryToken).toEqual(expect.any(String));
+  expect(prepBody.canonicalPaymentIntentId).toEqual(expect.any(String));
+
+  await page.evaluate((id) => {
+    window.__stagingPaymentResult = { id, status: 'succeeded' };
+  }, prepBody.canonicalPaymentIntentId);
+
+  const finalizeRequests = [];
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/bookings') {
+      finalizeRequests.push({ headers: req.headers(), postData: req.postData() || '' });
+    }
+  });
+  const finalizeRequestPromise = page.waitForRequest(
+    (req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/bookings'
+  );
+  const payButton = page.getByRole('button', { name: /confirm and pay/i });
+  await expect(payButton).toBeEnabled({ timeout: 15000 });
+  await payButton.click();
+  await finalizeRequestPromise;
+  expect(finalizeRequests).toHaveLength(1);
+  expect(finalizeRequests[0].headers['x-checkout-recovery-token']).toBe(prepBody.recoveryToken);
+  expect(JSON.parse(finalizeRequests[0].postData).checkoutId).toBe(prepBody.checkoutId);
+  evidence.checks = {
+    ...evidence.checks,
+    compiledBrowserFinalizeTokenHeader: true,
+    compiledBrowserFinalizeTokenMatchesCheckoutId: true
+  };
+  writeEvidence();
+});
+
+test('compiled browser redirect recovery finalizes with the matching recovery token', async ({ page }) => {
+  const base = stagingBase();
+  const request = makeRequest(page, base);
+  const dates = stagingDates(55);
+  const { cabinId } = await fetchAvailableCabin(request, dates);
+  const quoteBody = { cabinId, checkIn: dates.checkIn, checkOut: dates.checkOut, adults: 2, children: 0 };
+  const prep = await request('POST', '/api/bookings/create-payment-intent', {
+    ...quoteBody,
+    ...guestPayload(undefined, dates)
+  });
+  expect(prep.status).toBe(200, JSON.stringify(prep.body));
+  const { checkoutId, recoveryToken, canonicalPaymentIntentId, quoteSnapshotHash, sessionVersion } = prep.body;
+  const confirmedPi = await stripeControl(`/__staging/payment_intents/${encodeURIComponent(canonicalPaymentIntentId)}/confirm`, {
+    method: 'POST',
+    body: {}
+  });
+  expect(confirmedPi.status).toBe('succeeded');
+
+  await page.goto(`${base}/checkout`);
+  await page.evaluate((state) => {
+    sessionStorage.setItem('confirm-booking-checkout-session-v2', JSON.stringify({
+      checkoutId: state.checkoutId,
+      commercialBoundaryKey: state.boundary,
+      quoteSnapshotHash: state.quoteSnapshotHash,
+      sessionVersion: state.sessionVersion,
+      canonicalPaymentIntentId: state.canonicalPaymentIntentId,
+      recoveryToken: state.recoveryToken,
+      clientSecretPresent: false,
+      voucherRedemptionId: null,
+      stripeAmountCents: 30000,
+      noPaymentRequired: false,
+      updatedAt: new Date().toISOString()
+    }));
+    sessionStorage.setItem('confirm-booking-pending', JSON.stringify({
+      flowVersion: 'v2',
+      checkoutId: state.checkoutId,
+      canonicalPaymentIntentId: state.canonicalPaymentIntentId,
+      formData: {
+        firstName: 'CI',
+        lastName: 'Redirect',
+        email: 'redirect-gate@example.com',
+        phone: '+359888000001',
+        agreedToTerms: true,
+        agreedToActivityRisk: true,
+        specialRequests: ''
+      },
+      checkIn: state.checkIn,
+      checkOut: state.checkOut,
+      adults: 2,
+      children: 0,
+      experiences: [],
+      bookingEntityType: 'cabin',
+      bookingEntityId: state.cabinId,
+      legalCancellationPolicy: null,
+      noPaymentRequired: false
+    }));
+  }, {
+    checkoutId,
+    recoveryToken,
+    canonicalPaymentIntentId,
+    quoteSnapshotHash,
+    sessionVersion,
+    cabinId,
+    checkIn: dates.checkIn,
+    checkOut: dates.checkOut,
+    boundary: `v1|cabin|${cabinId}|${dates.checkIn}|${dates.checkOut}`
+  });
+
+  const finalizeRequestPromise = page.waitForRequest(
+    (req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/bookings'
+  );
+  const finalizeResponsePromise = page.waitForResponse(
+    (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/bookings'
+  );
+  await page.goto(
+    `${base}/stays/ci-staging-cabin/confirm?payment_intent=${encodeURIComponent(canonicalPaymentIntentId)}` +
+      `&payment_intent_client_secret=pi_redirect_placeholder_secret` +
+      `&redirect_status=succeeded&checkIn=${dates.checkIn}&checkOut=${dates.checkOut}&adults=2&children=0`
+  );
+  const finalizeRequest = await finalizeRequestPromise;
+  expect(finalizeRequest.headers()['x-checkout-recovery-token']).toBe(recoveryToken);
+  expect(JSON.parse(finalizeRequest.postData()).checkoutId).toBe(checkoutId);
+  const finalizeResponse = await finalizeResponsePromise;
+  const finalizeBody = await finalizeResponse.json().catch(() => ({}));
+  // The recovery POST must be authorized; a 409 here is the domain's paid-review
+  // outcome for the staging fixture, never a 404/401 authorization failure.
+  expect([201, 409]).toContain(finalizeResponse.status());
+  if (finalizeResponse.status() === 409) {
+    expect(finalizeBody.requiresManualReview).toBe(true);
+  }
+  evidence.checks = { ...evidence.checks, compiledBrowserRedirectFinalizeToken: true };
   writeEvidence();
 });
 
