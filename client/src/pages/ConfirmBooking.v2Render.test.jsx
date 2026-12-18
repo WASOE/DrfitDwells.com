@@ -144,7 +144,7 @@ beforeEach(() => {
   bookingAPI.persistFinalizeIntent.mockResolvedValue({
     data: { success: true, finalizeIntentHash: 'finalize-hash', sessionVersion: 2 }
   });
-  polling.confirmPayment.mockResolvedValue({ error: { message: 'Payment was not completed.' } });
+  polling.confirmPayment.mockResolvedValue({ error: { type: 'card_error', message: 'Payment was not completed.' } });
 });
 afterEach(() => cleanup());
 
