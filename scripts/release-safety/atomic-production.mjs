@@ -4,7 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activatePreparedRelease, prepareRelease, recoverActivation } from './atomic-frontend.mjs';
+import { activatePreparedRelease, prepareRelease, recoverActivation, verifyPreparedRelease } from './atomic-frontend.mjs';
 import { downloadProductionArtifact } from './production-artifact-verify.mjs';
 import { assessPaymentContractBundle } from '../lib/verifyPaymentContractBundle.mjs';
 import { verifySymlinkProductionAssets } from './production-assets.mjs';
@@ -25,7 +25,7 @@ export function contractFromVerifiedRelease(directory) {
   return version;
 }
 
-export function stageAtomicProduction({ runId, commit, releases = `${BASE}/releases`, state = `${BASE}/state`, sharedAssets = `${BASE}/shared-assets`, stableTest = `${BASE}/stable-test/root`, key, contractFromVerifiedEvidence = false, download = downloadProductionArtifact }) {
+export function stageAtomicProduction({ runId, commit, releases = `${BASE}/releases`, state = `${BASE}/state`, sharedAssets = `${BASE}/shared-assets`, stableTest = `${BASE}/stable-test/root`, key, contractFromVerifiedEvidence = false, allowVerifiedExisting = false, download = downloadProductionArtifact }) {
   if (!/^[a-f0-9]{40}$/.test(commit || '') || !key?.trim()) throw new Error('A full commit SHA and VITE_STRIPE_PUBLISHABLE_KEY are required');
   if (fs.existsSync(path.join(state, 'activation.json'))) throw new Error('Interrupted activation requires recovery before staging');
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-atomic-stage-'));
@@ -33,7 +33,17 @@ export function stageAtomicProduction({ runId, commit, releases = `${BASE}/relea
     const verified = download({ runId, commit, destination: path.join(temporary, 'candidate'), key,
       ...(contractFromVerifiedEvidence ? { contractFromVerifiedEvidence: true } : {}) });
     if (verified?.ok !== true || verified.inventory?.commit !== commit) throw new Error('Artifact provenance verification failed');
-    const release = prepareRelease({ source: path.join(temporary, 'candidate'), inventory: verified.inventory, releases, sharedAssets, stableTest });
+    const existing = path.join(fs.realpathSync(releases), commit);
+    let release;
+    if (allowVerifiedExisting && fs.existsSync(existing)) {
+      if (!fs.lstatSync(existing).isDirectory() || fs.realpathSync(existing) !== existing) {
+        throw new Error('Existing release is not an isolated directory');
+      }
+      verifyPreparedRelease({ release: existing, inventory: verified.inventory, sharedAssets, stableTest });
+      release = existing;
+    } else {
+      release = prepareRelease({ source: path.join(temporary, 'candidate'), inventory: verified.inventory, releases, sharedAssets, stableTest });
+    }
     return { release, commit, workflowRunId: verified.workflowRunId, artifactDigest: verified.artifactDigest };
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
 }

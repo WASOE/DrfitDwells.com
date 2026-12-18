@@ -70,7 +70,7 @@ test('coordinated staging requires the artifact contract from verified release e
     fs.chmodSync(path.join(root, dir), 0o755);
   }
   let observed;
-  const staged = stageAtomicProduction({
+  const options = {
     runId: '2', commit, key: 'pk_test_fixture', contractFromVerifiedEvidence: true,
     releases: path.join(root, 'releases'), state: path.join(root, 'state'),
     sharedAssets: path.join(root, 'shared-assets'), stableTest: path.join(root, 'stable-test'),
@@ -79,9 +79,15 @@ test('coordinated staging requires the artifact contract from verified release e
       fs.cpSync(source.dir, options.destination, { recursive: true });
       return { ok: true, inventory: source.inventory, workflowRunId: '2', artifactDigest: 'digest' };
     }
-  });
+  };
+  const staged = stageAtomicProduction(options);
   assert.equal(observed.contractFromVerifiedEvidence, true);
   assert.equal(contractFromVerifiedRelease(staged.release), 'checkout-payment-v2-finalize-1');
+  const repeated = stageAtomicProduction({ ...options, allowVerifiedExisting: true });
+  assert.equal(repeated.release, staged.release);
+  fs.chmodSync(path.join(staged.release, 'index.html'), 0o644);
+  fs.writeFileSync(path.join(staged.release, 'index.html'), 'tampered');
+  assert.throws(() => stageAtomicProduction({ ...options, allowVerifiedExisting: true }), /Prepared release mismatch/);
 });
 
 test('candidate-only assets are checked at the origin only after the pointer switch', async t => {

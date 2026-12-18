@@ -168,6 +168,7 @@ function makeDefaultIO(config, journalDir) {
       runId: frontend.target.runId, commit: frontend.target.commit,
       key: process.env.VITE_STRIPE_PUBLISHABLE_KEY,
       contractFromVerifiedEvidence: true,
+      allowVerifiedExisting: true,
       releases: frontend.releases, state: frontend.state,
       sharedAssets: frontend.sharedAssets, stableTest: frontend.stableTest
     }).release,
