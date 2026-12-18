@@ -27,6 +27,15 @@ function save(file, value) {
   fs.renameSync(tmp, file);
 }
 
+function lockState(journalDir) {
+  if (!journalDir || !fs.lstatSync(journalDir).isDirectory() || (fs.statSync(journalDir).mode & 0o077)) {
+    throw new Error('A private (0700) coordinator state directory is required');
+  }
+  const lock = path.join(journalDir, 'coordinator.lock');
+  fs.mkdirSync(lock, { mode: 0o700 }); // exclusive; an interrupted lock needs operator inspection
+  return () => fs.rmdirSync(lock);
+}
+
 function run(script, args) {
   return JSON.parse(execFileSync(process.execPath, [script, ...args], {
     encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
@@ -211,7 +220,7 @@ function makeDefaultIO(config, journalDir) {
   };
 }
 
-export async function coordinatedRollback(config, { io, journalDir } = {}) {
+async function rollbackCore(config, { io, journalDir } = {}) {
   validate(config);
   if (!journalDir || !fs.lstatSync(journalDir).isDirectory() || (fs.statSync(journalDir).mode & 0o077)) {
     throw new Error('A private (0700) coordinator state directory is required');
@@ -245,13 +254,13 @@ export async function coordinatedRollback(config, { io, journalDir } = {}) {
   } catch (error) {
     // Keep the journal until all three release identities are observed on the
     // original pair. Never declare restoration based on a command's exit code.
-    try { await recoverCoordinatedRollback(config, { io: actions, journalDir }); }
+    try { await recoverCore(config, { io: actions, journalDir }); }
     catch (restoreError) { throw new AggregateError([error, restoreError], 'Coordinated rollback restoration incomplete; journal retained'); }
     throw error;
   }
 }
 
-export async function recoverCoordinatedRollback(config, { io, journalDir } = {}) {
+async function recoverCore(config, { io, journalDir } = {}) {
   validate(config);
   if (!journalDir || !fs.lstatSync(journalDir).isDirectory() || (fs.statSync(journalDir).mode & 0o077)) {
     throw new Error('A private (0700) coordinator state directory is required');
@@ -280,6 +289,18 @@ export async function recoverCoordinatedRollback(config, { io, journalDir } = {}
   assertPair(config, await actions.observeApi(), config.frontend.current.commit, root, actions.observeWorkers);
   fs.unlinkSync(journal);
   return { ok: true, restored: true };
+}
+
+export async function coordinatedRollback(config, options = {}) {
+  const unlock = lockState(options.journalDir);
+  try { return await rollbackCore(config, options); }
+  finally { unlock(); }
+}
+
+export async function recoverCoordinatedRollback(config, options = {}) {
+  const unlock = lockState(options.journalDir);
+  try { return await recoverCore(config, options); }
+  finally { unlock(); }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

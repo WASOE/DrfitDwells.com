@@ -174,3 +174,18 @@ test('refuses frontend/API mismatch before starting any cutover', async t => {
   await assert.rejects(coordinatedRollback(f.config, f), /Observed frontend pointer/);
   assert.equal(f.calls.some(call => call[0] === 'forward'), false);
 });
+
+test('a concurrent recovery cannot race the coordinated cutover', async t => {
+  const f = fixture(t);
+  let releaseForward;
+  f.io.forward = async () => {
+    await new Promise(resolve => { releaseForward = resolve; });
+    f.live.api = { sha: target, root: f.next, contract: contractTarget };
+  };
+  const operation = coordinatedRollback(f.config, f);
+  while (!releaseForward) await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(recoverCoordinatedRollback(f.config, f), { code: 'EEXIST' });
+  releaseForward();
+  await operation;
+  assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinator.lock')), false);
+});
