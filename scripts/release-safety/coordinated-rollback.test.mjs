@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { coordinatedRollback, recoverCoordinatedRollback, workerPlanningTopology } from './coordinated-rollback.mjs';
+import { coordinatedRollback, recoverCoordinatedRollback, workerPlanningTopology, protectedPlanDigest, assertReversePlan } from './coordinated-rollback.mjs';
 
 const old = 'a'.repeat(40);
 const target = 'b'.repeat(40);
@@ -35,18 +35,24 @@ function fixture(t) {
   const next = path.join(apiRoot, 'next');
   const restored = path.join(apiRoot, 'restored-prior');
   for (const dir of [prior, next, restored]) fs.mkdirSync(dir, { recursive: true });
+  const manifests = ['prior', 'next', 'restored'].map(name => {
+    const file = path.join(root, `${name}.manifest.json`);
+    fs.writeFileSync(file, JSON.stringify({ name }));
+    return file;
+  });
+  const [priorManifest, nextManifest, restoredManifest] = manifests;
   const planPath = path.join(journalDir, 'forward.json');
   fs.writeFileSync(planPath, JSON.stringify({
-    current: { id: 31, sha: old, root: prior, manifest: 'prior.manifest.json' },
-    candidate: { id: 40, sha: target, root: next, manifest: 'next.manifest.json' },
-    rollback: { id: 41, sha: old, root: prior, manifest: 'prior.manifest.json' }
+    current: { id: 31, sha: old, root: prior, manifest: priorManifest },
+    candidate: { id: 40, sha: target, root: next, manifest: nextManifest },
+    rollback: { id: 41, sha: old, root: prior, manifest: priorManifest }
   }), { mode: 0o600 });
   const config = {
     api: {
-      current: { sha: old, root: prior, manifest: 'prior.manifest.json' },
-      target: { sha: target, root: next, manifest: 'next.manifest.json' },
-      restoreCandidate: { sha: old, root: restored, manifest: 'restored.manifest.json' },
-      restoreRollback: { sha: target, root: next, manifest: 'next.manifest.json' },
+      current: { sha: old, root: prior, manifest: priorManifest },
+      target: { sha: target, root: next, manifest: nextManifest },
+      restoreCandidate: { sha: old, root: restored, manifest: restoredManifest },
+      restoreRollback: { sha: target, root: next, manifest: nextManifest },
       forwardPlan: planPath
     },
     frontend: {
@@ -99,6 +105,11 @@ function fixture(t) {
     }
   };
   return { config, io, live, calls, journalDir, pointer, prior, next, restored };
+}
+
+function pending(f, phase) {
+  return JSON.stringify({ version: 2, phase, currentApi: old, targetApi: target,
+    planDigest: protectedPlanDigest(f.config) });
 }
 
 test('cutover observes actual API, worker and frontend releases in order', async t => {
@@ -167,7 +178,7 @@ test('interrupted rollback restores independently observed target API and worker
   fs.unlinkSync(f.pointer);
   fs.symlinkSync(path.join(f.config.frontend.releases, target), f.pointer);
   fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
-    JSON.stringify({ version: 1, phase: 'workers', currentApi: old, targetApi: target }), { mode: 0o600 });
+    pending(f, 'workers'), { mode: 0o600 });
   const result = await recoverCoordinatedRollback(f.config, f);
   assert.equal(result.restored, true);
   assert.deepEqual(f.calls.filter(call => ['restore', 'sync', 'restoreFrontend'].includes(call[0])), [
@@ -219,7 +230,7 @@ test('recovery resumes when the separate restored candidate API is already live'
   fs.unlinkSync(f.pointer);
   fs.symlinkSync(path.join(f.config.frontend.releases, target), f.pointer);
   fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
-    JSON.stringify({ version: 1, phase: 'workers', currentApi: old, targetApi: target }), { mode: 0o600 });
+    pending(f, 'workers'), { mode: 0o600 });
   const recovered = await recoverCoordinatedRollback(f.config, f);
   assert.equal(recovered.restored, true);
   assert.equal(f.calls.some(call => call[0] === 'restore'), false);
@@ -233,7 +244,7 @@ test('a same-contract but wrong API SHA never clears the restoration journal', a
   const f = fixture(t);
   f.live.api = { id: 55, sha: 'c'.repeat(40), root: f.restored, contract: contractOld };
   fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
-    JSON.stringify({ version: 1, phase: 'api', currentApi: old, targetApi: target }), { mode: 0o600 });
+    pending(f, 'api'), { mode: 0o600 });
   await assert.rejects(recoverCoordinatedRollback(f.config, f), /Observed API is not the expected release/);
   assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinated-rollback.json')), true);
 });
@@ -243,7 +254,7 @@ test('a wrong worker release or frontend SHA retains the journal despite the cor
   f.live.api = { id: 55, sha: old, root: f.restored, contract: contractOld };
   f.live.workers = f.next;
   fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
-    JSON.stringify({ version: 1, phase: 'workers', currentApi: old, targetApi: target }), { mode: 0o600 });
+    pending(f, 'workers'), { mode: 0o600 });
   f.io.sync = async () => {};
   await assert.rejects(recoverCoordinatedRollback(f.config, f), /Expected values to be strictly equal/);
   assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinated-rollback.json')), true);
@@ -253,6 +264,38 @@ test('a wrong worker release or frontend SHA retains the journal despite the cor
   f.io.restoreFrontend = async () => {};
   await assert.rejects(recoverCoordinatedRollback(f.config, f), /Observed frontend pointer/);
   assert.equal(fs.existsSync(path.join(f.journalDir, 'coordinated-rollback.json')), true);
+});
+
+test('recovery rejects protected frontend, worker, manifest and forward-plan drift before restoration', async t => {
+  for (const mutate of [
+    f => { f.config.frontend.target.commit = 'c'.repeat(40); },
+    f => { f.config.frontend.target.runId = 'changed'; },
+    f => { f.config.workers.targetRoot = f.prior; },
+    f => { fs.appendFileSync(f.config.api.restoreCandidate.manifest, ' '); },
+    f => { fs.appendFileSync(f.config.api.forwardPlan, ' '); }
+  ]) {
+    const f = fixture(t);
+    fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
+      pending(f, 'api'), { mode: 0o600 });
+    mutate(f);
+    await assert.rejects(recoverCoordinatedRollback(f.config, f),
+      /journal does not match|Forward guarded API plan/);
+    assert.equal(f.calls.some(call => call[0] === 'restore'), false);
+  }
+});
+
+test('reverse plan rejects added guard options and substituted release identities', t => {
+  const f = fixture(t);
+  const base = {
+    current: { ...f.config.api.target, id: 45 },
+    candidate: { ...f.config.api.restoreCandidate, id: null },
+    rollback: { ...f.config.api.restoreRollback, id: null },
+    deferSave: false
+  };
+  assert.doesNotThrow(() => assertReversePlan(base, f.config));
+  assert.throws(() => assertReversePlan({ ...base, enableRebookOnCutover: true }, f.config), /Reverse API plan changed/);
+  assert.throws(() => assertReversePlan({ ...base, candidate: { ...base.candidate, root: f.prior } }, f.config),
+    /Reverse API plan changed/);
 });
 
 test('only guard-preflight-identified loopback probes are excluded for the one-API worker planner', t => {

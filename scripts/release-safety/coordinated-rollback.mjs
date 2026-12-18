@@ -4,6 +4,7 @@
 // recoverable transaction. Nothing here changes payment configuration.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -161,6 +162,29 @@ function validate(config) {
   }
 }
 
+export function protectedPlanDigest(config) {
+  const file = name => ({
+    path: path.resolve(name),
+    digest: crypto.createHash('sha256').update(fs.readFileSync(name)).digest('hex')
+  });
+  const roles = Object.fromEntries(['current', 'target', 'restoreCandidate', 'restoreRollback'].map(role => [
+    role, { sha: config.api[role].sha, root: fs.realpathSync(config.api[role].root),
+      manifest: file(config.api[role].manifest) }
+  ]));
+  const protectedPlan = {
+    config, api: roles, forwardPlan: file(config.api.forwardPlan),
+    frontend: {
+      current: config.frontend.current, target: config.frontend.target,
+      releases: config.frontend.releases, state: config.frontend.state,
+      pointer: config.frontend.pointer, sharedAssets: config.frontend.sharedAssets,
+      stableTest: config.frontend.stableTest
+    },
+    workers: Object.fromEntries(['currentRoot', 'targetRoot', 'restoreRoot']
+      .map(key => [key, fs.realpathSync(config.workers[key])]))
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(protectedPlan)).digest('hex');
+}
+
 function reversePlan(config, currentId) {
   return {
     current: { ...config.api.target, id: currentId },
@@ -168,6 +192,28 @@ function reversePlan(config, currentId) {
     rollback: { ...config.api.restoreRollback, id: null },
     deferSave: false
   };
+}
+
+export function assertReversePlan(plan, config) {
+  const expected = reversePlan(config, plan.current?.id);
+  const ids = ['candidate', 'rollback'].map(role => plan[role]?.id);
+  for (const [index, role] of ['candidate', 'rollback'].entries()) expected[role].id = ids[index];
+  if (!Number.isSafeInteger(plan.current?.id) ||
+      ids.some(id => id != null && !Number.isSafeInteger(id)) ||
+      JSON.stringify(plan) !== JSON.stringify(expected)) {
+    throw new Error('Reverse API plan changed');
+  }
+}
+
+function verifiedProbe(app, role, release) {
+  if (!app || app.pm2_env?.status !== 'online' ||
+      app.pm2_env?.pm_exec_path !== path.join(fs.realpathSync(release.root), 'server/server.js') ||
+      app.pm2_env?.pm_cwd !== path.join(fs.realpathSync(release.root), 'server') ||
+      app.pm2_env?.APP_RELEASE !== release.sha || Number(app.pm2_env?.PORT) !== (role === 'candidate' ? 5001 : 5002) ||
+      !Number.isSafeInteger(app.pm2_env?.pm_id) || !Number.isSafeInteger(app.pid) || app.pid <= 0 ||
+      fs.realpathSync(`/proc/${app.pid}/cwd`) !== app.pm2_env.pm_cwd ||
+      !fs.readFileSync(`/proc/${app.pid}/cmdline`, 'utf8').split('\0').includes(app.pm2_env.pm_exec_path)) return false;
+  return true;
 }
 
 function makeDefaultIO(config, journalDir) {
@@ -196,8 +242,14 @@ function makeDefaultIO(config, journalDir) {
     }).release,
     forwardPreflight: () => run(GUARD, [config.api.forwardPlan]),
     verifyReverse: initialId => {
-      if (fs.existsSync(validationPath)) throw new Error('Reverse release validation already exists');
-      save(validationPath, reversePlan(config, initialId));
+      if (fs.existsSync(validationPath)) {
+        if (fs.statSync(validationPath).mode & 0o077) throw new Error('Reverse release validation is not private');
+        const existing = JSON.parse(fs.readFileSync(validationPath, 'utf8'));
+        assertReversePlan(existing, config);
+        if (existing.current.id !== initialId || existing.candidate.id != null || existing.rollback.id != null) {
+          throw new Error('Reverse release validation identity drifted');
+        }
+      } else save(validationPath, reversePlan(config, initialId));
       const candidate = run(GUARD, [validationPath, '--verify-candidate']);
       const rollback = run(GUARD, [validationPath, '--verify-rollback']);
       return { candidate, rollback };
@@ -211,25 +263,33 @@ function makeDefaultIO(config, journalDir) {
       assertApi(active, config.api.target);
       if (!fs.existsSync(planPath)) save(planPath, reversePlan(config, active.id));
       const plan = JSON.parse(fs.readFileSync(planPath));
-      if (fs.statSync(planPath).mode & 0o077 ||
-          plan.current.id !== active.id ||
-          plan.current.sha !== config.api.target.sha ||
-          plan.candidate.sha !== config.api.restoreCandidate.sha ||
-          plan.rollback.sha !== config.api.restoreRollback.sha ||
-          fs.realpathSync(plan.candidate.root) !== fs.realpathSync(config.api.restoreCandidate.root) ||
-          fs.realpathSync(plan.rollback.root) !== fs.realpathSync(config.api.restoreRollback.root)) {
-        throw new Error('Reverse API plan changed or active process identity drifted');
+      if (fs.statSync(planPath).mode & 0o077) throw new Error('Reverse API plan is not private');
+      assertReversePlan(plan, config);
+      // The listener and HTTP attestation above establish the new active PM2
+      // identity even if a failed guarded cutover recreated the target API.
+      if (plan.current.id !== active.id) {
+        plan.current.id = active.id;
+        // Guard rollback can delete the old probes. Re-observe rather than
+        // trusting persisted IDs; the guard will revalidate the whole topology.
+        plan.candidate.id = null;
+        plan.rollback.id = null;
+        save(planPath, plan);
       }
       for (const role of ['candidate', 'rollback']) {
-        if (plan[role].id == null) {
+        const matches = apps().filter(app => {
+          try { return verifiedProbe(app, role, config.api[role === 'candidate' ? 'restoreCandidate' : 'restoreRollback']); }
+          catch { return false; }
+        });
+        if (matches.length > 1) throw new Error(`Reverse ${role} probe identity is ambiguous`);
+        if (plan[role].id == null && matches.length === 1) {
+          plan[role].id = matches[0].pm2_env.pm_id;
+          save(planPath, plan);
+        } else if (plan[role].id == null) {
           const probe = run(GUARD, [planPath, `--${role}`]);
           plan[role].id = probe.id;
           save(planPath, plan);
-        } else {
-          const matching = apps().filter(app => app.pm2_env?.pm_id === plan[role].id &&
-            app.pm2_env?.status === 'online' && app.pm2_env?.APP_RELEASE === plan[role].sha &&
-            app.pm2_env?.pm_cwd === path.join(fs.realpathSync(plan[role].root), 'server'));
-          if (matching.length !== 1) throw new Error(`Reverse ${role} probe identity drifted`);
+        } else if (matches.length !== 1 || matches[0].pm2_env.pm_id !== plan[role].id) {
+          throw new Error(`Reverse ${role} probe identity drifted`);
         }
       }
       run(GUARD, [planPath]); // read-only guarded preflight
@@ -286,7 +346,8 @@ async function rollbackCore(config, { io, journalDir } = {}) {
       reverse.rollback.paymentContractVersion !== targetContract) {
     throw new Error('Reverse candidate/rollback guard compatibility is not established');
   }
-  save(journal, { version: 1, phase: 'prepared', currentApi: initial.sha, targetApi: config.api.target.sha });
+  const planDigest = protectedPlanDigest(config);
+  save(journal, { version: 2, phase: 'prepared', currentApi: initial.sha, targetApi: config.api.target.sha, planDigest });
   try {
     await actions.forward();
     const target = await actions.observeApi();
@@ -294,10 +355,10 @@ async function rollbackCore(config, { io, journalDir } = {}) {
     if (target.contract !== targetContract) {
       throw new Error('Observed target API contract differs from the verified target frontend contract');
     }
-    save(journal, { version: 1, phase: 'api', currentApi: initial.sha, targetApi: target.sha });
+    save(journal, { version: 2, phase: 'api', currentApi: initial.sha, targetApi: target.sha, planDigest });
     await actions.sync(target.sha, config.workers.targetRoot);
     actions.observeWorkers(target.sha, config.workers.targetRoot);
-    save(journal, { version: 1, phase: 'workers', currentApi: initial.sha, targetApi: target.sha });
+    save(journal, { version: 2, phase: 'workers', currentApi: initial.sha, targetApi: target.sha, planDigest });
     await actions.activateFrontend();
     assertPair(config, await actions.observeApi(), config.api.target, config.frontend.target.commit,
       config.workers.targetRoot, actions.observeWorkers);
@@ -330,8 +391,9 @@ async function recoverCore(config, { io, journalDir } = {}) {
     return { ok: true, restored: true, alreadyRestored: true };
   }
   const pending = JSON.parse(fs.readFileSync(journal, 'utf8'));
-  if (pending.version !== 1 || !['prepared', 'api', 'workers'].includes(pending.phase) ||
-      pending.currentApi !== config.api.current.sha || pending.targetApi !== config.api.target.sha) {
+  if (pending.version !== 2 || !['prepared', 'api', 'workers'].includes(pending.phase) ||
+      pending.currentApi !== config.api.current.sha || pending.targetApi !== config.api.target.sha ||
+      pending.planDigest !== protectedPlanDigest(config)) {
     throw new Error('Coordinated rollback journal does not match the protected release plan');
   }
   const observed = await actions.observeApi();

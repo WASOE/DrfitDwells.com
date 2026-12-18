@@ -8,7 +8,7 @@ import test from 'node:test';
 import { createInventory } from './frontend-inventory.mjs';
 import { activatePreparedRelease, prepareRelease } from './atomic-frontend.mjs';
 import { contractFromVerifiedRelease } from './atomic-production.mjs';
-import { coordinatedRollback, recoverCoordinatedRollback, workerPlanningTopology } from './coordinated-rollback.mjs';
+import { coordinatedRollback, recoverCoordinatedRollback, workerPlanningTopology, protectedPlanDigest } from './coordinated-rollback.mjs';
 
 const require = createRequire(import.meta.url);
 const { cutover, verifyPlannedRelease, validateTopology } = require('../../ops/driftdwells-production/deploy-api-guarded.cjs');
@@ -141,6 +141,7 @@ function setup(t) {
     processes.push(app);
   }
   const audit = [];
+  const processObserver = app => ({ pid: app.pid, cwd: app.pm2_env.pm_cwd, script: app.pm2_env.pm_exec_path });
   function runningApi() {
     const active = processes.filter(app => app.pm2_env.PORT === '5000' && app.pm2_env.status === 'online');
     assert.equal(active.length, 1);
@@ -158,16 +159,16 @@ function setup(t) {
     const selected = workerPlanningTopology(processes, guarded);
     const plan = planWorkerReleaseSync({
       apps: selected, targetSha: sha, releaseRoot,
-      releasesRoot: root, readSha: directory => ({ sha: fs.readFileSync(path.join(directory, 'DEPLOYED_GIT_SHA'), 'utf8') })
+      releasesRoot: root, processObserver, readSha: directory => ({ sha: fs.readFileSync(path.join(directory, 'DEPLOYED_GIT_SHA'), 'utf8') })
     });
     assert.equal(plan.ok, true, JSON.stringify(plan.issues));
     assert.ok(plan.actions.every(action => action.action === 'up_to_date'));
-    assert.deepEqual(verifyAppliedTopology({ apps: processes, releaseRoot }), []);
+    assert.deepEqual(verifyAppliedTopology({ apps: processes, releaseRoot, processObserver }), []);
   }
   function sync(sha, releaseRoot) {
     const plan = planWorkerReleaseSync({
       apps: processes, targetSha: sha, releaseRoot, releasesRoot: root,
-      readSha: directory => ({ sha: fs.readFileSync(path.join(directory, 'DEPLOYED_GIT_SHA'), 'utf8') })
+      processObserver, readSha: directory => ({ sha: fs.readFileSync(path.join(directory, 'DEPLOYED_GIT_SHA'), 'utf8') })
     });
     assert.equal(plan.ok, true, JSON.stringify(plan.issues));
     const removed = new Map();
@@ -190,7 +191,7 @@ function setup(t) {
       return '';
     };
     applyPlan(plan, { apps: [...processes], releaseRoot, pm2Exec,
-      listWorkers: () => processes, saveTopology: true });
+      listWorkers: () => processes, saveTopology: true, processObserver });
     readWorkers(sha, releaseRoot);
     audit.push(['workers', sha, releaseRoot]);
   }
@@ -330,7 +331,8 @@ test('isolated guarded core rehearsal: interrupted restoration resumes from prom
   f.sync(target, f.next.root);
   await f.guardedCutover(f.restored, f.next);
   fs.writeFileSync(path.join(f.journalDir, 'coordinated-rollback.json'),
-    JSON.stringify({ version: 1, phase: 'workers', currentApi: old, targetApi: target }), { mode: 0o600 });
+    JSON.stringify({ version: 2, phase: 'workers', currentApi: old, targetApi: target,
+      planDigest: protectedPlanDigest(f.config) }), { mode: 0o600 });
   const result = await recoverCoordinatedRollback(f.config, { io: f.actions, journalDir: f.journalDir });
   assert.equal(result.restored, true);
   assert.equal(f.observedApi().root, f.restored.root);

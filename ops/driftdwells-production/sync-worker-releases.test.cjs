@@ -10,18 +10,20 @@ const {
 } = require('./sync-worker-releases.cjs');
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
+const observed = row => ({ pid: row.pid, cwd: row.pm2_env.pm_cwd, script: row.pm2_env.pm_exec_path });
 const OLD_SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const ROOT = `/home/illoc/releases/api-${SHA.slice(0, 7)}-arrival`;
 
 function app({ id, name, exec, status = 'online', flags = {} }) {
   return {
     name,
+    pid: id + 1000,
     pm2_env: {
       pm_id: id,
       name,
       status,
       pm_exec_path: exec,
-      pm_cwd: exec.slice(0, exec.lastIndexOf('/server/')),
+      pm_cwd: exec.slice(0, exec.lastIndexOf('/server/')) + '/server',
       ...flags
     }
   };
@@ -91,10 +93,32 @@ test('synchronized release passes with no actions', () => {
     apps: cleanApps(),
     targetSha: SHA,
     releaseRoot: ROOT,
-    readSha
+    readSha, processObserver: observed
   });
   assert.equal(plan.ok, true, JSON.stringify(plan.issues));
   assert.equal(plan.actions.filter((action) => action.action === 'repoint').length, 0);
+});
+
+test('up-to-date requires the exact role executable, cwd and independently observed PID identity', () => {
+  for (const mutate of [
+    row => { row.pm2_env.pm_exec_path = `${ROOT}/server/scripts/unrelated.js`; },
+    row => { row.pm2_env.pm_cwd = '/wrong/server'; },
+    row => { row.pid = 0; },
+    row => { row.pm2_env.pm_id = null; }
+  ]) {
+    const apps = cleanApps();
+    mutate(apps[1]);
+    const plan = planWorkerReleaseSync({ apps, targetSha: SHA, releaseRoot: ROOT,
+      readSha, processObserver: observed });
+    assert.equal(plan.actions[0].action, 'repoint');
+    assert.ok(verifyAppliedTopology({ apps, releaseRoot: ROOT, processObserver: observed })
+      .some(issue => issue.role === 'finalize'));
+  }
+  const apps = cleanApps();
+  assert.equal(planWorkerReleaseSync({ apps, targetSha: SHA, releaseRoot: ROOT,
+    readSha, processObserver: () => null }).actions[0].action, 'repoint');
+  assert.ok(verifyAppliedTopology({ apps, releaseRoot: ROOT, processObserver: () => null })
+    .some(issue => issue.code === 'WORKER_PROCESS_IDENTITY_MISMATCH'));
 });
 
 test('a source-repo worker pin is repointed, finalize role first', () => {
@@ -325,7 +349,7 @@ test('verifyAppliedTopology flags offline, wrong-release and flag-mismatch worke
   const releaseRoot = ROOT;
   // cleanApps() uses ROOT for all exec paths and correct flags.
   const healthy = cleanApps();
-  assert.deepEqual(verifyAppliedTopology({ apps: healthy, releaseRoot }), []);
+  assert.deepEqual(verifyAppliedTopology({ apps: healthy, releaseRoot, processObserver: observed }), []);
 
   // Offline worker is flagged.
   const offline = cleanApps();
