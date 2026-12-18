@@ -338,4 +338,26 @@ describe('ConfirmBooking V2 mounted payment transitions', () => {
     expect(screen.getByTestId('stripe-elements')).toHaveAttribute('data-secret', 'pi_secret_full');
     expect(polling.confirmPayment).toHaveBeenCalled();
   });
+
+  it('keeps payment retryable when finalize-intent sync fails before Stripe confirmation', async () => {
+    bookingAPI.persistFinalizeIntent.mockRejectedValue(new Error('socket hang up'));
+    mountBooking();
+    await initiate();
+    const elements = await screen.findByTestId('stripe-elements');
+    fireEvent.click(within(elements).getByRole('button', { name: 'cta.confirmAndPay' }));
+    await waitFor(() => expect(bookingAPI.persistFinalizeIntent).toHaveBeenCalled());
+    await waitFor(() => expect(within(elements).getByRole('button', { name: 'cta.confirmAndPay' })).toBeEnabled());
+    expect(polling.confirmPayment).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('checkout-recovery-panel')).not.toBeInTheDocument();
+  });
+
+  it('enters read-only recovery for a network failure after Stripe confirmation starts', async () => {
+    polling.confirmPayment.mockRejectedValue(new Error('socket hang up'));
+    mountBooking();
+    await initiate();
+    fireEvent.click(within(await screen.findByTestId('stripe-elements')).getByRole('button', { name: 'cta.confirmAndPay' }));
+    await waitFor(() => expect(polling.confirmPayment).toHaveBeenCalled());
+    expect(await screen.findByTestId('checkout-recovery-panel')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'cta.confirmAndPay' })).not.toBeInTheDocument();
+  });
 });

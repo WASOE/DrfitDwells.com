@@ -2810,6 +2810,7 @@ const ConfirmBooking = () => {
     setSubmitLoading(true);
     setError(null);
     setStripeError(null);
+    let confirmationStarted = false;
     try {
       let paymentSync = null;
       if (shouldPersistFinalizeIntent()) {
@@ -2849,7 +2850,13 @@ const ConfirmBooking = () => {
             voucherRedemptionId
           })
         : pendingBase;
+      // Only failures after entering Stripe confirmation have an unresolved
+      // payment outcome. Preparation and local storage can fail safely before it.
+      if (typeof stripe?.confirmPayment !== 'function' || !elements) {
+        throw new Error('Secure card payment is temporarily unavailable. Please try again.');
+      }
       sessionStorage.setItem('confirm-booking-pending', JSON.stringify(pendingPayload));
+      confirmationStarted = true;
       const { error: stripeError, paymentIntent } = await stripe.confirmPayment({
         elements,
         confirmParams: {
@@ -2912,7 +2919,7 @@ const ConfirmBooking = () => {
         enterCheckoutRecovery(checkoutId, formData.email);
         return;
       }
-      if (!err.response && isAmbiguousStripeConfirmation({ error: err })) {
+      if (confirmationStarted && !err.response && isAmbiguousStripeConfirmation({ error: err })) {
         // Network/timeout/unknown failure after confirmation started: the
         // original payment outcome is unresolved, so do not offer another try.
         enterCheckoutRecovery(checkoutId, formData.email);

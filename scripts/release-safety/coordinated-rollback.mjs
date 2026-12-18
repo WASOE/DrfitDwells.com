@@ -1,0 +1,295 @@
+#!/usr/bin/env node
+// Operator-invoked B1 rollback. The guarded API cutover, worker re-pin and
+// frontend activation are separate operations; this journal keeps them in one
+// recoverable transaction. Nothing here changes payment configuration.
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { deployAtomicProduction, recoverAtomicProduction, stageAtomicProduction } from './atomic-production.mjs';
+import { contractFromVerifiedRelease } from './atomic-production.mjs';
+
+const require = createRequire(import.meta.url);
+const { planWorkerReleaseSync, verifyAppliedTopology } = require('../../ops/driftdwells-production/sync-worker-releases.cjs');
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const GUARD = path.join(REPO, 'ops/driftdwells-production/deploy-api-guarded.cjs');
+const SYNC = path.join(REPO, 'ops/driftdwells-production/sync-worker-releases.cjs');
+const SHA = /^[a-f0-9]{40}$/;
+
+function assertSha(value) {
+  if (!SHA.test(value || '')) throw new Error('Full API and frontend release SHAs are required');
+}
+
+function save(file, value) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+function run(script, args) {
+  return JSON.parse(execFileSync(process.execPath, [script, ...args], {
+    encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
+  }));
+}
+
+function apps() {
+  return JSON.parse(execFileSync('pm2', ['jlist'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
+}
+
+async function observeApi() {
+  const listener = execFileSync('ss', ['-H', '-ltnp', 'sport = :5000'], { encoding: 'utf8' }).trim().split('\n');
+  if (listener.length !== 1 || !/:(?:5000)\s/.test(listener[0])) {
+    throw new Error('Production API listener is not unique');
+  }
+  const pid = Number(listener[0].match(/pid=(\d+)/)?.[1]);
+  if (!Number.isSafeInteger(pid)) throw new Error('Production API listener has no observable process owner');
+  const processes = apps().filter(app => app?.pm2_env?.status === 'online' && app.pid === pid &&
+    /\/server\/server\.js$/.test(app.pm2_env.pm_exec_path || ''));
+  if (processes.length !== 1) throw new Error('Production API identity is not unique');
+  const app = processes[0];
+  const [health, capabilities] = await Promise.all([
+    fetch('http://127.0.0.1:5000/api/health', { signal: AbortSignal.timeout(10000) }).then(r => r.json()),
+    fetch('http://127.0.0.1:5000/api/bookings/checkout-capabilities', { signal: AbortSignal.timeout(10000) }).then(r => r.json())
+  ]);
+  if (health.status !== 'OK' || health.database !== 'connected' ||
+      health.applicationRelease !== capabilities.applicationRelease ||
+      health.paymentContractVersion !== capabilities.paymentContractVersion ||
+      app.pm2_env.APP_RELEASE !== health.applicationRelease ||
+      fs.realpathSync(`/proc/${app.pid}/cwd`) !== app.pm2_env.pm_cwd) {
+    throw new Error('Observed API process and HTTP release identities disagree');
+  }
+  return { id: app.pm2_env.pm_id, sha: health.applicationRelease,
+    root: path.dirname(app.pm2_env.pm_cwd), contract: capabilities.paymentContractVersion };
+}
+
+function observeWorkers(sha, root) {
+  const currentApps = apps();
+  const plan = planWorkerReleaseSync({ apps: currentApps, targetSha: sha, releaseRoot: root });
+  const issues = verifyAppliedTopology({ apps: currentApps, releaseRoot: fs.realpathSync(root) });
+  if (!plan.ok || plan.actions.some(action => action.action !== 'up_to_date') || issues.length) {
+    throw new Error('Observed worker release/roles/flags do not match the requested API release');
+  }
+  return { sha, root: fs.realpathSync(root) };
+}
+
+function assertApi(actual, expected) {
+  if (actual.sha !== expected.sha || fs.realpathSync(actual.root) !== fs.realpathSync(expected.root)) {
+    throw new Error(`Observed API is not the expected release (${expected.sha})`);
+  }
+}
+
+function pointerRelease(config) {
+  return fs.realpathSync(config.frontend.pointer || '/home/illoc/releases/frontend/current');
+}
+
+function assertFrontend(config, commit) {
+  const releases = fs.realpathSync(config.frontend.releases || '/home/illoc/releases/frontend/releases');
+  if (pointerRelease(config) !== path.join(releases, commit)) {
+    throw new Error(`Observed frontend pointer is not ${commit}`);
+  }
+}
+
+function assertPair(config, api, frontendCommit, workerRoot, observe = observeWorkers) {
+  assertApi(api, { sha: api.sha, root: workerRoot });
+  assertFrontend(config, frontendCommit);
+  const contract = contractFromVerifiedRelease(pointerRelease(config));
+  if (api.contract !== contract) throw new Error('Independently observed frontend/API contracts disagree');
+  observe(api.sha, workerRoot);
+}
+
+function validate(config) {
+  for (const role of ['current', 'target', 'restoreCandidate', 'restoreRollback']) {
+    const release = config.api?.[role];
+    assertSha(release?.sha);
+    if (!release.root || !release.manifest) throw new Error(`Missing guarded API ${role} release/manifest`);
+  }
+  if (config.api.restoreCandidate.sha !== config.api.current.sha ||
+      config.api.restoreRollback.sha !== config.api.target.sha ||
+      fs.realpathSync(config.api.restoreCandidate.root) === fs.realpathSync(config.api.current.root) ||
+      fs.realpathSync(config.api.restoreCandidate.root) === fs.realpathSync(config.api.target.root)) {
+    throw new Error('Reverse cutover must promote a separate candidate-attested prior release');
+  }
+  for (const role of ['current', 'target']) assertSha(config.frontend?.[role]?.commit);
+  if (!config.api.forwardPlan || !config.frontend.current.runId || !config.frontend.target.runId ||
+      !config.workers.currentRoot || !config.workers.targetRoot || !config.workers.restoreRoot ||
+      fs.realpathSync(config.workers.restoreRoot) !== fs.realpathSync(config.api.restoreCandidate.root)) {
+    throw new Error('Incomplete protected rollback configuration');
+  }
+  const forward = JSON.parse(fs.readFileSync(config.api.forwardPlan, 'utf8'));
+  if (fs.statSync(config.api.forwardPlan).mode & 0o077 ||
+      forward.current?.sha !== config.api.current.sha ||
+      forward.candidate?.sha !== config.api.target.sha ||
+      forward.rollback?.sha !== config.api.current.sha ||
+      fs.realpathSync(forward.current.root) !== fs.realpathSync(config.api.current.root) ||
+      fs.realpathSync(forward.candidate.root) !== fs.realpathSync(config.api.target.root) ||
+      fs.realpathSync(forward.rollback.root) !== fs.realpathSync(config.api.current.root) ||
+      forward.current.manifest !== config.api.current.manifest ||
+      forward.candidate.manifest !== config.api.target.manifest ||
+      forward.rollback.manifest !== config.api.current.manifest) {
+    throw new Error('Forward guarded API plan does not match the independently specified releases');
+  }
+}
+
+function reversePlan(config, currentId) {
+  return {
+    current: { ...config.api.target, id: currentId },
+    candidate: { ...config.api.restoreCandidate, id: null },
+    rollback: { ...config.api.restoreRollback, id: null },
+    deferSave: false
+  };
+}
+
+function makeDefaultIO(config, journalDir) {
+  const planPath = path.join(journalDir, 'reverse-api-plan.json');
+  const frontend = config.frontend;
+  const deploy = (target, current, apiSha) => deployAtomicProduction({
+    runId: target.runId, commit: target.commit,
+    previousRunId: current.runId, previousCommit: current.commit,
+    apiCommit: apiSha, rollback: true,
+    token: process.env.OPS_VERIFY_TOKEN,
+    originIp: process.env.DRIFT_ORIGIN_IP,
+    key: process.env.VITE_STRIPE_PUBLISHABLE_KEY,
+    releases: frontend.releases, state: frontend.state, pointer: frontend.pointer,
+    sharedAssets: frontend.sharedAssets, stableTest: frontend.stableTest
+  });
+  return {
+    observeApi, observeWorkers, pointerRelease: () => pointerRelease(config),
+    stageTarget: () => stageAtomicProduction({
+      runId: frontend.target.runId, commit: frontend.target.commit,
+      key: process.env.VITE_STRIPE_PUBLISHABLE_KEY,
+      releases: frontend.releases, state: frontend.state,
+      sharedAssets: frontend.sharedAssets, stableTest: frontend.stableTest
+    }).release,
+    forward: () => {
+      run(GUARD, [config.api.forwardPlan]); // fresh read-only preflight
+      return run(GUARD, [config.api.forwardPlan, '--cutover']);
+    },
+    restore: async () => {
+      const active = await observeApi();
+      assertApi(active, config.api.target);
+      if (!fs.existsSync(planPath)) save(planPath, reversePlan(config, active.id));
+      const plan = JSON.parse(fs.readFileSync(planPath));
+      if (fs.statSync(planPath).mode & 0o077 ||
+          plan.current.id !== active.id ||
+          plan.current.sha !== config.api.target.sha ||
+          plan.candidate.sha !== config.api.restoreCandidate.sha ||
+          plan.rollback.sha !== config.api.restoreRollback.sha ||
+          fs.realpathSync(plan.candidate.root) !== fs.realpathSync(config.api.restoreCandidate.root) ||
+          fs.realpathSync(plan.rollback.root) !== fs.realpathSync(config.api.restoreRollback.root)) {
+        throw new Error('Reverse API plan changed or active process identity drifted');
+      }
+      for (const role of ['candidate', 'rollback']) {
+        if (plan[role].id == null) {
+          const probe = run(GUARD, [planPath, `--${role}`]);
+          plan[role].id = probe.id;
+          save(planPath, plan);
+        } else {
+          const matching = apps().filter(app => app.pm2_env?.pm_id === plan[role].id &&
+            app.pm2_env?.status === 'online' && app.pm2_env?.APP_RELEASE === plan[role].sha &&
+            app.pm2_env?.pm_cwd === path.join(fs.realpathSync(plan[role].root), 'server'));
+          if (matching.length !== 1) throw new Error(`Reverse ${role} probe identity drifted`);
+        }
+      }
+      run(GUARD, [planPath]); // read-only guarded preflight
+      return run(GUARD, [planPath, '--cutover']);
+    },
+    sync: (sha, root) => run(SYNC, ['--sha', sha, '--release-root', root, '--apply', '--confirm-worker-sync']),
+    activateFrontend: () => deploy(frontend.target, frontend.current, config.api.target.sha),
+    restoreFrontend: async () => {
+      if (fs.existsSync(path.join(frontend.state || '/home/illoc/releases/frontend/state', 'activation.json'))) {
+        return recoverAtomicProduction({
+          previousCommit: frontend.current.commit, apiCommit: config.api.current.sha,
+          token: process.env.OPS_VERIFY_TOKEN
+        });
+      }
+      if (pointerRelease(config) !== path.join(fs.realpathSync(frontend.releases || '/home/illoc/releases/frontend/releases'), frontend.current.commit)) {
+        return deploy(frontend.current, frontend.target, config.api.current.sha);
+      }
+    }
+  };
+}
+
+export async function coordinatedRollback(config, { io, journalDir } = {}) {
+  validate(config);
+  if (!journalDir || !fs.lstatSync(journalDir).isDirectory() || (fs.statSync(journalDir).mode & 0o077)) {
+    throw new Error('A private (0700) coordinator state directory is required');
+  }
+  const journal = path.join(journalDir, 'coordinated-rollback.json');
+  if (fs.existsSync(journal)) throw new Error('Interrupted coordinated rollback requires recovery');
+  const actions = io || makeDefaultIO(config, journalDir);
+  const initial = await actions.observeApi();
+  assertApi(initial, config.api.current);
+  assertPair(config, initial, config.frontend.current.commit, config.workers.currentRoot, actions.observeWorkers);
+  // The target contract is compiled from an independently verified, staged
+  // production artifact before any API or worker mutation.
+  const staged = await actions.stageTarget();
+  const targetContract = contractFromVerifiedRelease(staged);
+  save(journal, { version: 1, phase: 'prepared', currentApi: initial.sha, targetApi: config.api.target.sha });
+  try {
+    await actions.forward();
+    const target = await actions.observeApi();
+    assertApi(target, config.api.target);
+    if (target.contract !== targetContract) {
+      throw new Error('Observed target API contract differs from the verified target frontend contract');
+    }
+    save(journal, { version: 1, phase: 'api', currentApi: initial.sha, targetApi: target.sha });
+    await actions.sync(target.sha, config.workers.targetRoot);
+    actions.observeWorkers(target.sha, config.workers.targetRoot);
+    save(journal, { version: 1, phase: 'workers', currentApi: initial.sha, targetApi: target.sha });
+    await actions.activateFrontend();
+    assertPair(config, await actions.observeApi(), config.frontend.target.commit, config.workers.targetRoot, actions.observeWorkers);
+    fs.unlinkSync(journal);
+    return { ok: true, apiSha: target.sha, frontendSha: config.frontend.target.commit };
+  } catch (error) {
+    // Keep the journal until all three release identities are observed on the
+    // original pair. Never declare restoration based on a command's exit code.
+    try { await recoverCoordinatedRollback(config, { io: actions, journalDir }); }
+    catch (restoreError) { throw new AggregateError([error, restoreError], 'Coordinated rollback restoration incomplete; journal retained'); }
+    throw error;
+  }
+}
+
+export async function recoverCoordinatedRollback(config, { io, journalDir } = {}) {
+  validate(config);
+  if (!journalDir || !fs.lstatSync(journalDir).isDirectory() || (fs.statSync(journalDir).mode & 0o077)) {
+    throw new Error('A private (0700) coordinator state directory is required');
+  }
+  const journal = path.join(journalDir, 'coordinated-rollback.json');
+  if (!fs.existsSync(journal)) throw new Error('No coordinated rollback journal');
+  const pending = JSON.parse(fs.readFileSync(journal, 'utf8'));
+  if (pending.version !== 1 || !['prepared', 'api', 'workers'].includes(pending.phase) ||
+      pending.currentApi !== config.api.current.sha || pending.targetApi !== config.api.target.sha) {
+    throw new Error('Coordinated rollback journal does not match the protected release plan');
+  }
+  const actions = io || makeDefaultIO(config, journalDir);
+  const observed = await actions.observeApi();
+  if (observed.sha === config.api.target.sha) {
+    await actions.restore();
+  } else {
+    assertApi(observed, config.api.current);
+  }
+  const restored = await actions.observeApi();
+  const root = fs.realpathSync(restored.root) === fs.realpathSync(config.api.restoreCandidate.root)
+    ? config.workers.restoreRoot : config.workers.currentRoot;
+  assertApi(restored, root === config.workers.restoreRoot ? config.api.restoreCandidate : config.api.current);
+  await actions.sync(config.api.current.sha, root);
+  actions.observeWorkers(config.api.current.sha, root);
+  await actions.restoreFrontend();
+  assertPair(config, await actions.observeApi(), config.frontend.current.commit, root, actions.observeWorkers);
+  fs.unlinkSync(journal);
+  return { ok: true, restored: true };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const [operation, configPath, journalDir] = process.argv.slice(2);
+    if (!['rollback', 'recover'].includes(operation) || !configPath || !journalDir ||
+        !fs.lstatSync(configPath).isFile() || (fs.statSync(configPath).mode & 0o077)) {
+      throw new Error('Usage: coordinated-rollback.mjs rollback|recover <private-config.json> <private-state-dir>');
+    }
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    console.log(JSON.stringify(await (operation === 'rollback' ? coordinatedRollback(config, { journalDir }) :
+      recoverCoordinatedRollback(config, { journalDir }))));
+  } catch (error) { console.error(`[coordinated-rollback] ${error.message}`); process.exitCode = 1; }
+}
