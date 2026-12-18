@@ -34,6 +34,8 @@ const STRIPE_CONTROL_BASE = 'http://127.0.0.1:12111';
 const STAGING_WEBHOOK_SECRET = 'whsec_ci_staging_local_test';
 const EXPECTED_CONTRACT_VERSION = 'checkout-payment-v2-recovery-2';
 const EVIDENCE_PATH = process.env.RELEASE_STAGING_EVIDENCE || 'staging-evidence.json';
+const RELEASE_SHA = process.env.VITE_FRONTEND_RELEASE || process.env.GITHUB_SHA || '';
+const WORKFLOW_RUN_ID = process.env.GITHUB_RUN_ID || '';
 const evidence = {
   checks: {},
   steps: []
@@ -323,6 +325,11 @@ test('search, quote, capabilities, voucher initiation, and seasonal snapshot', a
   evidence.stripeMode = health.body.stripeMode;
   evidence.stripeApiHost = health.body.ciStaging.stripeApiHost;
   evidence.databaseName = health.body.ciStaging.databaseName;
+  if (/^[a-f0-9]{40}$/.test(RELEASE_SHA)) evidence.sha = RELEASE_SHA;
+  if (/^[1-9]\d*$/.test(WORKFLOW_RUN_ID)) evidence.workflowRunId = WORKFLOW_RUN_ID;
+  if (process.env.CI === '1' && (!evidence.sha || !evidence.workflowRunId)) {
+    throw new Error('CI staging evidence requires the exact release SHA and workflow run id.');
+  }
   evidence.responses = [
     { step: 'quote', status: quote.status, success: quote.body.success === true }
   ];
@@ -423,7 +430,9 @@ test('server authoritative checkout: token bootstrap, finalize-intent, paid webh
     totalPrice: 300,
     currency: 'eur'
   };
-  const created = await request('POST', '/api/bookings', finalizeBody);
+  const created = await request('POST', '/api/bookings', finalizeBody, {
+    'X-Checkout-Recovery-Token': recoveryToken
+  });
   expect(created.status).toBe(201, JSON.stringify(created.body));
   expect(created.body.success).toBe(true);
   const bookingId = created.body.data.booking._id;
@@ -432,7 +441,9 @@ test('server authoritative checkout: token bootstrap, finalize-intent, paid webh
   expect(created.body.data.booking.checkoutId).toBe(checkoutId);
   expect(created.body.data.booking.stripePaymentIntentId).toBe(paymentIntentId);
 
-  const replay = await request('POST', '/api/bookings', finalizeBody);
+  const replay = await request('POST', '/api/bookings', finalizeBody, {
+    'X-Checkout-Recovery-Token': recoveryToken
+  });
   expect(replay.status).toBe(200, JSON.stringify(replay.body));
   expect(replay.body.idempotentReplay).toBe(true);
   expect(replay.body.data.booking._id).toBe(bookingId);
@@ -689,7 +700,9 @@ test('compiled browser truthful recovery panel transitions to confirmed without 
     totalPrice: 300,
     currency: 'eur'
   };
-  const finalize = await request('POST', '/api/bookings', finalizeBody);
+  const finalize = await request('POST', '/api/bookings', finalizeBody, {
+    'X-Checkout-Recovery-Token': recoveryToken
+  });
   expect(finalize.status).toBe(201, JSON.stringify(finalize.body));
   const bookingId = finalize.body.data.booking._id;
 
@@ -788,7 +801,7 @@ test('pre-B1 session compatibility claim and legacy paid finalization through Ap
     legalAcceptance: legalAcceptance(),
     totalPrice: 300,
     currency: 'eur'
-  });
+  }, { 'X-Checkout-Recovery-Token': claim.body.recoveryToken });
   expect(finalize.status).toBe(201, JSON.stringify(finalize.body));
   expect(finalize.body.data.booking.checkoutId).toBe(checkoutId);
   expect(await mongoose.connection.db.collection('bookings').countDocuments({ checkoutId })).toBe(1);
