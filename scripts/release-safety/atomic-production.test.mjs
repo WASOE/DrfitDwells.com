@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createInventory } from './frontend-inventory.mjs';
 import { prepareRelease } from './atomic-frontend.mjs';
-import { deployAtomicProduction, contractFromVerifiedRelease, recoverAtomicProduction } from './atomic-production.mjs';
+import { deployAtomicProduction, contractFromVerifiedRelease, recoverAtomicProduction, stageAtomicProduction } from './atomic-production.mjs';
 import { scriptFromRelease, smokeProduction } from './production-smoke.mjs';
 
 function thaw(dir) {
@@ -59,6 +59,30 @@ function realSmoke(args, servedContract = args.expectedContractVersion) {
     }
   });
 }
+
+test('coordinated staging requires the artifact contract from verified release evidence', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-atomic-stage-evidence-'));
+  t.after(() => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
+  const commit = 'b'.repeat(40);
+  const source = artifact(root, commit, 'candidate', 'checkout-payment-v2-finalize-1');
+  for (const dir of ['releases', 'state', 'shared-assets', 'stable-test']) {
+    fs.mkdirSync(path.join(root, dir), { mode: 0o755 });
+    fs.chmodSync(path.join(root, dir), 0o755);
+  }
+  let observed;
+  const staged = stageAtomicProduction({
+    runId: '2', commit, key: 'pk_test_fixture', contractFromVerifiedEvidence: true,
+    releases: path.join(root, 'releases'), state: path.join(root, 'state'),
+    sharedAssets: path.join(root, 'shared-assets'), stableTest: path.join(root, 'stable-test'),
+    download: options => {
+      observed = options;
+      fs.cpSync(source.dir, options.destination, { recursive: true });
+      return { ok: true, inventory: source.inventory, workflowRunId: '2', artifactDigest: 'digest' };
+    }
+  });
+  assert.equal(observed.contractFromVerifiedEvidence, true);
+  assert.equal(contractFromVerifiedRelease(staged.release), 'checkout-payment-v2-finalize-1');
+});
 
 test('candidate-only assets are checked at the origin only after the pointer switch', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-atomic-production-'));

@@ -25,12 +25,13 @@ export function contractFromVerifiedRelease(directory) {
   return version;
 }
 
-export function stageAtomicProduction({ runId, commit, releases = `${BASE}/releases`, state = `${BASE}/state`, sharedAssets = `${BASE}/shared-assets`, stableTest = `${BASE}/stable-test/root`, key, download = downloadProductionArtifact }) {
+export function stageAtomicProduction({ runId, commit, releases = `${BASE}/releases`, state = `${BASE}/state`, sharedAssets = `${BASE}/shared-assets`, stableTest = `${BASE}/stable-test/root`, key, contractFromVerifiedEvidence = false, download = downloadProductionArtifact }) {
   if (!/^[a-f0-9]{40}$/.test(commit || '') || !key?.trim()) throw new Error('A full commit SHA and VITE_STRIPE_PUBLISHABLE_KEY are required');
   if (fs.existsSync(path.join(state, 'activation.json'))) throw new Error('Interrupted activation requires recovery before staging');
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-atomic-stage-'));
   try {
-    const verified = download({ runId, commit, destination: path.join(temporary, 'candidate'), key });
+    const verified = download({ runId, commit, destination: path.join(temporary, 'candidate'), key,
+      ...(contractFromVerifiedEvidence ? { contractFromVerifiedEvidence: true } : {}) });
     if (verified?.ok !== true || verified.inventory?.commit !== commit) throw new Error('Artifact provenance verification failed');
     const release = prepareRelease({ source: path.join(temporary, 'candidate'), inventory: verified.inventory, releases, sharedAssets, stableTest });
     return { release, commit, workflowRunId: verified.workflowRunId, artifactDigest: verified.artifactDigest };
