@@ -291,8 +291,38 @@ async function acquireCommercialStayLiveClaim({
       startedAt: startedAt || new Date(),
       bundleValidUntil: bundleValidUntil || new Date(Date.now() + 86_400_000)
     });
+    // B2 defense-in-depth: after the unique index proves no concurrent claim,
+    // also check for pre-existing blocking Bookings and CheckoutSessions
+    // (prior-payment scenarios that the unique index cannot catch).
+    // The derived key components are the same ones used for the claim; extract
+    // the commercialStayFingerprint (backward-compat) from the key so the
+    // read-only conflict check uses the same normalized identity.
+    // S0 recovery bypass handles multi-unit paid orphan scenarios.
+    try {
+      await assertNoCommercialStayConflict({
+        commercialStayFingerprint: key,
+        checkoutId,
+        bookingId: null,
+        checkoutSessionId: null,
+        paymentIntentId: null,
+        cabinTypeId: null,
+        evidenceDigest: null
+      });
+    } catch (conflictErr) {
+      // A blocking booking or in-progress session exists. Release the claim
+      // we just created so the key is not orphaned, then rethrow.
+      try {
+        await releaseCommercialStayLiveClaim({ checkoutId, reason: 'read_only_conflict' });
+      } catch (_releaseErr) {
+        // best-effort release; the unique index protects against concurrent reuse
+      }
+      throw conflictErr;
+    }
     return { ok: true, claim, key };
   } catch (err) {
+    if (err instanceof CheckoutSessionError) {
+      throw err; // rethrow blocking-booking / active-session errors directly
+    }
     if (err?.code === 11000 || /E11000|duplicate key/i.test(String(err))) {
       // A different checkout already holds the live claim. This is a proven concurrent duplicate.
       return { ok: false, key, conflict: 'duplicate_live_claim' };

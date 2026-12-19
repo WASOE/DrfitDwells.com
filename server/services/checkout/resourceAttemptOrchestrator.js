@@ -20,6 +20,7 @@ const defaultVoucherAttemptService = require('../giftVouchers/giftVoucherAttempt
 const { normalizeVoucherCodeInput } = require('../giftVouchers/giftVoucherCodeService');
 const GiftVoucher = require('../../models/GiftVoucher');
 const GiftVoucherRedemption = require('../../models/GiftVoucherRedemption');
+const defaultGuardService = require('./commercialStayGuardService');
 const {
   expandOccupiedSofiaNightDateOnlys
 } = require('../ops/reporting/stayNights');
@@ -60,7 +61,8 @@ const FENCE_PASS_THROUGH_CODES = new Set([
   'RESOURCE_BUNDLE_INVALID_EXPIRY',
   'RESOURCE_BUNDLE_INVALID_INPUT',
   'RESOURCE_BUNDLE_COMPENSATION_INCOMPLETE',
-  'RESOURCE_BUNDLE_MARKER_CLEAR_INCOMPLETE'
+  'RESOURCE_BUNDLE_MARKER_CLEAR_INCOMPLETE',
+  'DUPLICATE_STAY_CONFLICT'
 ]);
 
 /** Typed voucher failures preserved by the voucher-aware orchestrator. */
@@ -213,6 +215,10 @@ function getSessionModel(deps) {
 
 function getHashFn(deps) {
   return typeof deps.hashQuoteSnapshot === 'function' ? deps.hashQuoteSnapshot : hashQuoteSnapshot;
+}
+
+function getGuardService(deps) {
+  return deps.commercialStayGuardService || defaultGuardService;
 }
 
 function isSessionExpired(session, now) {
@@ -1431,12 +1437,13 @@ async function handlePreClearFailure({
 /**
  * Prepare the complete checkout resource bundle for a public checkoutId.
  *
- * @param {{ checkoutId: string }} input
+ * @param {{ checkoutId: string, commercialStayKey?: string|null }} input
  * @param {object} [deps]
  */
 async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
   const clock = resolveClock(deps);
   const checkoutIdRaw = input.checkoutId;
+  const commercialStayKey = input.commercialStayKey != null ? String(input.commercialStayKey).trim() : null;
   if (!nonEmptyString(checkoutIdRaw)) {
     throw new CheckoutResourceBundleError(
       'RESOURCE_BUNDLE_INVALID_INPUT',
@@ -1511,6 +1518,38 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     );
   }
 
+  // --- B2 commercial-stay live claim ---
+  // Before acquiring the fence, attempt to claim exclusive commercial-stay
+  // coordination. Derives the claim key from the loaded session snapshot.
+  // Non-public-direct (OPS/manual/group, multi-unit quantity) produce null key → skip.
+  const guardService = getGuardService(deps);
+  const snap = session.quoteSnapshot || {};
+  let liveClaim = null;
+  {
+    const claimResult = await guardService.acquireCommercialStayLiveClaim({
+      checkoutId,
+      guestEmail: session.guestEmail || (snap.guestInfo && snap.guestInfo.email) || null,
+      entityType: snap.entityType || 'cabin',
+      entityId: snap.cabinId || snap.cabinTypeId || '',
+      checkInDateOnly: snap.checkInDateOnly || (snap.checkInISO ? snap.checkInISO.slice(0, 10) : ''),
+      checkOutDateOnly: snap.checkOutDateOnly || (snap.checkOutISO ? snap.checkOutISO.slice(0, 10) : ''),
+      quoteSnapshotHash: H0,
+      generation: Number(session.sessionVersion) || 1,
+      startedAt: attemptStartedAt,
+      bundleValidUntil
+    });
+    if (!claimResult.ok) {
+      throw new CheckoutResourceBundleError(
+        'DUPLICATE_STAY_CONFLICT',
+        'A live payment session already exists for this stay',
+        { commercialStayKey: claimResult.key, checkoutId }
+      );
+    }
+    if (!claimResult.skipped) {
+      liveClaim = claimResult;
+    }
+  }
+
   // --- Acquire fence ---
   let fence;
   try {
@@ -1531,6 +1570,20 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     attemptId: fence.attemptId,
     generation: fence.generation
   };
+
+  // Set commercialStayKey on the attempt document when provided (B2 pre-payment guard).
+  if (commercialStayKey) {
+    try {
+      const CheckoutResourceAttempt = require('../../models/CheckoutResourceAttempt');
+      await CheckoutResourceAttempt.updateOne(
+        { attemptId: fence.attemptId, checkoutId },
+        { $set: { commercialStayKey } }
+      );
+    } catch (_keyErr) {
+      // Best-effort; the attempt is already acquired and the live claim index
+      // on CheckoutResourceAttempt handles the cross-checkout exclusivity.
+    }
+  }
 
   let accommodationAcquired = false;
   let acquiredAccommodation = null;
@@ -1803,6 +1856,21 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
   } catch (err) {
     const mapped = err instanceof CheckoutResourceBundleError ? err : mapThrownError(err);
 
+    // B2: release the commercial-stay claim on any failure that does not proceed to payment.
+    // The guard service is idempotent — already-released claims are a no-op.
+    if (liveClaim) {
+      try {
+        const guardService = getGuardService(deps);
+        await guardService.releaseCommercialStayLiveClaim({
+          checkoutId,
+          reason: mapped.code || 'resource_bundle_failure'
+        });
+        liveClaim = null;
+      } catch (_relErr) {
+        // best-effort; the claim TTL will clear it if release fails
+      }
+    }
+
     // Release failure: leave resources and any still-open exact fence for retry.
     if (fenceReleaseAttempted) {
       throw mapped;
@@ -1939,6 +2007,38 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
     );
   }
 
+  // --- B2 commercial-stay live claim ---
+  // Before acquiring the fence, attempt to claim exclusive commercial-stay
+  // coordination. Derives the claim key from the loaded session snapshot.
+  const guardService = getGuardService(deps);
+  const snap = session.quoteSnapshot || {};
+  let liveClaim = null;
+  {
+    const claimResult = await guardService.acquireCommercialStayLiveClaim({
+      checkoutId,
+      guestEmail: session.guestEmail || (snap.guestInfo && snap.guestInfo.email) || null,
+      entityType: snap.entityType || 'cabin',
+      entityId: snap.cabinId || snap.cabinTypeId || '',
+      checkInDateOnly: snap.checkInDateOnly || (snap.checkInISO ? snap.checkInISO.slice(0, 10) : ''),
+      checkOutDateOnly: snap.checkOutDateOnly || (snap.checkOutISO ? snap.checkOutISO.slice(0, 10) : ''),
+      quoteSnapshotHash: H0,
+      generation: Number(session.sessionVersion) || 1,
+      startedAt: attemptStartedAt,
+      bundleValidUntil
+    });
+    if (!claimResult.ok) {
+      throw new CheckoutResourceBundleError(
+        'DUPLICATE_STAY_CONFLICT',
+        'A live payment session already exists for this stay',
+        { commercialStayKey: claimResult.key, checkoutId }
+      );
+    }
+    if (!claimResult.skipped) {
+      liveClaim = claimResult;
+    }
+  }
+
+  // --- Acquire fence ---
   let fence;
   try {
     fence = await acquireFence(
@@ -1975,6 +2075,19 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
       rawErr instanceof CheckoutResourceBundleError
         ? rawErr
         : mapVoucherThrownError(rawErr);
+
+    // B2: release the commercial-stay claim on any failure. Idempotent.
+    if (liveClaim) {
+      try {
+        await guardService.releaseCommercialStayLiveClaim({
+          checkoutId,
+          reason: mapped.code || 'resource_bundle_failure'
+        });
+        liveClaim = null;
+      } catch (_relErr) {
+        // best-effort; the claim TTL will clear it if release fails
+      }
+    }
 
     if (fenceReleaseAttempted) {
       throw mapped;

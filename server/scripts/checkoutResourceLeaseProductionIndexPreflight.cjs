@@ -200,6 +200,38 @@ const REQUIRED_INDEX_SPECS = Object.freeze([
     options: Object.freeze({}),
     severity: 'performance'
   }),
+  // --- CheckoutResourceAttempt B2 commercial-stay cross-checkout claim ---
+  Object.freeze({
+    id: 'attempt_commercialStay_live_unique',
+    modelName: 'CheckoutResourceAttempt',
+    collectionName: 'checkoutresourceattempts',
+    name: 'checkoutResourceAttempt_commercialStay_live_unique',
+    keyOrder: Object.freeze([Object.freeze(['commercialStayKey', 1])]),
+    options: Object.freeze({
+      unique: true,
+      partialFilterExpression: Object.freeze({
+        isLive: true,
+        commercialStayKey: { $type: 'string', $gt: '' }
+      })
+    }),
+    severity: 'critical',
+    duplicateGroupFields: Object.freeze(['commercialStayKey']),
+    duplicateMatch: Object.freeze({ isLive: true, commercialStayKey: { $type: 'string', $gt: '' } })
+  }),
+  Object.freeze({
+    id: 'attempt_commercialStay_live_unique',
+    modelName: 'CheckoutResourceAttempt',
+    collectionName: 'checkoutresourceattempts',
+    name: 'checkoutResourceAttempt_commercialStay_live_unique',
+    keyOrder: Object.freeze([Object.freeze(['commercialStayKey', 1])]),
+    options: Object.freeze({
+      unique: true,
+      partialFilterExpression: Object.freeze({ isLive: true, commercialStayKey: { $type: 'string', $gt: '' } })
+    }),
+    severity: 'critical',
+    duplicateGroupFields: Object.freeze(['commercialStayKey']),
+    duplicateMatch: Object.freeze({ isLive: true, commercialStayKey: { $type: 'string', $gt: '' } })
+  }),
   // --- FacilityReservation ---
   // Path-level index:true lookup indexes (non-unique performance).
   Object.freeze({

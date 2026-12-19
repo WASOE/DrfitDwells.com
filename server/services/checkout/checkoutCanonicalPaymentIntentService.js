@@ -1197,7 +1197,7 @@ function buildEnsureDtoWithLease(session, extras = {}) {
   return dto;
 }
 
-async function acquireAndAttachResourceLease({ session, deps }) {
+async function acquireAndAttachResourceLease({ session, deps, commercialStayKey }) {
   const path = require('path');
   const leaseService = require('./checkoutResourceLeaseService');
   // Load via path.join so B8F2A1 inertness scanners (static require needles) stay green
@@ -1249,8 +1249,12 @@ async function acquireAndAttachResourceLease({ session, deps }) {
     }
   };
 
+  const prepareInput = { checkoutId: session.checkoutId };
+  if (commercialStayKey) {
+    prepareInput.commercialStayKey = String(commercialStayKey).trim();
+  }
   try {
-    return await prepare({ checkoutId: session.checkoutId }, orchestratorDeps);
+    return await prepare(prepareInput, orchestratorDeps);
   } catch (err) {
     if (BundleError && err instanceof BundleError) throw err;
     throw err;
@@ -1308,6 +1312,29 @@ async function handleGatedStripeCreateFailure({
         { paymentIntentId: createdPi.id, status: retrieved.status }
       );
     }
+  }
+
+  // B2: release the commercial-stay live claim before releasing the lease.
+  // Best-effort; the claim may already have been released (idempotent).
+  try {
+    const guard = require('./commercialStayGuardService');
+    await guard.releaseCommercialStayLiveClaim({
+      checkoutId: session.checkoutId,
+      reason: 'stripe_known_rejection'
+    });
+  } catch (_releaseErr) {
+    // Non-fatal; lease release is the authority for resource cleanup.
+  }
+
+  // B2: release the commercial-stay claim on definitive rejection.
+  try {
+    const guard = require('./commercialStayGuardService');
+    await guard.releaseCommercialStayLiveClaim({
+      checkoutId: session.checkoutId,
+      reason: 'stripe_known_rejection'
+    });
+  } catch (_relErr) {
+    // best-effort; the lease release is the authoritative resource release
   }
 
   await leaseService.releaseExactResourceLeaseGeneration(
@@ -1377,6 +1404,17 @@ async function handleGatedBindFailure({ session, stripe, pi, leaseProof, deps })
     );
   }
   if (cancel.cancelled || latestStatus === 'canceled' || latestStatus === 'cancelled') {
+    // B2: release the commercial-stay claim on definitive cancel.
+    try {
+      const guard = require('./commercialStayGuardService');
+      await guard.releaseCommercialStayLiveClaim({
+        checkoutId: live.checkoutId,
+        reason: 'pi_bind_cancelled'
+      });
+    } catch (_relErr) {
+      // best-effort
+    }
+
     await leaseService.releaseExactResourceLeaseGeneration(
       {
         checkoutId: live.checkoutId,
@@ -1489,6 +1527,22 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
   });
   session = finalizePrep.session || session;
 
+  // B2: derive commercialStayKey from session data and pass through to
+  // the resource-attempt orchestrator so the unique index on the attempt
+  // document enforces cross-checkout exclusivity for the same commercial stay.
+  let commercialStayKey = null;
+  if (Number(session.stripeAmountCents || 0) > 0) {
+    const guard = require('./commercialStayGuardService');
+    const snapshot = session.quoteSnapshot || {};
+    commercialStayKey = guard.deriveCommercialStayKey({
+      guestEmail: session.guestEmail || (snapshot.guestInfo && snapshot.guestInfo.email) || null,
+      entityType: snapshot.entityType || 'cabin',
+      entityId: snapshot.cabinId || snapshot.cabinTypeId || '',
+      checkInDateOnly: snapshot.checkInDateOnly || (snapshot.checkInISO ? snapshot.checkInISO.slice(0, 10) : ''),
+      checkOutDateOnly: snapshot.checkOutDateOnly || (snapshot.checkOutISO ? snapshot.checkOutISO.slice(0, 10) : '')
+    });
+  }
+
   // Acquire resources + attach durable lease under fence (before Stripe).
   // Reuse existing active lease for same hash/generation when present.
   const existingLease = session.resourceLease;
@@ -1504,7 +1558,7 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
         'Resource lease cancellation/review is pending; cannot create a new payment intent'
       );
     }
-    await acquireAndAttachResourceLease({ session, deps });
+    await acquireAndAttachResourceLease({ session, deps, commercialStayKey });
     session = await loadSessionOrThrow(session.checkoutId);
   }
 
@@ -1570,6 +1624,17 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
     if (session.canonicalPaymentIntentId) {
       await clearCanonicalForNoPayment({ session, stripe });
       session = await loadSessionOrThrow(session.checkoutId);
+    }
+    // B2: no payment needed — release the commercial-stay claim so another
+    // checkout for the same stay is not blocked by a zero-due session.
+    try {
+      const guard = require('./commercialStayGuardService');
+      await guard.releaseCommercialStayLiveClaim({
+        checkoutId: session.checkoutId,
+        reason: 'no_payment_required'
+      });
+    } catch (_relErr) {
+      // best-effort; claim may have been released by the orchestrator already
     }
     return buildEnsureDtoWithLease(session, {
       noPaymentRequired: true,

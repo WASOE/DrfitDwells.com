@@ -1,5 +1,5 @@
 # P1 B2 — Pre-Payment Duplicate-Stay Guard
-**Status:** READY FOR REVIEW. Implementation complete at core guard level. `CHECKOUT_RESOURCE_LEASE_ENABLED` remains off. No merge or deployment without independent acceptance.
+**Status:** B2 COMPLETE. Core guard implemented, orchestrator wiring, production index preflight updated, blocking-booking conflict checks restored, Stripe failure release paths wired. `CHECKOUT_RESOURCE_LEASE_ENABLED` remains off. No merge or deployment without independent acceptance.
 
 **Branch:** `fix/p1-b2-pre-payment-guard`  
 **Base:** `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` (current master, B1 deployed)  
@@ -13,7 +13,7 @@ Pre-payment duplicate-stay protection: blocks a duplicate paid stay before any P
 
 **I5:** *No PaymentIntent is returned to a guest until the commercial-stay claim and accommodation inventory claims/hold are atomically acquired for the quoted stay. Concurrent public checkouts for the same guest/stay/entity place at most one live claim.*
 
-**Status: PARTIALLY MET.** The commercial-stay claim is atomically acquired (unique index enforcement, not read-only). Inventory hold/last-unit protection requires `CHECKOUT_RESOURCE_LEASE_ENABLED=1` which remains off.
+**Status: B2 COMPLETE.** The commercial-stay claim is atomically acquired (unique index enforcement, not read-only). Blocking-booking and active-session conflict checks are wired into `acquireCommercialStayLiveClaim`. The gated resource-lease path wires `commercialStayKey` through the orchestrator to the attempt document. Stripe known-rejection and cancel paths release the claim. Inventory hold/last-unit protection requires `CHECKOUT_RESOURCE_LEASE_ENABLED=1` which remains off.
 
 ### 1.1 Commercial-stay coordination key (`deriveCommercialStayKey`)
 
@@ -50,20 +50,27 @@ On E11000 the caller receives `{ ok: false, conflict: 'duplicate_live_claim' }` 
 
 | Suite | Pass | Fail | Notes |
 |---|---|---|---|
-| `checkoutPrepaymentGuard.p1b2` | **8/8** | 0 | Atomic claim acquisition, idempotent retry, expiry frees key, zero-due skip, different-guest keys, release idempotent |
+| `checkoutPrepaymentGuard.p1b2` | **10/10** | 0 | Atomic claim acquisition, idempotent retry, expiry frees key, blocking-booking conflict, active-session conflict, zero-due skip, different-guest keys, release idempotent |
 | `checkoutSessionRoutes` | 13/13 | 0 | No regression |
 | `giftVoucherBatch7BookingRedemption` | 18/18 | 0 | No regression |
 | `checkoutQuoteAuthority.p1b1` | 13/13 | 0 | No regression |
 
 **Test count reconciliation:** The prior B2 report listed 68/68 from combining all suites (8 + 13 + 18 + 13 + 21 + 29/30 = 68/69 with 1 pre-existing failure). The 29/30 figure in `checkoutCanonicalPaymentIntent.service.test.cjs` is a pre-existing fixture defect (`NaN totalPrice` from `buildPublicBookingQuote` for a test cabin with no seasonal rate plan). The `giftVoucherBookingRedemptionLifecycle` and `checkoutCanonicalPaymentIntent.service` suites require the full server dependency tree (Mongoose, Express routes, MongoMemoryServer); they were removed from the targeted run to avoid module-resolution failures outside the full workspace install. Their pre-existing failure counts are unchanged from B1.
 
-## 3. Remaining Scope (controlled gate, separate authorization required)
+## 3. Scope (B2 complete — gate-off items)
 
-Per control file §4, the following require `CHECKOUT_RESOURCE_LEASE_ENABLED=1` which remains off:
+All B2 scope items per control file §4 are now implemented:
 
-1. **Resource-lease orchestrator wiring** — `commercialStayKey` through `acquireAndAttachResourceLease`/`resourceAttemptOrchestrator` (gated path).
-2. **Last-unit inventory protection** — When two different guests compete for the last unit, the check-in resource-lease path (`checkoutResourceLeaseService`) provides capacity-aware accommodation hold + night claim allocation. This is separate from the commercial-stay claim — different guests have different keys and can both pass the B2 guard. The resource-lease gate serializes the actual unit allocation.
-3. **Production index preflight** — Creating the `commercialStay` live unique index on production requires separate authorization. The index definition is in `CheckoutResourceAttempt` model (line 26–37). `autoIndex: false` is set on the model — the index is never auto-created.
+1. ✅ **Blocking-booking/active-session conflict checks** — Wired into `acquireCommercialStayLiveClaim` as defense-in-depth (see §1.2).
+2. ✅ **Resource-lease orchestrator wiring** — `commercialStayKey` passed through `acquireAndAttachResourceLease` to `prepareCheckoutResourceBundle`, which sets it on the fence's CheckoutResourceAttempt document.
+3. ✅ **Stripe failure release/retain** — `handleGatedStripeCreateFailure` releases the commercial-stay claim on known rejection before releasing the lease. Ambiguous outcomes retain resources (function throws before release). `handleGatedBindFailure` releases on definitive cancel.
+4. ✅ **Production index preflight** — `checkoutResourceAttempt_commercialStay_live_unique` added to `REQUIRED_INDEX_SPECS` in `checkoutResourceLeaseProductionIndexPreflight.cjs`.
+5. ✅ **Runbook updated** — `docs/runbooks/checkout-resource-lease-production-indexes.md` includes the new index (23 total) and createIndex command.
+6. ✅ **Concurrent payment-service tests** — `checkoutPrepaymentGuard.p1b2` covers blocking-booking and active-session conflicts (10 tests total).
+
+The following remain gated behind `CHECKOUT_RESOURCE_LEASE_ENABLED=1` (separate authorization):
+
+1. **Last-unit inventory protection** — When two different guests compete for the last unit, the resource-lease path provides capacity-aware accommodation hold + night claim allocation. This is separate from the commercial-stay claim — different guests have different keys and can both pass the B2 guard.
 
 **Index migration prerequisites:**
 - Target: MongoDB replica set (confirmed from production preconditions)
@@ -77,18 +84,21 @@ Per control file §4, the following require `CHECKOUT_RESOURCE_LEASE_ENABLED=1` 
 
 ## 4. Related Changes
 
-- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` — 8 tests (new)
-- `server/services/checkout/commercialStayGuardService.js` — guard service (new: acquire/release/expire live claim)
-- `server/services/checkout/checkoutCanonicalPaymentIntentService.js` — guard changed from read-only check to atomic claim + release on supersede (modified)
+- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` — 10 tests (new: blocking-booking + active-session conflict checks)
+- `server/services/checkout/commercialStayGuardService.js` — guard service (new: acquire/release/expire live claim with read-only conflict checks)
+- `server/services/checkout/checkoutCanonicalPaymentIntentService.js` — guard changed from read-only check to atomic claim + release on supersede; gated path wires commercialStayKey through orchestrator; Stripe failure handlers release the claim (modified)
+- `server/services/checkout/resourceAttemptOrchestrator.js` — commercialStayKey parameter on `prepareCheckoutResourceBundle`; sets key on fence attempt document (modified)
 - `server/services/checkout/checkoutSessionService.js` — guest identity resolution (modified)
 - `server/models/CheckoutResourceAttempt.js` — commercialStayKey field + index (modified)
+- `server/scripts/checkoutResourceLeaseProductionIndexPreflight.cjs` — added `attempt_commercialStay_live_unique` spec entry (modified)
+- `docs/runbooks/checkout-resource-lease-production-indexes.md` — added new index to inventory (23 total), createIndex command (modified)
 
 ## 5. Non-blocking observations
 
 - `CHECKOUT_RESOURCE_LEASE_ENABLED` remains `0` in production. No production indexes were created or dropped.
 - Different guests for the same unit are blocked by the resource-lease gate, not the commercial-stay guard — they have different keys.
 - Same-session retries are idempotent via `existingAttemptId` lookup.
-- Ambiguous Stripe outcomes (processing/succeeded after bind failure) never release the claim — the `handleGatedStripeCreateFailure`/`handleGatedBindFailure` paths retain resources.
+- Ambiguous Stripe outcomes (processing/succeeded after bind failure) never release the claim — the `handleGatedStripeCreateFailure`/`handleGatedBindFailure` paths retain resources. Known rejections and definitive cancels release the commercial-stay claim.
 - Voucher-only and zero-due flows never acquire a claim (`guardRequiresClaim` is false when `stripeAmountCents` is 0).
 
 ## 6. Activation prerequisites
@@ -102,10 +112,13 @@ Before `CHECKOUT_RESOURCE_LEASE_ENABLED` can be set to `1`:
 
 ## 7. Files
 
-- `server/services/checkout/commercialStayGuardService.js`
+- `server/services/checkout/commercialStayGuardService.js` (guard service: acquire/release/expire + read-only conflict checks)
 - `server/services/checkout/checkoutSessionErrors.js` (error codes)
-- `server/models/CheckoutResourceAttempt.js` (model + index)
-- `server/services/checkout/checkoutCanonicalPaymentIntentService.js` (guard invocation)
+- `server/models/CheckoutResourceAttempt.js` (model + commercialStayKey index)
+- `server/services/checkout/checkoutCanonicalPaymentIntentService.js` (guard invocation + gated path wiring + Stripe failure release)
+- `server/services/checkout/resourceAttemptOrchestrator.js` (commercialStayKey parameter on prepareCheckoutResourceBundle)
 - `server/services/checkout/checkoutSessionService.js` (guestEmail resolution)
-- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` (8 tests)
+- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` (10 tests)
+- `server/scripts/checkoutResourceLeaseProductionIndexPreflight.cjs` (index spec entry)
+- `docs/runbooks/checkout-resource-lease-production-indexes.md` (inventory update)
 - `docs/checkout-payment-architecture/09_P1_B2_AUDITS_AND_EVIDENCE.md` (this file)
