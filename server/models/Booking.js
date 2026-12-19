@@ -832,7 +832,7 @@ const bookingSchema = new mongoose.Schema({
         canonicalPaymentIntentId: { type: String, trim: true, default: null },
         paymentAuthorityType: {
           type: String,
-          enum: ['stripe', 'full_voucher', null],
+          enum: ['stripe', 'full_voucher', 'zero_due', null],
           default: null
         },
         voucherRedemptionId: {

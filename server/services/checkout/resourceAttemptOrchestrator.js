@@ -20,7 +20,6 @@ const defaultVoucherAttemptService = require('../giftVouchers/giftVoucherAttempt
 const { normalizeVoucherCodeInput } = require('../giftVouchers/giftVoucherCodeService');
 const GiftVoucher = require('../../models/GiftVoucher');
 const GiftVoucherRedemption = require('../../models/GiftVoucherRedemption');
-const defaultGuardService = require('./commercialStayGuardService');
 const {
   expandOccupiedSofiaNightDateOnlys
 } = require('../ops/reporting/stayNights');
@@ -215,10 +214,6 @@ function getSessionModel(deps) {
 
 function getHashFn(deps) {
   return typeof deps.hashQuoteSnapshot === 'function' ? deps.hashQuoteSnapshot : hashQuoteSnapshot;
-}
-
-function getGuardService(deps) {
-  return deps.commercialStayGuardService || defaultGuardService;
 }
 
 function isSessionExpired(session, now) {
@@ -1443,7 +1438,6 @@ async function handlePreClearFailure({
 async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
   const clock = resolveClock(deps);
   const checkoutIdRaw = input.checkoutId;
-  const commercialStayKey = input.commercialStayKey != null ? String(input.commercialStayKey).trim() : null;
   if (!nonEmptyString(checkoutIdRaw)) {
     throw new CheckoutResourceBundleError(
       'RESOURCE_BUNDLE_INVALID_INPUT',
@@ -1518,19 +1512,6 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     );
   }
 
-  // --- B2 commercial-stay coordination key ---
-  // Derived from the loaded session snapshot. Non-public-direct (OPS/manual/group,
-  // multi-unit quantity) produce a null key → the fence is created without it.
-  const guardService = getGuardService(deps);
-  const snap = session.quoteSnapshot || {};
-  const derivedCommercialStayKey =
-    (commercialStayKey != null && String(commercialStayKey).trim() !== ''
-      ? String(commercialStayKey).trim()
-      : null) ||
-    (typeof guardService.deriveCommercialStayKeyFromSession === 'function'
-      ? guardService.deriveCommercialStayKeyFromSession(session)
-      : null);
-
   // --- Acquire fence (carries commercialStayKey; enforces cross-checkout exclusivity) ---
   let fence;
   try {
@@ -1539,7 +1520,7 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
         checkoutId,
         quoteSnapshotHash: H0,
         bundleValidUntil,
-        commercialStayKey: derivedCommercialStayKey
+        commercialStayKey: input.commercialStayKey
       },
       { ...deps, now: clock() }
     );
@@ -1764,6 +1745,9 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     }
 
     if (typeof deps.beforeFenceRelease === 'function') {
+      // Attachment may have committed even if the caller loses its response.
+      // Keep the indexed row available for the retry to prove/promote.
+      fenceReleaseAttempted = Boolean(input.commercialStayKey);
       const outcomesPre = facilityAcquireResult?.outcomes || [];
       const holdsPre = facilityAcquireResult?.holds || [];
       const facilitiesPre = holdsPre.map((hold, idx) =>
@@ -1795,41 +1779,14 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     }
 
     fenceReleaseAttempted = true;
-    try {
-      await releaseFence(
-        { checkoutId, attemptId: fenceCtx.attemptId },
-        { ...deps, now: clock() }
-      );
-    } catch (releaseErr) {
-      // No success; leave resources; leave exact open fence retryable.
-      throw mapThrownError(releaseErr);
-    }
-
-    // B2: the released fence no longer carries the commercial-stay key, so its
-    // cross-checkout index entry is gone. Transfer the key to a durable
-    // commercial-stay claim so protection survives the preparation fence release
-    // for the entire chargeable PaymentIntent lifecycle.
-    if (derivedCommercialStayKey && typeof guardService.acquireCommercialStayLiveClaim === 'function') {
-      const claim = await guardService.acquireCommercialStayLiveClaim({
-        checkoutId,
-        guestEmail: session.guestEmail || (snap.guestInfo && snap.guestInfo.email) || null,
-        entityType: snap.entityType || 'cabin',
-        entityId: snap.cabinId || snap.cabinTypeId || '',
-        checkInDateOnly:
-          snap.checkInDateOnly || (snap.checkInISO ? snap.checkInISO.slice(0, 10) : ''),
-        checkOutDateOnly:
-          snap.checkOutDateOnly || (snap.checkOutISO ? snap.checkOutISO.slice(0, 10) : ''),
-        quoteSnapshotHash: H0,
-        generation: Number(session.sessionVersion) || 1,
-        startedAt: attemptStartedAt,
-        bundleValidUntil
-      });
-      if (!claim.ok) {
-        throw new CheckoutResourceBundleError(
-          'DUPLICATE_STAY_CONFLICT',
-          'A live payment session already exists for this stay',
-          { commercialStayKey: claim.key, checkoutId }
+    if (!input.commercialStayKey) {
+      try {
+        await releaseFence(
+          { checkoutId, attemptId: fenceCtx.attemptId },
+          { ...deps, now: clock() }
         );
+      } catch (releaseErr) {
+        throw mapThrownError(releaseErr);
       }
     }
 
@@ -1851,10 +1808,6 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     };
   } catch (err) {
     const mapped = err instanceof CheckoutResourceBundleError ? err : mapThrownError(err);
-
-    // B2: the commercial-stay coordination key lives on the fence document and is
-    // cleared automatically when the fence is released/failed/expired. No separate
-    // claim document is created here, so no separate release is required.
 
     // Release failure: leave resources and any still-open exact fence for retry.
     if (fenceReleaseAttempted) {
@@ -1992,17 +1945,6 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
     );
   }
 
-  // --- B2 commercial-stay coordination key (carried on the authoritative fence) ---
-  const guardService = getGuardService(deps);
-  const snap = session.quoteSnapshot || {};
-  const derivedCommercialStayKey =
-    (commercialStayKey != null && String(commercialStayKey).trim() !== ''
-      ? String(commercialStayKey).trim()
-      : null) ||
-    (typeof guardService.deriveCommercialStayKeyFromSession === 'function'
-      ? guardService.deriveCommercialStayKeyFromSession(session)
-      : null);
-
   // --- Acquire fence (carries commercialStayKey; enforces cross-checkout exclusivity) ---
   let fence;
   try {
@@ -2011,7 +1953,7 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
         checkoutId,
         quoteSnapshotHash: H0,
         bundleValidUntil,
-        commercialStayKey: derivedCommercialStayKey
+        commercialStayKey: input.commercialStayKey
       },
       { ...deps, now: clock() }
     );
@@ -2689,6 +2631,7 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
     voucherContract = assertVoucherSnapshotContract(session, finalSnap.snapshot);
 
     if (typeof deps.beforeFenceRelease === 'function') {
+      fenceReleaseAttempted = Boolean(input.commercialStayKey);
       const outcomesPre = facilityAcquireResult?.outcomes || [];
       const holdsPre = facilityAcquireResult?.holds || [];
       const facilitiesPre = holdsPre.map((hold, idx) =>
@@ -2731,13 +2674,15 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
     }
 
     fenceReleaseAttempted = true;
-    try {
-      await releaseFence(
-        { checkoutId, attemptId: fenceCtx.attemptId },
-        { ...deps, now: clock() }
-      );
-    } catch (releaseErr) {
-      throw mapThrownError(releaseErr);
+    if (!input.commercialStayKey) {
+      try {
+        await releaseFence(
+          { checkoutId, attemptId: fenceCtx.attemptId },
+          { ...deps, now: clock() }
+        );
+      } catch (releaseErr) {
+        throw mapThrownError(releaseErr);
+      }
     }
 
     const outcomes = facilityAcquireResult?.outcomes || [];

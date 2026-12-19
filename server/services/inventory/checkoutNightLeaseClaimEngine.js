@@ -249,7 +249,8 @@ function createCheckoutNightLeaseClaimEngine(adapter) {
     acquisitionId,
     expiresAt,
     now,
-    session = null
+    session = null,
+    previousClaim
   }) {
     await assertAcquisitionFence({ leaseId, acquisitionId, now, session });
     if (!isValidExpiresAt(expiresAt)) {
@@ -263,11 +264,20 @@ function createCheckoutNightLeaseClaimEngine(adapter) {
     if (!nextCheckout || !nextLease || !nextAcq) {
       throw createEngineError(ERR.VALIDATION, 'checkoutId, leaseId and acquisitionId required for takeover');
     }
+    const { protectedLeaseOwnsResource } = require('../checkout/checkoutResourceLeaseService');
+    if (await protectedLeaseOwnsResource(previousClaim.checkoutId, {
+      'resourceLease.accommodation.leaseId': previousClaim.leaseId
+    }, session)) {
+      return null;
+    }
     return ClaimModel.findOneAndUpdate(
       {
         [resourceField]: resourceOid,
         night: nightDate,
+        _id: previousClaim._id,
         ownerType: 'checkout',
+        checkoutId: previousClaim.checkoutId,
+        leaseId: previousClaim.leaseId,
         expiresAt: { $lte: now }
       },
       {
@@ -806,7 +816,8 @@ function createCheckoutNightLeaseClaimEngine(adapter) {
             acquisitionId: acquisition,
             expiresAt,
             now: clock,
-            session
+            session,
+            previousClaim: classified.claim
           });
           if (!taken) {
             classified = await classifyNight({

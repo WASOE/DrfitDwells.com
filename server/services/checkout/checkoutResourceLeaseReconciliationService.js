@@ -3,7 +3,8 @@
  * No scheduler. Callers invoke explicitly (tests / future ops). Never auto-runs.
  *
  * Cancellation is claimed (active → cancel_pending) BEFORE any Stripe cancel.
- * Only a proven cancelled or missing PI may authorize exact resource release.
+ * Only proven cancellation (or a lease that never started a Stripe create)
+ * may authorize exact resource release.
  */
 'use strict';
 
@@ -26,15 +27,12 @@ const CANCELLABLE_PI = new Set([
 
 async function tryRetrievePi(stripe, paymentIntentId) {
   if (!stripe?.paymentIntents?.retrieve || !paymentIntentId) {
-    return { ok: false, pi: null, ambiguous: false };
+    return { ok: false, pi: null, ambiguous: true };
   }
   try {
     const pi = await stripe.paymentIntents.retrieve(String(paymentIntentId));
-    return { ok: true, pi, ambiguous: false };
+    return { ok: pi?.id === String(paymentIntentId), pi, ambiguous: pi?.id !== String(paymentIntentId) };
   } catch (err) {
-    if (err?.code === 'resource_missing' || /No such payment_intent/i.test(err?.message || '')) {
-      return { ok: true, pi: null, ambiguous: false };
-    }
     return { ok: false, pi: null, ambiguous: true, error: err };
   }
 }
@@ -78,8 +76,9 @@ async function tryCancelPi(stripe, paymentIntentId, existingPi = null, deps = {}
     await deps.beforeStripeCancel({ paymentIntentId, pi });
   }
   try {
-    await stripe.paymentIntents.cancel(String(paymentIntentId));
-    return { attempted: true, cancelled: true, ambiguous: false, status: 'canceled' };
+    const canceled = await stripe.paymentIntents.cancel(String(paymentIntentId));
+    const confirmed = canceled?.id === String(paymentIntentId) && canceled.status === 'canceled';
+    return { attempted: true, cancelled: confirmed, ambiguous: !confirmed, status: canceled?.status };
   } catch (err) {
     const again = await tryRetrievePi(stripe, paymentIntentId);
     if (again.pi?.status === 'succeeded' || again.pi?.status === 'processing') {
@@ -145,6 +144,10 @@ async function reconcileOneResourceLease({ sessionDoc, stripe }, deps = {}) {
   }
 
   const lease = session.resourceLease;
+  if (lease.status === 'released') {
+    await releaseExactResourceLeaseGeneration({ checkoutId, expectedGeneration: generation }, deps);
+    return { checkoutId, outcome: 'already_released' };
+  }
   if (!['active', 'cancel_pending'].includes(String(lease.status))) {
     return { checkoutId, outcome: 'skipped_status', status: lease.status };
   }
@@ -153,9 +156,18 @@ async function reconcileOneResourceLease({ sessionDoc, stripe }, deps = {}) {
     await markPaidKeepResources({ checkoutId, expectedGeneration: generation }, deps);
     return { checkoutId, outcome: 'marked_paid_session' };
   }
+  if (lease.paymentCreateKey) {
+    const { recordUnresolvedResourceLeasePayment } = require('./checkoutResourceLeaseService');
+    await recordUnresolvedResourceLeasePayment(session, null, deps);
+    return { checkoutId, outcome: 'needs_review' };
+  }
 
-  const paymentIntentId =
-    lease.paymentIntentId || session.canonicalPaymentIntentId || null;
+  const leasePiId = lease.paymentIntentId || null;
+  const canonicalPiId = session.canonicalPaymentIntentId || null;
+  if (leasePiId && canonicalPiId && leasePiId !== canonicalPiId) {
+    return { checkoutId, outcome: 'needs_review', reason: 'payment_identity_mismatch' };
+  }
+  const paymentIntentId = leasePiId || canonicalPiId;
 
   let retrieved = { ok: true, pi: null, ambiguous: false };
   if (paymentIntentId) {

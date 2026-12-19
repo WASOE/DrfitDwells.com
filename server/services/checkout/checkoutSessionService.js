@@ -175,7 +175,7 @@ function normalizeCheckoutSessionInput(input = {}) {
     voucherCode: normalizePromoOrVoucherCode(input.voucherCode),
     stayCreditCode: normalizePromoOrVoucherCode(input.stayCreditCode),
     guestEmail:
-      (trimString(input.guestEmail) || trimString(input.guestInfo && input.guestInfo.email)).toLowerCase() || null
+      (trimString(input.guestInfo?.email) || trimString(input.guestEmail)).toLowerCase() || null
   };
 
   return normalized;

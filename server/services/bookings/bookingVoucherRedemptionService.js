@@ -1,7 +1,10 @@
 const crypto = require('crypto');
 const GiftVoucher = require('../../models/GiftVoucher');
 const GiftVoucherRedemption = require('../../models/GiftVoucherRedemption');
-const { reserveVoucherAmount, confirmReservedRedemption, releaseReservedRedemption } = require('../giftVouchers/giftVoucherLedgerService');
+const {
+  reserveVoucherAmount, confirmReservedRedemption, confirmVoucherRedemptionV1, releaseReservedRedemption
+} = require('../giftVouchers/giftVoucherLedgerService');
+const { LEDGER_PROTOCOL_VERSION_V1 } = GiftVoucherRedemption;
 const {
   assertIntegerCents,
   evaluateVoucherForBookingAmount
@@ -72,9 +75,16 @@ async function previewVoucherApplication({
         totalValueCents,
         giftVoucherId
       });
+      const attachedLease = existing.ledgerProtocolVersion === LEDGER_PROTOCOL_VERSION_V1 &&
+        await require('../../models/CheckoutSession').exists({
+          checkoutId: checkoutId.trim(),
+          'resourceLease.voucherRedemptionId': existing._id,
+          'quoteSnapshot.voucherCode': normalizedVoucherCode,
+          'quoteSnapshot.totalValueCents': totalValueCents
+        });
       if (
         String(existing.giftVoucherId) !== giftVoucherId ||
-        existing.reservationKey !== expectedReservationKey
+        (!attachedLease && existing.reservationKey !== expectedReservationKey)
       ) {
         return {
           ok: false,
@@ -114,6 +124,7 @@ async function releaseExpiredVoucherReservations({
   const scanNow = toDate(now);
   const stale = await GiftVoucherRedemption.find({
     status: 'reserved',
+    ledgerProtocolVersion: { $ne: LEDGER_PROTOCOL_VERSION_V1 },
     expiresAt: { $lte: scanNow }
   })
     .sort({ expiresAt: 1 })
@@ -334,6 +345,10 @@ async function releaseVoucherReservation({ redemptionId, reason, actor = 'system
 }
 
 async function confirmVoucherReservation({ redemptionId, actor = 'system', note }) {
+  const redemption = await GiftVoucherRedemption.findById(redemptionId).select('ledgerProtocolVersion').lean();
+  if (redemption?.ledgerProtocolVersion === LEDGER_PROTOCOL_VERSION_V1) {
+    return confirmVoucherRedemptionV1({ redemptionId, actor, note });
+  }
   return confirmReservedRedemption({ redemptionId, actor, note });
 }
 

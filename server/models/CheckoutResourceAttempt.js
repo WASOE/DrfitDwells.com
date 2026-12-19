@@ -8,7 +8,7 @@
  */
 const mongoose = require('mongoose');
 
-const ATTEMPT_STATUSES = Object.freeze(['open', 'released', 'failed', 'expired']);
+const ATTEMPT_STATUSES = Object.freeze(['open', 'leased', 'released', 'failed', 'expired']);
 
 const AUTHORITATIVE_LIVE_INDEX_SPEC = Object.freeze({
   keys: Object.freeze({ checkoutId: 1 }),
@@ -22,10 +22,8 @@ const AUTHORITATIVE_LIVE_INDEX_SPEC = Object.freeze({
 
 // B2 — cross-checkout commercial-stay live claim. Two public direct checkouts
 // for the same guest/entity/dates can hold at most one live commercial-stay
-// claim, even with different checkoutIds. The authoritative preparation fence
-// also carries `commercialStayKey` while it is live; the durable claim document
-// (namespaced checkoutId `commercial:<checkoutId>`) carries it through the
-// chargeable PaymentIntent lifecycle after the preparation fence is released.
+// claim, even with different checkoutIds. The same indexed attempt owns the
+// key during preparation and after its exact resource lease is attached.
 const COMMERCIAL_STAY_LIVE_INDEX_SPEC = Object.freeze({
   keys: Object.freeze({ commercialStayKey: 1 }),
   options: Object.freeze({
@@ -83,7 +81,7 @@ const checkoutResourceAttemptSchema = new mongoose.Schema(
       required: true,
       default: 'open'
     },
-    /** True iff status === open. Partial unique index uses equality on this field. */
+    /** True for open preparation fences and durable leased attempts. */
     isLive: {
       type: Boolean,
       required: true,
@@ -137,7 +135,7 @@ checkoutResourceAttemptSchema.index({ checkoutId: 1, generation: -1 });
 checkoutResourceAttemptSchema.set('autoIndex', false);
 
 checkoutResourceAttemptSchema.pre('validate', function syncIsLive(next) {
-  if (this.status === 'open') {
+  if (this.status === 'open' || this.status === 'leased') {
     this.isLive = true;
   } else if (
     this.status === 'released' ||

@@ -455,9 +455,21 @@ async function runStandaloneEntrypoint(runtime = {}) {
     };
   }
 
+  const { reconcileDueResourceLeases } = require('../services/checkout/checkoutResourceLeaseReconciliationService');
+  const { expireCheckoutResourceAttemptFences } = require('../services/checkout/checkoutResourceAttemptFenceService');
+  const Stripe = require('stripe');
+  const { STRIPE_API_VERSION } = require('../config/stripeApiVersion');
+  const stripe = env.STRIPE_SECRET_KEY
+    ? new Stripe(env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION })
+    : null;
+  const expireWithReconciliation = async ({ now }) => {
+    await reconcileDueResourceLeases({ stripe }, { now });
+    await expireCheckoutResourceAttemptFences({ now });
+    return expireAccommodationCheckoutHolds({ now });
+  };
   worker = createAccommodationCheckoutHoldExpiryWorker({
     getNow,
-    expireFn: expireFn || expireAccommodationCheckoutHolds,
+    expireFn: expireFn || expireWithReconciliation,
     log: logEvent,
     setTimeoutFn:
       typeof runtime.setTimeoutFn === 'function' ? runtime.setTimeoutFn : setTimeout,

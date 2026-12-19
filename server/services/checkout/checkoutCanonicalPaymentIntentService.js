@@ -112,12 +112,20 @@ async function tryCancelPaymentIntent(stripe, paymentIntentId, existingPi = null
     }
   }
   const status = pi?.status || null;
+  if (pi?.id !== String(paymentIntentId)) {
+    return { attempted: false, cancelled: false, status: null };
+  }
+  if (status === 'canceled') return { attempted: false, cancelled: true, status };
   if (!CANCELLABLE_PAYMENT_INTENT_STATUSES.has(status)) {
     return { attempted: false, cancelled: false, status };
   }
   try {
-    await stripe.paymentIntents.cancel(String(paymentIntentId));
-    return { attempted: true, cancelled: true, status: 'canceled' };
+    const canceled = await stripe.paymentIntents.cancel(String(paymentIntentId));
+    return {
+      attempted: true,
+      cancelled: canceled?.id === String(paymentIntentId) && canceled.status === 'canceled',
+      status: canceled?.status || null
+    };
   } catch {
     return { attempted: true, cancelled: false, status };
   }
@@ -157,6 +165,13 @@ async function supersedeCanonicalPaymentIntent({ session, reason = null, stripe 
   }
 
   const cancelResult = await tryCancelPaymentIntent(stripe, paymentIntentId, existingPi);
+  if (!cancelResult.cancelled) {
+    throw new CheckoutSessionError(
+      CHECKOUT_SESSION_ERROR_CODES.CANONICAL_PAYMENT_INTENT_MISMATCH,
+      'PaymentIntent cancellation is unresolved; canonical payment retained',
+      { checkoutId: session.checkoutId, paymentIntentId }
+    );
+  }
   appendSupersededId(session, paymentIntentId);
   session.canonicalPaymentIntentId = null;
   session.paymentIntentGeneration = (Number(session.paymentIntentGeneration) || 0) + 1;
@@ -169,32 +184,11 @@ async function supersedeCanonicalPaymentIntent({ session, reason = null, stripe 
   }
   await saveSession(session);
 
-  // B2 defect 5: never release commercial-stay protection before verified
-  // cancellation or a definitive unpaid outcome. The PI may still be chargeable
-  // (processing / requires_* / retrieve failure) — retain the claim in that case.
-  const finalStatus = cancelResult.status || existingPi?.status || null;
-  const definitivelyUnpaid =
-    cancelResult.cancelled ||
-    finalStatus === 'canceled' ||
-    finalStatus === 'cancelled' ||
-    finalStatus === 'requires_payment_method' ||
-    finalStatus === null; // retrieve failed with no known chargeable state
-  try {
-    if (session.__commercialStayClaim?.ok && definitivelyUnpaid) {
-      const guard = require('./commercialStayGuardService');
-      await guard.releaseCommercialStayLiveClaim({
-        checkoutId: session.checkoutId, reason: 'superseded_verified_unpaid'
-      });
-      session.__commercialStayClaim = null;
-    }
-  } catch { /* best-effort; the PI or journey logic is the authority */ }
-
   return {
     supersededPaymentIntentId: String(paymentIntentId),
     cancelAttempted: cancelResult.attempted,
     cancelSucceeded: cancelResult.cancelled,
-    status: finalStatus,
-    claimRetained: Boolean(session.__commercialStayClaim?.ok),
+    status: cancelResult.status,
     reason
   };
 }
@@ -787,20 +781,9 @@ async function clearCanonicalForNoPayment({ session, stripe }) {
     await supersedeCanonicalPaymentIntent({ session, reason: 'no_payment_required', stripe });
     await saveSession(session);
   }
-  // B2: a zero-due / voucher-only path is a definitive unpaid outcome (no
-  // chargeable PI), so the durable commercial-stay claim is safe to release.
-  if (session.__commercialStayClaim?.ok && !session.canonicalPaymentIntentId) {
-    try {
-      const guard = require('./commercialStayGuardService');
-      await guard.releaseCommercialStayLiveClaim({
-        checkoutId: session.checkoutId, reason: 'no_payment_required'
-      });
-      session.__commercialStayClaim = null;
-    } catch { void 0; }
-  }
 }
 
-async function tryReuseCanonicalPaymentIntent({ session, stripe, redemptionId }) {
+async function tryReuseCanonicalPaymentIntent({ session, stripe, redemptionId, persist = true }) {
   const paymentIntentId = session.canonicalPaymentIntentId;
   if (!paymentIntentId || !stripe?.paymentIntents?.retrieve) {
     return null;
@@ -825,9 +808,11 @@ async function tryReuseCanonicalPaymentIntent({ session, stripe, redemptionId })
     return { pi, reuse: false, succeeded: false, processing: false };
   }
 
-  session.status = 'pi_active';
-  session.paymentStatus = 'unpaid';
-  await saveSession(session);
+  if (persist) {
+    session.status = 'pi_active';
+    session.paymentStatus = 'unpaid';
+    await saveSession(session);
+  }
 
   return {
     pi,
@@ -932,42 +917,11 @@ async function ensureCanonicalPaymentIntentLegacy({
   let session = sessionResult.session;
   assertSessionUsable(session);
 
-  // B2: pre-payment commercial-stay guard. Atomically acquire the exclusive live claim
-  // before any PaymentIntent is created/reused. The unique index enforces cross-checkout
-  // exclusivity at the DB level — a concurrent request for the same guest/stay gets E11000
-  // and is refused.
-  // Only paid checkouts are guarded — a duplicate charge is only possible when there is an
-  // amount to charge; zero-due promo / full-voucher checkouts (no charge) are exempt.
-  const guardRequiresClaim = Number(session.stripeAmountCents || 0) > 0;
-  if (guardRequiresClaim) {
-    const guard = require('./commercialStayGuardService');
-    const snapshot = session.quoteSnapshot || {};
-    const claim = await guard.acquireCommercialStayLiveClaim({
-      checkoutId: session.checkoutId,
-      guestEmail: session.guestEmail || (snapshot.guestInfo && snapshot.guestInfo.email) || null,
-      entityType: snapshot.entityType || 'cabin',
-      entityId: snapshot.cabinId || snapshot.cabinTypeId || '',
-      checkInDateOnly:
-        snapshot.checkInDateOnly || (snapshot.checkInISO ? snapshot.checkInISO.slice(0, 10) : ''),
-      checkOutDateOnly:
-        snapshot.checkOutDateOnly || (snapshot.checkOutISO ? snapshot.checkOutISO.slice(0, 10) : ''),
-      // Canonical stayFingerprint (buildStayFingerprint) matches genuine Booking /
-      // CheckoutSession records for the read-only conflict check.
-      commercialStayFingerprint: session.stayFingerprint || null,
-      quoteSnapshotHash: session.quoteSnapshotHash || '',
-      generation: Number(session.sessionVersion) || 1,
-      startedAt: session.createdAt || new Date(),
-      bundleValidUntil: new Date(Date.now() + 86_400_000)
-    });
-    if (!claim.ok) {
-      throw new CheckoutSessionError(
-        CHECKOUT_SESSION_ERROR_CODES.DUPLICATE_STAY_CONFLICT,
-        'A live payment session already exists for this stay',
-        { commercialStayKey: claim.key, checkoutId: session.checkoutId }
-      );
-    }
-    // Stash the claim on the session so downstream failure paths can release it.
-    session.__commercialStayClaim = claim;
+  if (require('./checkoutResourceLeaseService').sessionHasSnapshotProtectedLease(session)) {
+    throw new CheckoutSessionError(
+      CHECKOUT_SESSION_ERROR_CODES.CANONICAL_PAYMENT_INTENT_MISMATCH,
+      'Payment preparation for this protected checkout requires the resource lease gate'
+    );
   }
 
   // Refuse voucher attach / quote drift after a payment already succeeded on this session.
@@ -1231,7 +1185,6 @@ async function acquireAndAttachResourceLease({ session, deps, commercialStayKey 
   const orchMod = require(path.join(__dirname, 'resourceAttemptOrchestrator.js'));
   const prepareNonVoucher = orchMod['prepareCheckout' + 'ResourceBundle'];
   const prepareWithVoucher = orchMod['prepareCheckout' + 'ResourceBundleWithVoucher'];
-  const BundleError = orchMod.CheckoutResourceBundleError;
 
   const expectedSessionVersion = Number(session.sessionVersion) || 1;
   const quoteSnapshotHash = String(session.quoteSnapshotHash || '');
@@ -1243,14 +1196,14 @@ async function acquireAndAttachResourceLease({ session, deps, commercialStayKey 
     ...deps,
     clock: deps.clock || (() => new Date()),
     beforeFenceRelease: async (bundleCtx) => {
-      try {
-        await leaseService.attachResourceLeaseFromBundle(
+      await leaseService.attachResourceLeaseFromBundle(
           {
             checkoutId: session.checkoutId,
             expectedSessionVersion,
             quoteSnapshotHash,
             bundle: {
               ...bundleCtx,
+              commercialStayKey,
               quoteSnapshotHash: bundleCtx.quoteSnapshotHash || bundleCtx.H0,
               attemptId: bundleCtx.attemptId || bundleCtx.fenceCtx?.attemptId,
               generation: bundleCtx.generation || bundleCtx.fenceCtx?.generation,
@@ -1261,204 +1214,19 @@ async function acquireAndAttachResourceLease({ session, deps, commercialStayKey 
             }
           },
           deps
-        );
-      } catch (err) {
-        if (err?.code === leaseService.RESOURCE_LEASE_ERROR_CODES.RESOURCE_LEASE_SESSION_CAS_CONFLICT) {
-          throw err;
-        }
-        throw new leaseService.CheckoutResourceLeaseError(
-          leaseService.RESOURCE_LEASE_ERROR_CODES.RESOURCE_LEASE_SESSION_CAS_CONFLICT,
-          err?.message || 'Resource lease session CAS conflict',
-          { cause: err?.code || null, details: err?.details || null }
-        );
-      }
+      );
     }
   };
 
-  const prepareInput = { checkoutId: session.checkoutId };
-  if (commercialStayKey) {
-    prepareInput.commercialStayKey = String(commercialStayKey).trim();
-  }
-  try {
-    return await prepare(prepareInput, orchestratorDeps);
-  } catch (err) {
-    if (BundleError && err instanceof BundleError) throw err;
-    throw err;
-  }
+  return prepare({ checkoutId: session.checkoutId, commercialStayKey }, orchestratorDeps);
 }
 
-async function handleGatedStripeCreateFailure({
-  session,
-  stripe,
-  createdPi,
-  error,
-  knownRejection,
-  deps
-}) {
+function ambiguousPaymentOutcome(session, paymentIntentId = null) {
   const leaseService = require('./checkoutResourceLeaseService');
-  const generation = Number(session.resourceLease?.generation);
-  const hash = String(session.resourceLease?.quoteSnapshotHash || session.quoteSnapshotHash || '');
-
-  if (!knownRejection) {
-    throw new leaseService.CheckoutResourceLeaseError(
-      leaseService.RESOURCE_LEASE_ERROR_CODES.PAYMENT_INTENT_OUTCOME_AMBIGUOUS,
-      'Stripe PaymentIntent create outcome is ambiguous; resources retained',
-      {
-        checkoutId: session.checkoutId,
-        paymentIntentId: createdPi?.id || null,
-        cause: error?.message || String(error)
-      }
-    );
-  }
-
-  let live = await loadSessionOrThrow(session.checkoutId);
-  try {
-    await leaseService.claimLeaseCancellationPending(
-      {
-        checkoutId: session.checkoutId,
-        expectedGeneration: generation,
-        quoteSnapshotHash: hash,
-        paymentIntentId: createdPi?.id || live.canonicalPaymentIntentId || null,
-        expectedSessionVersion: live.sessionVersion,
-        reason: 'stripe_known_rejection',
-        allowNotDue: true
-      },
-      deps
-    );
-  } catch (_claimErr) {
-    throw error;
-  }
-
-  if (createdPi?.id) {
-    const retrieved = await tryCancelPaymentIntent(stripe, createdPi.id, createdPi);
-    if (!retrieved.cancelled && CANCELLABLE_PAYMENT_INTENT_STATUSES.has(retrieved.status)) {
-      throw new leaseService.CheckoutResourceLeaseError(
-        leaseService.RESOURCE_LEASE_ERROR_CODES.PAYMENT_INTENT_OUTCOME_AMBIGUOUS,
-        'Unable to prove PaymentIntent is non-usable after known rejection',
-        { paymentIntentId: createdPi.id, status: retrieved.status }
-      );
-    }
-  }
-
-  // B2: release the commercial-stay live claim before releasing the lease.
-  // Best-effort; the claim may already have been released (idempotent).
-  try {
-    const guard = require('./commercialStayGuardService');
-    await guard.releaseCommercialStayLiveClaim({
-      checkoutId: session.checkoutId,
-      reason: 'stripe_known_rejection'
-    });
-  } catch (_releaseErr) {
-    // Non-fatal; lease release is the authority for resource cleanup.
-  }
-
-  // B2: release the commercial-stay claim on definitive rejection.
-  try {
-    const guard = require('./commercialStayGuardService');
-    await guard.releaseCommercialStayLiveClaim({
-      checkoutId: session.checkoutId,
-      reason: 'stripe_known_rejection'
-    });
-  } catch (_relErr) {
-    // best-effort; the lease release is the authoritative resource release
-  }
-
-  await leaseService.releaseExactResourceLeaseGeneration(
-    {
-      checkoutId: session.checkoutId,
-      expectedGeneration: generation,
-      reason: 'stripe_known_rejection'
-    },
-    deps
-  );
-  throw error;
-}
-
-async function handleGatedBindFailure({ session, stripe, pi, leaseProof, deps }) {
-  const leaseService = require('./checkoutResourceLeaseService');
-  const live = await loadSessionOrThrow(session.checkoutId);
-  const generation = Number(live.resourceLease?.generation);
-  const hash = String(live.resourceLease?.quoteSnapshotHash || live.quoteSnapshotHash);
-
-  try {
-    await leaseService.claimLeaseCancellationPending(
-      {
-        checkoutId: live.checkoutId,
-        expectedGeneration: generation,
-        quoteSnapshotHash: String(live.quoteSnapshotHash || hash),
-        leaseQuoteSnapshotHash: String(
-          live.resourceLease?.quoteSnapshotHash || hash
-        ),
-        paymentIntentId: live.canonicalPaymentIntentId || live.resourceLease?.paymentIntentId || null,
-        expectedSessionVersion: live.sessionVersion,
-        reason: 'pi_bind_failed',
-        allowNotDue: true
-      },
-      deps
-    );
-  } catch (claimErr) {
-    throw new leaseService.CheckoutResourceLeaseError(
-      leaseService.RESOURCE_LEASE_ERROR_CODES.PAYMENT_INTENT_OUTCOME_AMBIGUOUS,
-      'PaymentIntent bind failed and cancellation could not be claimed',
-      { cause: claimErr?.code || null }
-    );
-  }
-
-  const cancel = await tryCancelPaymentIntent(stripe, pi.id, pi);
-  let latestStatus = cancel.status;
-  if (stripe?.paymentIntents?.retrieve) {
-    try {
-      const again = await stripe.paymentIntents.retrieve(String(pi.id));
-      latestStatus = again?.status || latestStatus;
-    } catch (_e) {
-      void _e;
-    }
-  }
-  if (latestStatus === 'succeeded' || latestStatus === 'processing') {
-    await leaseService.markResourceLeaseStatus(
-      {
-        checkoutId: live.checkoutId,
-        expectedGeneration: generation,
-        fromStatuses: ['cancel_pending', 'active'],
-        toStatus: 'paid'
-      },
-      deps
-    );
-    throw new leaseService.CheckoutResourceLeaseError(
-      leaseService.RESOURCE_LEASE_ERROR_CODES.PAYMENT_INTENT_OUTCOME_AMBIGUOUS,
-      'Payment won after bind failure; resources retained'
-    );
-  }
-  if (cancel.cancelled || latestStatus === 'canceled' || latestStatus === 'cancelled') {
-    // B2: release the commercial-stay claim on definitive cancel.
-    try {
-      const guard = require('./commercialStayGuardService');
-      await guard.releaseCommercialStayLiveClaim({
-        checkoutId: live.checkoutId,
-        reason: 'pi_bind_cancelled'
-      });
-    } catch (_relErr) {
-      // best-effort
-    }
-
-    await leaseService.releaseExactResourceLeaseGeneration(
-      {
-        checkoutId: live.checkoutId,
-        expectedGeneration: generation,
-        reason: 'pi_claim_failed_after_cancel',
-        canonicalPaymentIntentId: pi.id
-      },
-      deps
-    );
-    throw new CheckoutSessionError(
-      CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_CONCURRENCY_CONFLICT,
-      'PaymentIntent claim failed after create; resources released after cancel'
-    );
-  }
-
-  throw new leaseService.CheckoutResourceLeaseError(
+  return new leaseService.CheckoutResourceLeaseError(
     leaseService.RESOURCE_LEASE_ERROR_CODES.PAYMENT_INTENT_OUTCOME_AMBIGUOUS,
-    'PaymentIntent created but claim failed; cancellation unproven; resources retained'
+    'PaymentIntent outcome is unresolved; resources retained',
+    { checkoutId: session.checkoutId, paymentIntentId }
   );
 }
 
@@ -1482,6 +1250,7 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
     ...restDeps,
     clock: typeof clock === 'function' ? clock : () => new Date(),
     resourceLeaseGateEnabled: true,
+    commercialStayRequired: true,
     stripe,
     attachPaymentIntent
   };
@@ -1549,25 +1318,13 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
       acceptLanguage: null
     },
     expectedSessionVersion: Number(session.sessionVersion) || 1,
-    stripe
+    stripe,
+    captureNoPaymentIntent: true
   });
   session = finalizePrep.session || session;
 
-  // B2: derive commercialStayKey from session data and pass through to
-  // the resource-attempt orchestrator so the unique index on the attempt
-  // document enforces cross-checkout exclusivity for the same commercial stay.
-  let commercialStayKey = null;
-  if (Number(session.stripeAmountCents || 0) > 0) {
-    const guard = require('./commercialStayGuardService');
-    const snapshot = session.quoteSnapshot || {};
-    commercialStayKey = guard.deriveCommercialStayKey({
-      guestEmail: session.guestEmail || (snapshot.guestInfo && snapshot.guestInfo.email) || null,
-      entityType: snapshot.entityType || 'cabin',
-      entityId: snapshot.cabinId || snapshot.cabinTypeId || '',
-      checkInDateOnly: snapshot.checkInDateOnly || (snapshot.checkInISO ? snapshot.checkInISO.slice(0, 10) : ''),
-      checkOutDateOnly: snapshot.checkOutDateOnly || (snapshot.checkOutISO ? snapshot.checkOutISO.slice(0, 10) : '')
-    });
-  }
+  const guard = require('./commercialStayGuardService');
+  const commercialIdentity = guard.commercialStayIdentityFromSession(session);
 
   // Acquire resources + attach durable lease under fence (before Stripe).
   // Reuse existing active lease for same hash/generation when present.
@@ -1584,55 +1341,35 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
         'Resource lease cancellation/review is pending; cannot create a new payment intent'
       );
     }
-    await acquireAndAttachResourceLease({ session, deps, commercialStayKey });
+    if (existingLease?.status === 'released') {
+      await leaseService.releaseExactResourceLeaseGeneration({
+        checkoutId: session.checkoutId,
+        expectedGeneration: existingLease.generation
+      }, deps);
+    }
+    if (session.canonicalPaymentIntentId || (existingLease && existingLease.status !== 'released')) {
+      throw ambiguousPaymentOutcome(session, session.canonicalPaymentIntentId);
+    }
+    await guard.assertNoCommercialStayConflict({
+      ...commercialIdentity,
+      checkoutId: session.checkoutId,
+      includePaymentPrep: true
+    });
+    await acquireAndAttachResourceLease({ session, deps, commercialStayKey: commercialIdentity.commercialStayKey });
     session = await loadSessionOrThrow(session.checkoutId);
   }
 
-  // Verify real resources before any Stripe work / client-secret return.
-  let leaseProof;
-  try {
-    leaseProof = await leaseService.verifyActiveResourceLeaseForPayment(
-      {
-        session,
-        requireMinRemainingMs: leaseService.DEFAULT_RESOURCE_LEASE_MINIMUM_REMAINING_MS
-      },
-      deps
-    );
-  } catch (err) {
-    throw err;
+  if (session.resourceLease.paymentCreateKey) {
+    throw ambiguousPaymentOutcome(session);
   }
+  await leaseService.verifyActiveResourceLeaseForPayment({ session }, deps);
 
   const snapshot = session.quoteSnapshot || {};
   // Apply choice before card/no-card branching so split consent is validated early.
   session = await applyPaymentChoiceFromEnsureInput(session, input);
 
-  // A user can switch payment terms after a full-payment PI was prepared.
-  // That PI cannot be rebound to the split identity (or vice versa), so
-  // supersede only the mismatching, still-cancellable canonical PI and clear
-  // its lease reference before creating the new identity.
-  if (session.canonicalPaymentIntentId && session.resourceLease?.paymentIntentId) {
-    const existingPi = await stripe.paymentIntents.retrieve(
-      String(session.canonicalPaymentIntentId)
-    );
-    const match = paymentIntentMatchesSession(existingPi, session);
-    if (!match.ok) {
-      if (TERMINAL_NON_CANCEL_PI_STATUSES.has(existingPi.status)) {
-        throw new CheckoutSessionError(
-          CHECKOUT_SESSION_ERROR_CODES.CANONICAL_PAYMENT_INTENT_MISMATCH,
-          'Paid payment intent does not match the current payment choice',
-          { checkoutId: session.checkoutId, reason: match.message }
-        );
-      }
-      await supersedeCanonicalPaymentIntent({
-        session,
-        reason: 'payment_choice_changed',
-        stripe
-      });
-      session = await loadSessionOrThrow(session.checkoutId);
-      session.resourceLease.paymentIntentId = null;
-      await saveSession(session);
-      session = await loadSessionOrThrow(session.checkoutId);
-    }
+  if (String(session.canonicalPaymentIntentId || '') !== String(session.resourceLease.paymentIntentId || '')) {
+    throw ambiguousPaymentOutcome(session, session.canonicalPaymentIntentId);
   }
 
   const needsCard = Number(session.stripeAmountCents || 0) > 0;
@@ -1648,19 +1385,7 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
 
   if (noPaymentRequired) {
     if (session.canonicalPaymentIntentId) {
-      await clearCanonicalForNoPayment({ session, stripe });
-      session = await loadSessionOrThrow(session.checkoutId);
-    }
-    // B2: no payment needed — release the commercial-stay claim so another
-    // checkout for the same stay is not blocked by a zero-due session.
-    try {
-      const guard = require('./commercialStayGuardService');
-      await guard.releaseCommercialStayLiveClaim({
-        checkoutId: session.checkoutId,
-        reason: 'no_payment_required'
-      });
-    } catch (_relErr) {
-      // best-effort; claim may have been released by the orchestrator already
+      throw ambiguousPaymentOutcome(session, session.canonicalPaymentIntentId);
     }
     return buildEnsureDtoWithLease(session, {
       noPaymentRequired: true,
@@ -1683,17 +1408,16 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
     : null;
 
   // Same generation reuse / lost-response replay.
-  if (
-    session.canonicalPaymentIntentId &&
-    session.resourceLease?.paymentIntentId &&
-    String(session.canonicalPaymentIntentId) === String(session.resourceLease.paymentIntentId) &&
-    Number(session.resourceLease.generation) === Number(leaseProof.generation)
-  ) {
-    const reuseResult = await tryReuseCanonicalPaymentIntent({
-      session,
-      stripe,
-      redemptionId
-    });
+  if (session.canonicalPaymentIntentId) {
+    const existingId = String(session.canonicalPaymentIntentId);
+    await leaseService.verifyActiveResourceLeaseForPayment({ session }, deps);
+    let reuseResult;
+    try {
+      reuseResult = await tryReuseCanonicalPaymentIntent({ session, stripe, redemptionId, persist: false });
+    } catch {
+      throw ambiguousPaymentOutcome(session, existingId);
+    }
+    if (reuseResult?.pi?.id !== existingId) throw ambiguousPaymentOutcome(session, existingId);
     if (reuseResult?.reuse) {
       const {
         assertFinalizeIntentAvailableForPi,
@@ -1707,13 +1431,10 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
       });
       // Re-verify lease before returning client secret.
       session = await loadSessionOrThrow(session.checkoutId);
-      await leaseService.verifyActiveResourceLeaseForPayment(
-        {
-          session,
-          requireMinRemainingMs: leaseService.DEFAULT_RESOURCE_LEASE_MINIMUM_REMAINING_MS
-        },
-        deps
-      );
+      if (String(session.canonicalPaymentIntentId) !== existingId ||
+          !paymentIntentMatchesSession(reuseResult.pi, session, redemptionId).ok) {
+        throw ambiguousPaymentOutcome(session, existingId);
+      }
       if (redemptionId) {
         await attachCanonicalPaymentIntentToVoucher({
           redemptionId,
@@ -1721,6 +1442,7 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
           attachPaymentIntent
         });
       }
+      await leaseService.verifyActiveResourceLeaseForPayment({ session }, deps);
       return buildEnsureDtoWithLease(session, {
         clientSecret: reuseResult.pi.client_secret,
         idempotentReplay: true,
@@ -1737,13 +1459,10 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
         );
       }
       session = await loadSessionOrThrow(session.checkoutId);
-      await leaseService.verifyActiveResourceLeaseForPayment(
-        {
-          session,
-          requireMinRemainingMs: 0
-        },
-        deps
-      );
+      if (String(session.canonicalPaymentIntentId) !== existingId) {
+        throw ambiguousPaymentOutcome(session, existingId);
+      }
+      await leaseService.verifyActiveResourceLeaseForPayment({ session }, deps);
       return buildEnsureDtoWithLease(session, {
         clientSecret: reuseResult.pi?.client_secret || null,
         idempotentReplay: true,
@@ -1751,18 +1470,9 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
         canonicalPaymentIntentSucceeded: Boolean(reuseResult.succeeded)
       });
     }
-  }
-
-  // Expired generation must never return an old client secret.
-  if (
-    session.canonicalPaymentIntentId &&
-    session.resourceLease &&
-    Number(session.resourceLease.generation) !== Number(leaseProof.generation)
-  ) {
-    throw new leaseService.CheckoutResourceLeaseError(
-      leaseService.RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_MISMATCH,
-      'Canonical PaymentIntent generation does not match the active resource lease'
-    );
+    const disposition = await tryCancelPaymentIntent(stripe, existingId, reuseResult.pi);
+    if (!disposition.cancelled) throw ambiguousPaymentOutcome(session, existingId);
+    session = await leaseService.clearCanceledResourceLeasePayment(session, existingId, deps);
   }
 
   const { assertFinalizeIntentAvailableForPi } = require('./finalizeIntentService');
@@ -1770,7 +1480,7 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
 
   // Final pre-Stripe lease verification (fresh clock).
   session = await loadSessionOrThrow(session.checkoutId);
-  leaseProof = await leaseService.verifyActiveResourceLeaseForPayment(
+  const leaseProof = await leaseService.verifyActiveResourceLeaseForPayment(
     {
       session,
       requireMinRemainingMs: leaseService.DEFAULT_RESOURCE_LEASE_MINIMUM_REMAINING_MS
@@ -1794,32 +1504,58 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
   // PaymentIntent is created. Refresh the CAS version after that persistence so
   // the bind claims the current session rather than self-conflicting.
   session = await loadSessionOrThrow(session.checkoutId);
-  const versionForClaim = Number(session.sessionVersion);
-  leaseProof = await leaseService.verifyActiveResourceLeaseForPayment(
-    {
-      session,
-      requireMinRemainingMs: leaseService.DEFAULT_RESOURCE_LEASE_MINIMUM_REMAINING_MS
-    },
-    deps
+  if (session.quoteSnapshotHash !== createArgs.quoteSnapshotHash ||
+      Number(session.resourceLease?.generation) !== leaseGeneration ||
+      Number(session.paymentIntentGeneration || 0) !== Number(createArgs.paymentIntentGeneration || 0) ||
+      String(session.finalizeIntentHash || '') !== createArgs.metadata.finalizeIntentHash ||
+      !paymentIntentMatchesSession({ amount: createArgs.amountCents, currency: createArgs.currency, metadata: createArgs.metadata }, session, redemptionId).ok) {
+    throw ambiguousPaymentOutcome(session);
+  }
+  await leaseService.verifyActiveResourceLeaseForPayment({ session }, deps);
+  const createKey = buildPaymentIntentIdempotencyKey(
+    session.checkoutId, session.quoteSnapshotHash, leaseGeneration, createArgs.paymentIdentity
+  );
+  session = await leaseService.beginResourceLeasePaymentCreate(
+    session, `${createKey}:economic:${Number(session.paymentIntentGeneration || 0)}`, deps
   );
 
   let pi;
   try {
     pi = await createStripePaymentIntent(stripe, createArgs);
   } catch (createErr) {
-    const known =
+    const cardRejected =
       createErr?.type === 'StripeCardError' ||
       createErr?.code === 'card_declined' ||
       createErr?.rawType === 'card_error' ||
       createErr?.knownRejection === true;
-    await handleGatedStripeCreateFailure({
-      session,
-      stripe,
-      createdPi: null,
-      error: createErr,
-      knownRejection: known,
-      deps
-    });
+    const rejectedPi = createErr?.payment_intent || createErr?.raw?.payment_intent;
+    const rejectedId = typeof rejectedPi === 'string' ? rejectedPi : rejectedPi?.id;
+    if (cardRejected && (!rejectedPi || (rejectedId &&
+        (await tryCancelPaymentIntent(stripe, rejectedId, typeof rejectedPi === 'object' ? rejectedPi : null)).cancelled))) {
+      await leaseService.claimLeaseCancellationPending({
+        checkoutId: session.checkoutId,
+        expectedGeneration: leaseGeneration,
+        quoteSnapshotHash: session.quoteSnapshotHash,
+        expectedSessionVersion: session.sessionVersion,
+        expectedPaymentCreateKey: session.resourceLease.paymentCreateKey,
+        reason: 'stripe_known_rejection',
+        allowNotDue: true
+      }, deps);
+      await leaseService.releaseExactResourceLeaseGeneration({
+        checkoutId: session.checkoutId,
+        expectedGeneration: leaseGeneration,
+        canonicalPaymentIntentId: rejectedId,
+        reason: 'stripe_known_rejection'
+      }, deps);
+      throw createErr;
+    }
+    await leaseService.recordUnresolvedResourceLeasePayment(session, rejectedId, deps);
+    throw ambiguousPaymentOutcome(session, rejectedId);
+  }
+  if (!pi?.id || !REUSABLE_PAYMENT_INTENT_STATUSES.has(pi.status) ||
+      !paymentIntentMatchesSession(pi, session, redemptionId).ok) {
+    await leaseService.recordUnresolvedResourceLeasePayment(session, pi?.id, deps);
+    throw ambiguousPaymentOutcome(session, pi?.id);
   }
 
   // Bind CAS Mongo predicate: checkoutId, resourceLease.status=active,
@@ -1835,19 +1571,14 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
         expectedQuoteSnapshotHash: session.quoteSnapshotHash,
         expectedAttemptId: leaseProof.attemptId,
         paymentIntentId: pi.id,
-        expectedSessionVersion: versionForClaim
+        expectedSessionVersion: session.sessionVersion,
+        expectedPaymentCreateKey: session.resourceLease.paymentCreateKey
       },
       deps
     );
-  } catch (bindErr) {
-    await handleGatedBindFailure({
-      session,
-      stripe,
-      pi,
-      leaseProof,
-      deps
-    });
-    throw bindErr;
+  } catch {
+    await leaseService.recordUnresolvedResourceLeasePayment(session, pi.id, deps);
+    throw ambiguousPaymentOutcome(session, pi.id);
   }
 
   if (redemptionId) {

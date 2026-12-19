@@ -105,7 +105,7 @@ describe('B8F6A import and flag gate', () => {
     assert.equal(typeof runProductionIndexPreflight, 'function');
     assert.equal(isPreflightExecuteEnabled({}), false);
     assert.equal(process.env[PREFLIGHT_EXECUTE_FLAG], ORIG_FLAG);
-    assert.equal(REQUIRED_INDEX_SPECS.length, 22);
+    assert.equal(REQUIRED_INDEX_SPECS.length, 23);
     assert.equal(REQUIRED_COLLECTIONS.length, 3);
   });
 
@@ -1084,8 +1084,15 @@ describe('B8F6A Correction 2: FacilityReservation path-index parity', () => {
     });
   }
 
-  it('C2.1 inventory contains exactly 22 specifications', () => {
-    assert.equal(REQUIRED_INDEX_SPECS.length, 22);
+  it('C2.1 inventory contains exactly 23 specifications and one commercial live unique index', () => {
+    assert.equal(REQUIRED_INDEX_SPECS.length, 23);
+    const commercial = REQUIRED_INDEX_SPECS.filter(spec =>
+      spec.name === 'checkoutResourceAttempt_commercialStay_live_unique'
+    );
+    assert.equal(commercial.length, 1);
+    assert.deepEqual(commercial[0].duplicateMatch, {
+      isLive: true, commercialStayKey: { $type: 'string', $gt: '' }
+    });
   });
 
   it('C2.2 model-to-preflight mismatch count is zero', () => {
@@ -1096,8 +1103,8 @@ describe('B8F6A Correction 2: FacilityReservation path-index parity', () => {
       ...collectModelIndexes(Facility)
     ];
     const pf = REQUIRED_INDEX_SPECS.map(preflightNorm);
-    assert.equal(modelIndexes.length, 22);
-    assert.equal(pf.length, 22);
+    assert.equal(modelIndexes.length, 23);
+    assert.equal(pf.length, 23);
     const modelSigs = new Set(modelIndexes.map(sig));
     const pfSigs = new Set(pf.map(sig));
     const missing = modelIndexes.filter((m) => !pfSigs.has(sig(m)));
@@ -1184,27 +1191,27 @@ describe('B8F6A Correction 2: FacilityReservation path-index parity', () => {
     }
   });
 
-  it('C2.10 all 22 exact indexes produce ready/MATCH and exit 0', async () => {
-    assert.equal(REQUIRED_INDEX_SPECS.length, 22);
+  it('C2.10 all 23 exact indexes produce ready/MATCH and exit 0', async () => {
+    assert.equal(REQUIRED_INDEX_SPECS.length, 23);
     const { res, exitCode } = await runEnabled();
     assert.equal(exitCode, 0);
     assert.equal(res.ready, true);
     assert.equal(res.classification, CLASSIFICATION.MATCH);
-    assert.equal(res.indexResults.length, 22);
+    assert.equal(res.indexResults.length, 23);
     assert.ok(
       res.indexResults.every((r) => r.classification === CLASSIFICATION.MATCH)
     );
   });
 
-  it('C2.11 duplicate probe count remains exactly seven', () => {
+  it('C2.11 all eight unique indexes have duplicate probes', () => {
     const probed = REQUIRED_INDEX_SPECS.filter(
       (s) => Array.isArray(s.duplicateGroupFields) && s.duplicateGroupFields.length
     );
-    assert.equal(probed.length, 7);
+    assert.equal(probed.length, 8);
     const uniques = REQUIRED_INDEX_SPECS.filter(
       (s) => s.options && s.options.unique === true
     );
-    assert.equal(uniques.length, 7);
+    assert.equal(uniques.length, 8);
     assert.ok(uniques.every((s) => probed.some((p) => p.id === s.id)));
     for (const name of ['facilityCode_1', 'status_1', 'checkoutSessionId_1']) {
       const spec = REQUIRED_INDEX_SPECS.find((s) => s.name === name);
@@ -1223,7 +1230,7 @@ describe('B8F6A Correction 2: FacilityReservation path-index parity', () => {
     for (const spec of REQUIRED_INDEX_SPECS) {
       assert.match(md, new RegExp(spec.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     }
-    assert.match(md, /22/);
+    assert.match(md, /23/);
     assert.match(md, /countDocuments/);
     assert.match(md, /accommodationcheckoutleases/);
     assert.match(md, /checkoutresourceattempts/);
