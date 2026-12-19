@@ -125,6 +125,34 @@ function isWorker(app) {
   return String(app?.name || '').startsWith('driftdwells') && !isApi(app);
 }
 
+function observeProcess(app) {
+  const pid = app?.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    const cwd = fs.realpathSync(`/proc/${pid}/cwd`);
+    // PM2 overwrites argv with a truncated process title. The kernel's
+    // startup environment retains the full executable and PM2 identity.
+    const entries = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
+      .filter(Boolean).map(entry => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]);
+    const env = Object.fromEntries(entries);
+    return { pid, cwd, script: env.pm_exec_path, pmId: Number(env.pm_id), name: env.name };
+  } catch {
+    return null;
+  }
+}
+
+function exactWorker(app, role, root, observer) {
+  const env = app.pm2_env || {};
+  const exec = path.join(root, role.script);
+  const cwd = path.join(root, 'server');
+  const observed = observer(app);
+  return env.status === 'online' && Number.isSafeInteger(env.pm_id) &&
+    Number.isSafeInteger(app.pid) && app.pid > 0 &&
+    env.pm_exec_path === exec && env.pm_cwd === cwd &&
+    observed?.pid === app.pid && observed?.cwd === cwd && observed?.script === exec &&
+    observed?.pmId === env.pm_id && observed?.name === app.name;
+}
+
 /**
  * Pure planner. `readSha(root)` is injectable for tests.
  */
@@ -133,7 +161,8 @@ function planWorkerReleaseSync({
   targetSha,
   releaseRoot,
   releasesRoot = RELEASES_ROOT,
-  readSha = defaultReadSha
+  readSha = defaultReadSha,
+  processObserver = observeProcess
 } = {}) {
   const issues = [];
   const actions = [];
@@ -220,9 +249,7 @@ function planWorkerReleaseSync({
     if (String(currentExec).startsWith(SOURCE_REPO_PREFIX)) {
       action.action = 'repoint';
       action.reason = 'source_repo_pin';
-    } else if (
-      path.dirname(path.dirname(currentExec)) === path.dirname(path.dirname(targetExec))
-    ) {
+    } else if (exactWorker(app, role, releaseRoot, processObserver)) {
       action.action = 'up_to_date';
     } else {
       action.action = 'repoint';
@@ -329,7 +356,7 @@ function sanitizeEnv(env = {}) {
  * verified topology is unhealthy or persistence fails, every repointed role is
  * rolled back.
  */
-function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = listApps, releaseRoot = null, saveTopology = false } = {}) {
+function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = listApps, releaseRoot = null, saveTopology = false, processObserver = observeProcess } = {}) {
   const results = [];
   const repointed = [];
 
@@ -448,7 +475,7 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
   try {
     if (releaseRoot) {
       const appsAfter = listWorkers();
-      const healthIssues = verifyAppliedTopology({ apps: appsAfter, releaseRoot });
+      const healthIssues = verifyAppliedTopology({ apps: appsAfter, releaseRoot, processObserver });
       if (healthIssues.length) {
         throw new Error(`Worker topology verification failed after sync: ${JSON.stringify(healthIssues)}`);
       }
@@ -477,7 +504,7 @@ function applyPlan(plan, { apps = [], pm2Exec = execFileSync, listWorkers = list
  * carrying the expected flags, before the topology is persisted. Returns a list
  * of issues (empty = healthy).
  */
-function verifyAppliedTopology({ apps, releaseRoot }) {
+function verifyAppliedTopology({ apps, releaseRoot, processObserver = observeProcess }) {
   const issues = [];
   for (const role of ROLES) {
     const matches = apps.filter((app) => role.match.test(workerIdentity(app)));
@@ -494,8 +521,14 @@ function verifyAppliedTopology({ apps, releaseRoot }) {
       issues.push({ code: 'WORKER_NOT_ONLINE', role: role.id, status: app?.pm2_env?.status || null });
     }
     const exec = app?.pm2_env?.pm_exec_path || '';
-    if (!exec.startsWith(releaseRoot)) {
+    if (exec !== path.join(releaseRoot, role.script)) {
       issues.push({ code: 'WORKER_EXEC_OUTSIDE_RELEASE', role: role.id, exec });
+    }
+    if (app?.pm2_env?.pm_cwd !== path.join(releaseRoot, 'server')) {
+      issues.push({ code: 'WORKER_CWD_MISMATCH', role: role.id });
+    }
+    if (!exactWorker(app, role, releaseRoot, processObserver)) {
+      issues.push({ code: 'WORKER_PROCESS_IDENTITY_MISMATCH', role: role.id });
     }
     for (const [key, expected] of Object.entries(role.expectedFlags)) {
       if (flag(app?.pm2_env?.[key]) !== expected) {
@@ -584,6 +617,7 @@ module.exports = {
   applyPlan,
   sanitizeEnv,
   verifyAppliedTopology,
+  observeProcess,
   defaultReadSha,
   discoverReleaseRoot
 };

@@ -179,8 +179,11 @@ const featureFlags = {
   },
 
   /**
-   * Batch 4: V2 frontend booking create uses finalizePaidCheckout domain service.
-   * Default OFF (dual-path rollback). Enable: 1|true|on|yes.
+   * Legacy/non-V2 compatibility flag. Default OFF.
+   *
+   * V2 checkout finalization is unconditionally snapshot-authoritative and
+   * always uses finalizePaidCheckout: this flag must never route a V2 session
+   * to legacy quote re-pricing. Keep it only for non-V2 callers.
    */
   isFinalizeDomainServiceEnabled() {
     return this._parseBooleanWithDefault(process.env.FINALIZE_DOMAIN_SERVICE, false);

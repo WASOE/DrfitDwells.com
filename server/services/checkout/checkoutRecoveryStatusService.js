@@ -10,10 +10,9 @@ const CheckoutSession = require('../../models/CheckoutSession');
 const Booking = require('../../models/Booking');
 const Payment = require('../../models/Payment');
 const { FINALIZE_STATUS } = require('./checkoutFinalizeService');
-const { buildBookingRef } = require('../bookings/bookingConfirmationReadModel');
-const { formatSofiaDateOnly } = require('../../utils/dateTime');
 const { findPreservedJobForCheckout } = require('./checkoutFinalizationJobService');
 const { isGiftVoucherPaymentIntent } = require('./paidCheckoutWebhookSyncService');
+const { verifyCheckoutRecoveryToken } = require('./checkoutSessionService');
 
 const PUBLIC_CHECKOUT_RECOVERY_STATUSES = Object.freeze({
   CHECKING_PAYMENT: 'checking_payment',
@@ -72,8 +71,10 @@ function paymentReceivedEvidence({ session, payment, job }) {
   if (payment && payment.status === 'paid') return true;
   if (session.paymentEvidence?.paymentIntentId) return true;
   if (session.paymentSucceededAt) return true;
-  if (job && ['scheduled', 'claimed', 'succeeded', 'failed_retryable', 'failed_permanent'].includes(job.status)) {
-    // Job only enqueued after verified paid in Batch 3+
+  if (job && ['scheduled', 'claimed', 'succeeded', 'failed_retryable'].includes(job.status)) {
+    // Job only enqueued after verified paid in Batch 3+.
+    // failed_permanent is excluded: it can also be set for a non-captured or
+    // mismatched PaymentIntent, so it is not evidence that money was received.
     return true;
   }
   return false;
@@ -99,14 +100,15 @@ function isDefinitivePaymentFailed({ session, payment, paymentReceived }) {
 /**
  * Read-only public status for accommodation V2 checkout recovery UX.
  */
-async function getPublicCheckoutRecoveryStatus(checkoutId) {
+async function getPublicCheckoutRecoveryStatus(checkoutId, { recoveryToken = null } = {}) {
   const id = String(checkoutId || '').trim();
   if (!id) {
     throw new CheckoutRecoveryStatusError('INVALID_CHECKOUT_ID', 'Invalid checkout session id', 400);
   }
 
   const session = await CheckoutSession.findOne({ checkoutId: id }).lean();
-  if (!session) {
+  if (!session || !verifyCheckoutRecoveryToken(session, recoveryToken)) {
+    // Uniform response for unknown session and missing/wrong capability token.
     throw new CheckoutRecoveryStatusError('CHECKOUT_NOT_FOUND', 'Checkout session not found', 404);
   }
 
@@ -141,20 +143,15 @@ async function getPublicCheckoutRecoveryStatus(checkoutId) {
   const base = {
     checkoutId: id,
     paymentReceived: false,
-    bookingId: null,
-    bookingReference: null,
     updatedAt: new Date(updatedAt).toISOString(),
     canRetryPayment: false
   };
 
   if (booking?._id) {
-    const checkInDateOnly = booking.checkIn ? formatSofiaDateOnly(booking.checkIn) : '';
     return {
       ...base,
       status: PUBLIC_CHECKOUT_RECOVERY_STATUSES.CONFIRMED,
       paymentReceived: paymentReceived || Boolean(booking.stripePaymentIntentId),
-      bookingId: String(booking._id),
-      bookingReference: buildBookingRef(booking._id, checkInDateOnly),
       canRetryPayment: false
     };
   }
@@ -164,6 +161,15 @@ async function getPublicCheckoutRecoveryStatus(checkoutId) {
       ...base,
       status: PUBLIC_CHECKOUT_RECOVERY_STATUSES.NEEDS_REVIEW,
       paymentReceived: true,
+      canRetryPayment: false
+    };
+  }
+
+  if (isPermanentReviewState({ session, job })) {
+    return {
+      ...base,
+      status: PUBLIC_CHECKOUT_RECOVERY_STATUSES.NEEDS_REVIEW,
+      paymentReceived: false,
       canRetryPayment: false
     };
   }

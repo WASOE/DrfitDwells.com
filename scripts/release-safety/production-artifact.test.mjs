@@ -6,12 +6,12 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { buildPassingEvidence } from './report.mjs';
 import {
-  ARCHIVE, CHECKSUM, INVENTORY, PACKAGE_FILES, createPackage, sha256,
+  ARCHIVE, CHECKSUM, HISTORICAL_PAYMENT_CONTRACT_VERSION, INVENTORY, PACKAGE_FILES, createPackage, sha256,
   requireProductionKey, verifyPackage, verifyProductionBuild
 } from './production-artifact.mjs';
 import {
   REPOSITORY, WORKFLOW, artifactName, assertTrustedRun, selectArtifact,
-  assertEvidence, downloadProductionArtifact, unpackDownload, RELEASE_WORKFLOW,
+  assertEvidence, downloadProductionArtifact, unpackDownload, verifyRequiredReleaseChecks, RELEASE_WORKFLOW,
   HISTORICAL_ROLLBACK, HISTORICAL_WORKFLOW_SHA256, rollbackArtifactName, assertHistoricalWorkflow
 } from './production-artifact-verify.mjs';
 
@@ -25,7 +25,7 @@ const trustedRun = () => ({
   conclusion: 'success', path: WORKFLOW, workflow_id: workflow.id, run_attempt: 1
 });
 
-function fixture(t, commit = COMMIT) {
+function fixture(t, commit = COMMIT, contract = 'checkout-payment-v2-recovery-2') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-production-test-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const root = path.join(directory, 'dist');
@@ -38,7 +38,7 @@ function fixture(t, commit = COMMIT) {
   fs.writeFileSync(path.join(root, 'assets', 'app.js'), `
     const stripeKey = "${KEY}";
     const markers = ["guestInfo", "legalAcceptance", "acceptedTermsAndCancellation"];
-    function contract(){return {paymentContractVersion:"checkout-payment-v2-finalize-1",
+    function contract(){return {paymentContractVersion:"${contract}",
       checkoutSessionV2:true,finalizeIntentPersist:true,finalizeIntentRequiredForPi:true,
       frontendRelease:"${commit}"}}
   `);
@@ -140,6 +140,118 @@ test('complete production artifact round-trip preserves nested and hidden files'
   assert.equal(fs.readFileSync(path.join(out, 'bg/wishlist/index.html'), 'utf8'), 'Bulgarian page');
   assert.throws(() => createPackage(root, pkg, COMMIT, KEY), /EEXIST/);
   assert.throws(() => verifyPackage(pkg, out, COMMIT, KEY), /must not exist/);
+});
+
+test('historical packaging is pinned to its exact contract without relaxing current builds', t => {
+  const historical = fixture(t, HISTORICAL_ROLLBACK, HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.doesNotThrow(() => createPackage(historical.root, historical.pkg, HISTORICAL_ROLLBACK, KEY));
+
+  const wrongHistorical = fixture(t, HISTORICAL_ROLLBACK, 'checkout-payment-v2-recovery-2');
+  assert.throws(
+    () => createPackage(wrongHistorical.root, wrongHistorical.pkg, HISTORICAL_ROLLBACK, KEY),
+    /expected checkout-payment-v2-finalize-1/
+  );
+
+  const historicalOnCurrent = fixture(t, COMMIT, HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.throws(
+    () => createPackage(historicalOnCurrent.root, historicalOnCurrent.pkg, COMMIT, KEY),
+    /expected checkout-payment-v2-recovery-2/
+  );
+
+  const unknown = fixture(t, HISTORICAL_ROLLBACK, 'checkout-payment-v9-unknown');
+  assert.throws(
+    () => createPackage(unknown.root, unknown.pkg, HISTORICAL_ROLLBACK, KEY),
+    /expected checkout-payment-v2-finalize-1/
+  );
+});
+
+test('rollback verification requires a concrete expected contract', t => {
+  const legacy = fixture(t, COMMIT, HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.throws(() => verifyProductionBuild(legacy.root, COMMIT, KEY), /expected checkout-payment-v2-recovery-2/);
+  assert.doesNotThrow(() => verifyProductionBuild(legacy.root, COMMIT, KEY, {
+    expectedContractVersion: HISTORICAL_PAYMENT_CONTRACT_VERSION
+  }));
+  assert.throws(
+    () => verifyProductionBuild(legacy.root, COMMIT, KEY, { expectedContractVersion: null }),
+    /Expected payment contract version is invalid/
+  );
+
+  const historical = fixture(t, HISTORICAL_ROLLBACK, 'checkout-payment-v9-unknown');
+  assert.throws(
+    () => verifyProductionBuild(historical.root, HISTORICAL_ROLLBACK, KEY, {
+      expectedContractVersion: 'checkout-payment-v2-recovery-2'
+    }),
+    /expected checkout-payment-v2-finalize-1/
+  );
+});
+
+test('rollback download binds its contract to verified release evidence', t => {
+  const { root, pkg, directory } = fixture(t);
+  createPackage(root, pkg, COMMIT, KEY);
+  addEvidence(pkg, COMMIT);
+  const zip = path.join(directory, 'package.zip');
+  zipPackage(pkg, zip);
+
+  const mismatched = path.join(directory, 'output-mismatched-contract');
+  const { api: mismatchApi } = fakeApi(zip, {
+    mutateStaging: value => ({ ...value, checks: { contractVersion: HISTORICAL_PAYMENT_CONTRACT_VERSION } })
+  });
+  assert.throws(
+    () => downloadProductionArtifact({
+      runId: RUN_ID, commit: COMMIT, key: KEY, destination: mismatched,
+      api: mismatchApi, contractFromVerifiedEvidence: true
+    }),
+    /expected checkout-payment-v2-finalize-1/
+  );
+  assert.equal(fs.existsSync(mismatched), false);
+
+  const matched = path.join(directory, 'output-matched-contract');
+  const { api: matchedApi } = fakeApi(zip, {
+    mutateStaging: value => ({ ...value, checks: { contractVersion: 'checkout-payment-v2-recovery-2' } })
+  });
+  const result = downloadProductionArtifact({
+    runId: RUN_ID, commit: COMMIT, key: KEY, destination: matched,
+    api: matchedApi, contractFromVerifiedEvidence: true
+  });
+  assert.equal(result.paymentContractVersion, 'checkout-payment-v2-recovery-2');
+
+  const missing = path.join(directory, 'output-missing-contract');
+  const { api: missingApi } = fakeApi(zip);
+  assert.throws(
+    () => downloadProductionArtifact({
+      runId: RUN_ID, commit: COMMIT, key: KEY, destination: missing,
+      api: missingApi, contractFromVerifiedEvidence: true
+    }),
+    /does not establish a payment contract version/
+  );
+  assert.equal(fs.existsSync(missing), false);
+});
+
+test('only the exact verified B3.0 release can establish finalize-1 from legacy staging checks', t => {
+  const b3 = '28aaf00651d7d365d538f0ddcea303748d20ff27';
+  const legacyChecks = {
+    availability: true, refusedPaymentBeforeFinalize: true, voucher: true, capabilities: true
+  };
+  const { directory } = fixture(t);
+  const verify = (commit, mutateStaging) => {
+    const runDirectory = fs.mkdtempSync(path.join(directory, 'release-'));
+    const { api } = fakeApi(path.join(runDirectory, 'unused.zip'), { commit, mutateStaging });
+    return verifyRequiredReleaseChecks({ commit, api, directory: runDirectory }).paymentContractVersion;
+  };
+  const legacyEvidence = value => ({ ...value, checks: legacyChecks });
+  assert.equal(verify(b3, legacyEvidence), HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.equal(verify(COMMIT, legacyEvidence), null);
+  assert.equal(verify(b3, value => ({ ...value, checks: { ...legacyChecks, capabilities: false } })), null);
+  assert.throws(
+    () => verify(b3, value => ({ ...legacyEvidence(value), workflowRunId: '987' })),
+    /from a different Actions run/
+  );
+  assert.throws(
+    () => verify(b3, value => ({
+      ...value, checks: { ...legacyChecks, contractVersion: 'checkout-payment-v2-recovery-2' }
+    })),
+    /does not match the pinned release contract/
+  );
 });
 
 test('missing, test and malformed public keys are refused', () => {
@@ -269,7 +381,7 @@ test('download verifies GitHub digest, complete inventory, exact contract and ev
 });
 
 test('pinned historical rollback verifies trusted workflow, independent release checks and package', t => {
-  const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK);
+  const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK, HISTORICAL_PAYMENT_CONTRACT_VERSION);
   createPackage(root, pkg, HISTORICAL_ROLLBACK, KEY);
   addEvidence(pkg, HISTORICAL_ROLLBACK);
   const zip = path.join(directory, 'package.zip');
@@ -297,7 +409,7 @@ for (const [label, options] of [
   ['changed attempt', { latest: { ...trustedRun(), run_attempt: 2 } }]
 ]) {
   test(`historical rollback rejects ${label}`, t => {
-    const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK);
+    const { root, pkg, out, directory } = fixture(t, HISTORICAL_ROLLBACK, HISTORICAL_PAYMENT_CONTRACT_VERSION);
     createPackage(root, pkg, HISTORICAL_ROLLBACK, KEY);
     addEvidence(pkg, HISTORICAL_ROLLBACK);
     const zip = path.join(directory, 'package.zip');

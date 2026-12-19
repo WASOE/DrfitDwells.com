@@ -17,14 +17,17 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assertApacheEvidence, assertBrowserEvidence, assertStagingEvidence } from './report.mjs';
 import {
-  ARCHIVE, MAX_BYTES, PACKAGE_FILES, requireCommit, requireProductionKey, sha256, verifyPackage
+  ARCHIVE, HISTORICAL_PAYMENT_CONTRACT_VERSION, HISTORICAL_ROLLBACK, MAX_BYTES, PACKAGE_FILES, requireCommit, requireProductionKey, sha256, verifyPackage
 } from './production-artifact.mjs';
+
+export { HISTORICAL_ROLLBACK };
 
 export const REPOSITORY = 'WASOE/DrfitDwells.com';
 export const WORKFLOW = '.github/workflows/production-artifact.yml';
 export const RELEASE_WORKFLOW = '.github/workflows/release-safety.yml';
-export const HISTORICAL_ROLLBACK = '9baa749f76afd88f1fe3122414ce9c8ef8217f45';
 export const HISTORICAL_WORKFLOW_SHA256 = '89e904d7869a3f1db0d54c6f494b5fe12b36404f95d33e64cb9d711e0d7f2a24';
+const B3_RESTORATION_SHA = '28aaf00651d7d365d538f0ddcea303748d20ff27';
+const B3_STAGING_CHECKS = ['availability', 'refusedPaymentBeforeFinalize', 'voucher', 'capabilities'];
 export const artifactName = (commit, attempt) => `production-frontend-${commit}-${attempt}`;
 export const rollbackArtifactName = attempt => `production-rollback-${HISTORICAL_ROLLBACK}-${attempt}`;
 
@@ -123,6 +126,23 @@ export function assertReleaseRun(run, workflow, runId, commit) {
   assertWorkflowRun(run, workflow, runId, commit, RELEASE_WORKFLOW, 'push');
 }
 
+function stagingPaymentContract(commit, checks) {
+  const reported = checks?.contractVersion;
+  if (commit !== B3_RESTORATION_SHA) return reported ?? null;
+
+  // This exact production revision predates recording the version in the
+  // staging report. Its successful, provenance-verified legacy checks attest
+  // the finalize-1 release; the downloaded bundle must still match that pin.
+  if (Object.hasOwn(checks ?? {}, 'contractVersion')) {
+    if (reported !== HISTORICAL_PAYMENT_CONTRACT_VERSION) {
+      throw new Error('B3.0 staging contract does not match the pinned release contract');
+    }
+    return reported;
+  }
+  return B3_STAGING_CHECKS.every(check => checks?.[check] === true)
+    ? HISTORICAL_PAYMENT_CONTRACT_VERSION : null;
+}
+
 export function verifyRequiredReleaseChecks({ commit, api, directory }) {
   const base = `repos/${REPOSITORY}/actions`;
   const workflow = api(`${base}/workflows/release-safety.yml`);
@@ -166,10 +186,24 @@ export function verifyRequiredReleaseChecks({ commit, api, directory }) {
     if (latest.run_attempt !== run.run_attempt) throw new Error('Release safety run attempt changed during download');
   };
   recheck();
-  return { runId: String(run.id), runAttempt: run.run_attempt, artifacts: digests, recheck };
+  return {
+    runId: String(run.id),
+    runAttempt: run.run_attempt,
+    artifacts: digests,
+    recheck,
+    paymentContractVersion: stagingPaymentContract(commit, evidence.staging?.checks)
+  };
 }
 
-export function downloadProductionArtifact({ runId, commit, destination, key, api = gh }) {
+export function downloadProductionArtifact({
+  runId,
+  commit,
+  destination,
+  key,
+  api = gh,
+  expectedContractVersion,
+  contractFromVerifiedEvidence = false
+}) {
   requireCommit(commit);
   requireProductionKey(key);
   if (!/^[1-9]\d*$/.test(String(runId))) throw new Error('Invalid workflow run ID');
@@ -194,6 +228,19 @@ export function downloadProductionArtifact({ runId, commit, destination, key, ap
   let createdOutput = false;
   try {
     const releaseChecks = verifyRequiredReleaseChecks({ commit, api, directory: temporary });
+    let contractVersion = expectedContractVersion;
+    if (contractFromVerifiedEvidence) {
+      const established = commit === HISTORICAL_ROLLBACK
+        ? HISTORICAL_PAYMENT_CONTRACT_VERSION
+        : releaseChecks.paymentContractVersion;
+      if (typeof established !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(established)) {
+        throw new Error('Verified release evidence does not establish a payment contract version');
+      }
+      if (contractVersion && contractVersion !== established) {
+        throw new Error('Requested contract does not match verified release evidence');
+      }
+      contractVersion = established;
+    }
     const archive = path.join(temporary, 'download.zip');
     // Never use an artifact-provided URL, repository, archive name or shell command.
     api(`${base}/artifacts/${artifact.id}/zip`, archive);
@@ -202,7 +249,7 @@ export function downloadProductionArtifact({ runId, commit, destination, key, ap
     }
     unpackDownload(archive, temporary);
     assertEvidence(temporary, commit, runId);
-    const inventory = verifyPackage(temporary, destination, commit, key);
+    const inventory = verifyPackage(temporary, destination, commit, key, { expectedContractVersion: contractVersion });
     createdOutput = true;
     // Success is returned only after a final check for concurrent reruns/deletion.
     const latest = api(`${base}/runs/${runId}`);
@@ -215,6 +262,7 @@ export function downloadProductionArtifact({ runId, commit, destination, key, ap
       releaseChecks: { workflow: RELEASE_WORKFLOW, workflowRunId: releaseChecks.runId,
         runAttempt: releaseChecks.runAttempt, artifacts: releaseChecks.artifacts },
       workflowRunId: String(runId), runAttempt: run.run_attempt,
+      paymentContractVersion: contractVersion ?? null,
       artifactId: artifact.id, artifactDigest: artifact.digest, archiveSha256: sha256(path.join(temporary, ARCHIVE)),
       files: inventory.files.length, inventory };
   } catch (error) {

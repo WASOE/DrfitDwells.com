@@ -28,6 +28,7 @@ const {
   readRebookOwnershipCounts,
   cutover,
   checkHttp,
+  releasePaymentContract,
   linkSharedUploads
 } = require('./deploy-api-guarded.cjs');
 
@@ -155,6 +156,7 @@ test('production starts use protected release configuration rather than probe ov
     assert.equal(env.ARRIVAL_EMAIL_V2, '1');
     assert.equal(env.OPS_VERIFY_TOKEN, undefined);
     assert.equal(env.REBOOK_ENABLED, 'false');
+    assert.equal(env.NODE_ENV, 'production');
     for (const flag of DISABLED_API_FLAGS) assert.equal(env[flag], '0');
     assert.throws(() => productionStartEnvironment({ ...item, fileEnv: { ...item.fileEnv, ARRIVAL_EMAIL_V2: '0' } }, role, {}), /ARRIVAL_EMAIL_V2/);
   }
@@ -422,7 +424,7 @@ function fakeIO(failure = null) {
       failure = null;
       throw Error(`failed:${name}`);
     }
-    if (name === 'start') return serial++;
+    if (name === 'start') return args[0] === 'rollback' ? 41 : serial++;
     if (name === 'currentHealthy') return false;
   };
   const io = Object.fromEntries(
@@ -469,6 +471,9 @@ for (const failure of ['start', 'verify', 'monitor', 'checkWorkers']) {
     assert.ok(restore >= 0);
     const completed = calls.slice(restore).map(call => call[0]);
     assert.deepEqual(completed.slice(0, 3), ['start', 'verify', 'checkWorkers']);
+    const restoredVerify = calls.slice(restore).find(call => call[0] === 'verify');
+    assert.equal(restoredVerify[1], 41, 'must verify the exact rollback process id');
+    assert.equal(restoredVerify[2], 'rollback', 'must verify the rollback role, not a fresh API');
     assert.equal(completed.at(-1), 'save');
     assert.ok(completed.slice(3, -1).every(name => name === 'remove'));
   });
@@ -660,6 +665,7 @@ test('HTTP gates are GET-only, validate DB health and require existing Ops auth'
   const seen = [];
   global.fetch = async (url, options) => {
     assert.equal(options.method, undefined);
+    assert.equal(options.headers.connection, 'close');
     seen.push(url);
     let body = { success: true };
     if (url.includes('/api/health')) body = { status: 'OK', database: 'connected' };
@@ -667,7 +673,7 @@ test('HTTP gates are GET-only, validate DB health and require existing Ops auth'
       body = {
         success: true,
         contractVersion: 2,
-        paymentContractVersion: 'checkout-payment-v2-finalize-1',
+        paymentContractVersion: 'checkout-payment-v2-recovery-2',
         checkoutSessionV2: true,
         finalizeIntentPersist: true,
         finalizeIntentRequiredForPi: true,
@@ -699,7 +705,7 @@ test('HTTP capabilities gate refuses missing finalize flags', async () => {
       body = {
         success: true,
         contractVersion: 2,
-        paymentContractVersion: 'checkout-payment-v2-finalize-1',
+        paymentContractVersion: 'checkout-payment-v2-recovery-2',
         checkoutSessionV2: true,
         finalizeIntentPersist: false,
         finalizeIntentRequiredForPi: true,
@@ -713,6 +719,66 @@ test('HTTP capabilities gate refuses missing finalize flags', async () => {
   };
   try {
     await assert.rejects(checkHttp(5001, 'test-token', 'a'.repeat(40)), /endpoint gate/);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('release payment contract is read from the probed release, not hardcoded', async () => {
+  const directories = [];
+  const makeRoot = (source = null) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'release-contract-'));
+    directories.push(root);
+    if (source !== null) {
+      fs.mkdirSync(path.join(root, 'shared/payments'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'shared/payments/productionPaymentContract.js'), source);
+    }
+    return root;
+  };
+  try {
+    assert.equal(
+      await releasePaymentContract(makeRoot("export const PRODUCTION_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-finalize-1';\n")),
+      'checkout-payment-v2-finalize-1'
+    );
+    assert.equal(
+      await releasePaymentContract(makeRoot("export const PRODUCTION_PAYMENT_CONTRACT_VERSION = 'checkout-payment-v2-recovery-2';\n")),
+      'checkout-payment-v2-recovery-2'
+    );
+    await assert.rejects(() => releasePaymentContract(makeRoot()), /payment contract module could not be loaded/);
+    await assert.rejects(() => releasePaymentContract(makeRoot('export const other = true;\n')), /missing or malformed/);
+  } finally {
+    for (const directory of directories) fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('HTTP capabilities gate accepts the rollback release contract but rejects skew', async () => {
+  const original = global.fetch;
+  global.fetch = async (url) => {
+    let body = { success: true };
+    if (url.includes('/api/health')) body = { status: 'OK', database: 'connected' };
+    if (url.includes('checkout-capabilities')) {
+      body = {
+        success: true,
+        contractVersion: 2,
+        paymentContractVersion: 'checkout-payment-v2-finalize-1',
+        checkoutSessionV2: true,
+        finalizeIntentPersist: true,
+        finalizeIntentRequiredForPi: true,
+        applicationRelease: 'a'.repeat(40)
+      };
+    }
+    if (url.includes('/api/availability')) body.data = { cabins: [] };
+    if (url.includes('/api/ops/session')) body.data = { authenticated: true };
+    if (url.includes('/api/ops/readiness/summary')) body.data = { readinessByModule: {} };
+    return { ok: true, json: async () => body };
+  };
+  try {
+    await checkHttp(5002, 'test-token', 'a'.repeat(40), 'checkout-payment-v2-finalize-1');
+    await assert.rejects(
+      () => checkHttp(5002, 'test-token', 'a'.repeat(40), 'checkout-payment-v2-recovery-2'),
+      /endpoint gate/
+    );
+    await assert.rejects(() => checkHttp(5002, 'test-token', 'a'.repeat(40)), /endpoint gate/);
   } finally {
     global.fetch = original;
   }

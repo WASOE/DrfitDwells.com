@@ -32,6 +32,7 @@ async function main() {
   const GiftVoucher = require('../models/GiftVoucher');
   const CreatorPartner = require('../models/CreatorPartner');
   const CancellationPolicy = require('../models/CancellationPolicy');
+  const RatePlan = require('../models/RatePlan');
 
   await Cabin.deleteMany({ slug: 'ci-staging-cabin' });
   await Cabin.create({
@@ -102,6 +103,32 @@ async function main() {
     },
     { upsert: true }
   );
+
+  await RatePlan.deleteMany({ code: 'ci-staging-winter', version: 1 });
+  await RatePlan.create({
+    code: 'ci-staging-winter',
+    internalName: 'CI staging winter seasonal rate',
+    version: 1,
+    status: 'active',
+    type: 'seasonal_stay',
+    currency: 'EUR',
+    arrivalWindowStart: new Date('2020-01-01T00:00:00.000Z'),
+    arrivalWindowEnd: new Date('2100-12-31T00:00:00.000Z'),
+    minNights: 1,
+    inventoryMode: 'shared',
+    requiresFullPayment: true,
+    cancellationPolicyCode: 'normal-stay-standard',
+    cancellationPolicyVersion: 2,
+    inclusions: [],
+    accommodations: [
+      {
+        accommodationKey: 'ci-staging-cabin',
+        entityType: 'cabin',
+        pricingMethod: 'nightly_per_unit',
+        nightlyPerUnitAmount: 150
+      }
+    ]
+  });
 
   await GiftVoucher.collection.createIndex(
     { purchaseRequestId: 1 },

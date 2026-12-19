@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { pathToFileURL } = require('node:url');
 const { execFileSync, spawnSync } = require('node:child_process');
 
 // Read by the API process itself at startup (server.js post-connect runtime).
@@ -251,7 +252,7 @@ function assertArrivalConfiguration(role, fileEnv, pm2Env) {
 
 function productionStartEnvironment(item, role, plan) {
   assertArrivalConfiguration(role, item.fileEnv);
-  const env = { ...item.fileEnv, PORT: '5000', API_HOST: '0.0.0.0', APP_RELEASE: item.sha };
+  const env = { ...item.fileEnv, PORT: '5000', API_HOST: '0.0.0.0', NODE_ENV: 'production', APP_RELEASE: item.sha };
   for (const flag of DISABLED_API_FLAGS) env[flag] = '0';
   env.REBOOK_ENABLED = rebookGateForStart(role, plan);
   return env;
@@ -490,7 +491,21 @@ function listeners(port) {
   });
 }
 
-async function checkHttp(port, token, expectedSha = null) {
+async function releasePaymentContract(root) {
+  let contract;
+  try {
+    contract = await import(pathToFileURL(path.join(root, 'shared/payments/productionPaymentContract.js')).href);
+  } catch {
+    fail('Release payment contract module could not be loaded');
+  }
+  const version = contract.PRODUCTION_PAYMENT_CONTRACT_VERSION;
+  if (typeof version !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(version)) {
+    fail('Release payment contract version is missing or malformed');
+  }
+  return version;
+}
+
+async function checkHttp(port, token, expectedSha = null, expectedContract = 'checkout-payment-v2-recovery-2') {
   if (!token) fail('Existing authorized Ops token required');
   const checkIn = new Date(Date.now() + 60 * 86400_000).toISOString().slice(0, 10);
   const checkOut = new Date(Date.now() + 62 * 86400_000).toISOString().slice(0, 10);
@@ -499,7 +514,7 @@ async function checkHttp(port, token, expectedSha = null) {
     ['/api/bookings/config', body => body.success === true],
     ['/api/bookings/checkout-capabilities', body =>
       body.success === true && body.contractVersion === 2 &&
-      body.paymentContractVersion === 'checkout-payment-v2-finalize-1' &&
+      body.paymentContractVersion === expectedContract &&
       body.checkoutSessionV2 === true &&
       body.finalizeIntentPersist === true &&
       body.finalizeIntentRequiredForPi === true &&
@@ -511,7 +526,7 @@ async function checkHttp(port, token, expectedSha = null) {
   ];
   for (const [url, valid] of urls) {
     const response = await fetch(`http://127.0.0.1:${port}${url}`, {
-      headers: url.startsWith('/api/ops/') ? { authorization: `Bearer ${token}` } : {},
+      headers: { connection: 'close', ...(url.startsWith('/api/ops/') ? { authorization: `Bearer ${token}` } : {}) },
       signal: AbortSignal.timeout(10_000)
     });
     if (!response.ok || !valid(await response.json())) fail(`Read-only endpoint gate failed: ${url.split('?')[0]}`);
@@ -593,7 +608,7 @@ async function startProbe(plan, role) {
     const bound = listeners(port);
     if (probe.pm2_env.restart_time !== 0 || bound.length !== 1 ||
         bound[0].pid !== probe.pid || bound[0].host !== '127.0.0.1') fail('Probe identity gate failed');
-    await checkHttp(port, process.env.OPS_VERIFY_TOKEN, item.sha);
+    await checkHttp(port, process.env.OPS_VERIFY_TOKEN, item.sha, await releasePaymentContract(root));
     const after = getApps();
     if (apps.some(app => {
       const now = after.find(value => value.pm2_env.pm_id === app.pm2_env.pm_id);
@@ -610,10 +625,30 @@ async function startProbe(plan, role) {
   }
 }
 
+// Read-only compatibility check for a reverse-plan release before the forward
+// cutover. The probe itself still runs all runtime/HTTP gates after promotion;
+// this does not substitute for either the probe or the three-process preflight.
+async function verifyPlannedRelease(item, role, { releasesRoot = '/home/illoc/releases' } = {}) {
+  if (!['candidate', 'rollback'].includes(role)) fail('Unknown guarded release role');
+  const root = fs.realpathSync(item.root);
+  if (!root.startsWith(`${fs.realpathSync(releasesRoot)}${path.sep}`)) fail('Release is outside isolated releases');
+  const attestation = verifyRelease(root, item, role);
+  assertReleaseArrivalSources(root, attestation);
+  const dotenv = require(path.join(root, 'server/node_modules/dotenv'));
+  const env = dotenv.parse(fs.readFileSync(path.join(root, 'server/.env')));
+  assertArrivalConfiguration(role, env);
+  execFileSync(process.execPath, ['--test', 'server/scripts/apiStartupNoIndexDdl.test.cjs'], {
+    cwd: root, timeout: 30_000, stdio: 'pipe',
+    env: { ...process.env, MONGODB_URI: 'mongodb://127.0.0.1:1/no_connection_expected', MONGO_URI: 'mongodb://127.0.0.1:1/no_connection_expected' }
+  });
+  return { role, sha: item.sha, root, paymentContractVersion: await releasePaymentContract(root),
+    attestation: attestation || null };
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  if (args.length !== 1 && !(args.length === 2 && ['--cutover', '--candidate', '--rollback'].includes(args[1]))) {
-    fail('Usage: deploy-api-guarded.cjs <protected-plan.json> [--candidate|--rollback|--cutover]');
+  if (args.length !== 1 && !(args.length === 2 && ['--cutover', '--candidate', '--rollback', '--verify-candidate', '--verify-rollback'].includes(args[1]))) {
+    fail('Usage: deploy-api-guarded.cjs <protected-plan.json> [--candidate|--rollback|--cutover|--verify-candidate|--verify-rollback]');
   }
   const planPath = path.resolve(args[0]);
   if (fs.statSync(planPath).mode & 0o077) fail('Deployment plan must be private (0600)');
@@ -623,6 +658,11 @@ async function main() {
   }
   if (plan.deferSave !== undefined && typeof plan.deferSave !== 'boolean') {
     fail('deferSave must be a boolean');
+  }
+  if (['--verify-candidate', '--verify-rollback'].includes(args[1])) {
+    const role = args[1].slice('--verify-'.length);
+    console.log(JSON.stringify({ status: 'release_verified', ...await verifyPlannedRelease(plan[role], role) }));
+    return;
   }
   if (['--candidate', '--rollback'].includes(args[1])) {
     console.log(JSON.stringify({ status: 'probe_verified', ...await startProbe(plan, args[1].slice(2)) }));
@@ -674,7 +714,9 @@ async function main() {
       currentAttestation: prepared.current.attestation,
       listeners: Object.fromEntries([5000, 5001, 5002].map(port => [port, listeners(port)]))
     });
-    for (const port of [5000, 5001, 5002]) await checkHttp(port, process.env.OPS_VERIFY_TOKEN);
+    for (const [port, role] of [[5000, 'current'], [5001, 'candidate'], [5002, 'rollback']]) {
+      await checkHttp(port, process.env.OPS_VERIFY_TOKEN, null, await releasePaymentContract(prepared[role].root));
+    }
   };
   await preflight();
   if (!args.includes('--cutover')) {
@@ -744,7 +786,7 @@ async function main() {
       if (/EADDRINUSE|uncaughtException|unhandledRejection|MongoServerError|FATAL/i.test(errorLog)) {
         fail('New API has a critical startup/runtime error');
       }
-      await checkHttp(5000, process.env.OPS_VERIFY_TOKEN, prepared[role].sha);
+      await checkHttp(5000, process.env.OPS_VERIFY_TOKEN, prepared[role].sha, await releasePaymentContract(prepared[role].root));
     },
     monitor: async id => {
       for (let i = 0; i < 12; i++) {
@@ -758,7 +800,7 @@ async function main() {
       const bound = listeners(5000);
       if (!current || current.pm2_env.status !== 'online' || bound.length !== 1 || bound[0].pid !== current.pid) return false;
       try {
-        await checkHttp(5000, process.env.OPS_VERIFY_TOKEN);
+        await checkHttp(5000, process.env.OPS_VERIFY_TOKEN, null, await releasePaymentContract(prepared.current.root));
         return true;
       } catch {
         return false;
@@ -803,6 +845,8 @@ module.exports = {
   validateTopology,
   cutover,
   checkHttp,
+  releasePaymentContract,
+  verifyPlannedRelease,
   linkSharedUploads,
   SHARED_UPLOADS
 };

@@ -132,6 +132,40 @@ describe('checkoutSessionV2Storage', () => {
     ).toBe(false);
   });
 
+  it('preserves a recovery token for the same checkoutId when omitted', () => {
+    writeCheckoutSessionV2Storage(baseState({ recoveryToken: 'tok_same_checkout' }));
+    writeCheckoutSessionV2Storage({
+      checkoutId: 'chk_test_v2_01',
+      commercialBoundaryKey: BOUNDARY_CABIN,
+      quoteSnapshotHash: 'hash_abc',
+      sessionVersion: 3,
+      canonicalPaymentIntentId: 'pi_canonical_1',
+      clientSecretPresent: false,
+      voucherRedemptionId: 'red_1',
+      stripeAmountCents: 36000,
+      noPaymentRequired: false
+    });
+    expect(readCheckoutSessionV2Storage(BOUNDARY_CABIN).recoveryToken).toBe('tok_same_checkout');
+  });
+
+  it('never carries a recovery token onto a different checkoutId', () => {
+    writeCheckoutSessionV2Storage(baseState({ recoveryToken: 'tok_old_checkout' }));
+    writeCheckoutSessionV2Storage({
+      checkoutId: 'chk_different_checkout',
+      commercialBoundaryKey: BOUNDARY_CABIN,
+      quoteSnapshotHash: 'hash_new',
+      sessionVersion: 1,
+      canonicalPaymentIntentId: null,
+      clientSecretPresent: false,
+      voucherRedemptionId: null,
+      stripeAmountCents: 0,
+      noPaymentRequired: false
+    });
+    const read = readCheckoutSessionV2Storage(BOUNDARY_CABIN);
+    expect(read.checkoutId).toBe('chk_different_checkout');
+    expect(read.recoveryToken).toBeUndefined();
+  });
+
   it('clearCheckoutSessionV2Storage removes the key', () => {
     writeCheckoutSessionV2Storage(baseState());
     clearCheckoutSessionV2Storage();

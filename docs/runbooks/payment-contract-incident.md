@@ -2,9 +2,11 @@
 
 Incident date: 2026-10-27. Checkout Session V2 was enabled in production while `FINALIZE_INTENT_PERSIST` and `FINALIZE_INTENT_REQUIRED_FOR_PI` were unset on the API. The browser, built with both Vite flags on, called `PUT /api/bookings/checkout-sessions/:checkoutId/finalize-intent` and received `403 FINALIZE_INTENT_PERSIST_DISABLED`. PaymentIntent creation often still returned 200, so guests could start payment attempts that checkout could not finish.
 
-The contract version is `checkout-payment-v2-finalize-1`. An emergency configuration hotfix has already set the two API flags. This runbook is the permanent check path. Do not treat the open Manual Review item as resolved from this document alone.
+The contract version for this B1 release candidate is `checkout-payment-v2-recovery-2`. The 2026-10-27 incident was observed under `checkout-payment-v2-finalize-1`; production remains on `checkout-payment-v2-finalize-1` until the B1 release is separately approved and deployed, so check the live health/capability value against the deployed manifest before applying this runbook after B1. An emergency configuration hotfix has already set the two API flags. This runbook is the permanent check path. Do not treat the open Manual Review item as resolved from this document alone.
 
 Do not print Stripe secrets, client secrets, guest details, or request bodies while following these steps.
+
+Related: for the real Stripe test-mode end-to-end verification (test key only, in-memory database, no production), see `docs/runbooks/real-stripe-test-mode-e2e.md`.
 
 ## 1. Capability mismatch diagnosis
 
@@ -13,7 +15,7 @@ Do not print Stripe secrets, client secrets, guest details, or request bodies wh
    - `checkoutSessionV2: true`
    - `finalizeIntentPersist: true`
    - `finalizeIntentRequiredForPi: true`
-   - `paymentContractVersion: checkout-payment-v2-finalize-1`
+   - `paymentContractVersion: checkout-payment-v2-recovery-2`
    - `frontendReleaseHint` equal to the frontend release in `client/dist/release-manifest.json`
 3. Compare with the manifest using the read-only verifier (no charge, no PaymentIntent):
 
@@ -84,6 +86,23 @@ Preferred rollback is to restore a frontend and API pair that share one contract
 - To keep Checkout V2: both finalize flags must stay explicitly enabled on the API, and the frontend build must have been verified with `VITE_CHECKOUT_SESSION_V2`, `VITE_FINALIZE_INTENT_PERSIST`, and `VITE_FINALIZE_INTENT_REQUIRED_FOR_PI` all enabled.
 - To leave Checkout V2: set `CHECKOUT_SESSION_V2=0` and deploy a frontend built with `VITE_CHECKOUT_SESSION_V2` off. Do not leave a V2 frontend pointed at a legacy API.
 - Restart the API after the env change and rerun the health, capability, and manifest checks. A V2-off API will fail the production capability watchdog, which expects the V2 contract. Use the manifest verifier against the rolled-back manifest instead, and treat watchdog `PAYMENT_CONTRACT_MISMATCH` as expected until the V2 contract is restored.
+
+### Coordinated contract-version deployment and rollback
+
+The client handshake compares the compiled frontend contract with `GET /api/bookings/checkout-capabilities`. When the contract version changes, deploy and roll back the API and frontend **together**:
+
+| API contract | Frontend contract | Handshake | Checkout |
+|---|---|---|---|
+| `checkout-payment-v2-finalize-1` | `checkout-payment-v2-finalize-1` | ok | allowed (pre-B1 pair) |
+| `checkout-payment-v2-recovery-2` | `checkout-payment-v2-recovery-2` | ok | allowed (B1 pair) |
+| `checkout-payment-v2-recovery-2` | `checkout-payment-v2-finalize-1` | blocked `payment_contract_version_mismatch` | no PaymentIntent; "temporarily unavailable" |
+| `checkout-payment-v2-finalize-1` | `checkout-payment-v2-recovery-2` | blocked `payment_contract_version_mismatch` | no PaymentIntent; "temporarily unavailable" |
+
+The handshake implementation is unchanged between `28aaf006` and B1, and `client/src/utils/checkoutCapabilityHandshake.test.js` locks this matrix. A single-sided deploy or rollback is fail-closed, never a silent charge, but it must not be left as a steady state.
+
+API rollback probe: `deploy-api-guarded.cjs` reads the expected contract from the release being probed (`shared/payments/productionPaymentContract.js`) instead of hardcoding the current contract. `--rollback` therefore verifies the rollback release's own contract, while any skew between the probed release and the live response still fails. The forward candidate check remains on `checkout-payment-v2-recovery-2`.
+
+Frontend artifact-verified rollback: `atomic-production.mjs rollback` uses an explicit rollback contract mode. The rollback target's expected contract is independently established from the verified Release safety staging evidence for that exact SHA (never taken from the frontend artifact), and the artifact must match it exactly. Forward staging/deploy and the current release still require `checkout-payment-v2-recovery-2`. The post-switch smoke compares the live API contract with that same established contract, so a mismatched API/frontend pair still fails. Perform the API rollback first; the frontend rollback smoke expects the rollback API contract. Do not bypass the verifier.
 
 Do not roll back by deleting PaymentIntents or bookings from the incident window.
 

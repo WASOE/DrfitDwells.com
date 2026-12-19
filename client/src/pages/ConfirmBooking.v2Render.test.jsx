@@ -9,6 +9,10 @@ import ConfirmBooking, {
 import { bookingAPI, cabinAPI } from '../services/api';
 import { getStripePromise } from '../lib/stripeClient';
 import { readCheckoutRecoveryState } from '../utils/checkoutRecoveryStorage';
+import {
+  buildCheckoutSessionV2BoundaryKey,
+  writeCheckoutSessionV2Storage
+} from '../utils/checkoutSessionV2Storage';
 
 const polling = vi.hoisted(() => ({ options: null, confirmPayment: vi.fn() }));
 
@@ -140,7 +144,7 @@ beforeEach(() => {
   bookingAPI.persistFinalizeIntent.mockResolvedValue({
     data: { success: true, finalizeIntentHash: 'finalize-hash', sessionVersion: 2 }
   });
-  polling.confirmPayment.mockResolvedValue({ error: { message: 'Payment was not completed.' } });
+  polling.confirmPayment.mockResolvedValue({ error: { type: 'card_error', message: 'Payment was not completed.' } });
 });
 afterEach(() => cleanup());
 
@@ -199,7 +203,7 @@ describe('ConfirmBooking V2 mounted payment transitions', () => {
     'FINALIZE_INTENT_SESSION_VERSION_CONFLICT',
     'CHECKOUT_SESSION_NOT_FOUND',
     'INVALID_CHECKOUT_ID'
-  ])('preserves %s restart guidance and mints a new checkout identity', async (code) => {
+  ])('preserves %s restart guidance without reusing a stale checkout identity', async (code) => {
     bookingAPI.createPaymentIntent.mockRejectedValueOnce({
       response: { status: 409, data: { code } }
     }).mockResolvedValueOnce(response());
@@ -209,12 +213,13 @@ describe('ConfirmBooking V2 mounted payment transitions', () => {
     expect(guidance).toHaveTextContent(
       code.startsWith('FINALIZE_INTENT_') ? /refresh/ : V2_CHECKOUT_RESTART_MESSAGE
     );
-    const previousId = bookingAPI.createPaymentIntent.mock.calls[0][0].checkoutId;
+    // B1: no client-minted checkoutId is sent; server issues a fresh one on retry.
+    expect(bookingAPI.createPaymentIntent.mock.calls[0][0].checkoutId).toBeUndefined();
     fireEvent.click(within(guidance).getByRole('button', {
       name: code.startsWith('FINALIZE_INTENT_') ? 'Retry' : 'Continue to secure payment'
     }));
     expect(await screen.findByTestId('payment-element')).toBeInTheDocument();
-    expect(bookingAPI.createPaymentIntent.mock.calls[1][0].checkoutId).not.toBe(previousId);
+    expect(bookingAPI.createPaymentIntent.mock.calls[1][0].checkoutId).toBeUndefined();
   });
 
   it('keeps failure guidance visible and offers refresh if Stripe fails after preparation', async () => {
@@ -267,10 +272,29 @@ describe('ConfirmBooking V2 mounted payment transitions', () => {
   });
 
   it('shows recovery even when payment may have succeeded but recoveryActive is false', async () => {
+    const boundary = buildCheckoutSessionV2BoundaryKey({
+      entityType: 'cabin',
+      entityId: 'cabin-1',
+      checkIn: '2026-10-01',
+      checkOut: '2026-10-03'
+    });
+    writeCheckoutSessionV2Storage({
+      checkoutId: 'chk_server_restored_for_recovery',
+      commercialBoundaryKey: boundary,
+      quoteSnapshotHash: 'quote-recovery',
+      sessionVersion: 1,
+      canonicalPaymentIntentId: 'pi_recovery',
+      recoveryToken: 'recovery-token-test',
+      clientSecretPresent: false,
+      voucherRedemptionId: null,
+      stripeAmountCents: 0,
+      noPaymentRequired: false
+    });
     readCheckoutRecoveryState.mockReturnValue({ paymentMayHaveSucceeded: true });
     mountBooking();
     expect(await screen.findByTestId('checkout-recovery-panel')).toHaveTextContent('Confirming your reservation');
     expect(polling.options.enabled).toBe(true);
+    expect(polling.options.checkoutId).toBe('chk_server_restored_for_recovery');
     expect(screen.queryByRole('button', { name: 'Continue to secure payment' })).not.toBeInTheDocument();
   });
 
@@ -313,5 +337,27 @@ describe('ConfirmBooking V2 mounted payment transitions', () => {
     await waitFor(() => expect(screen.getByTestId('stripe-elements')).not.toBe(oldElements));
     expect(screen.getByTestId('stripe-elements')).toHaveAttribute('data-secret', 'pi_secret_full');
     expect(polling.confirmPayment).toHaveBeenCalled();
+  });
+
+  it('keeps payment retryable when finalize-intent sync fails before Stripe confirmation', async () => {
+    bookingAPI.persistFinalizeIntent.mockRejectedValue(new Error('socket hang up'));
+    mountBooking();
+    await initiate();
+    const elements = await screen.findByTestId('stripe-elements');
+    fireEvent.click(within(elements).getByRole('button', { name: 'cta.confirmAndPay' }));
+    await waitFor(() => expect(bookingAPI.persistFinalizeIntent).toHaveBeenCalled());
+    await waitFor(() => expect(within(elements).getByRole('button', { name: 'cta.confirmAndPay' })).toBeEnabled());
+    expect(polling.confirmPayment).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('checkout-recovery-panel')).not.toBeInTheDocument();
+  });
+
+  it('enters read-only recovery for a network failure after Stripe confirmation starts', async () => {
+    polling.confirmPayment.mockRejectedValue(new Error('socket hang up'));
+    mountBooking();
+    await initiate();
+    fireEvent.click(within(await screen.findByTestId('stripe-elements')).getByRole('button', { name: 'cta.confirmAndPay' }));
+    await waitFor(() => expect(polling.confirmPayment).toHaveBeenCalled());
+    expect(await screen.findByTestId('checkout-recovery-panel')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'cta.confirmAndPay' })).not.toBeInTheDocument();
   });
 });
