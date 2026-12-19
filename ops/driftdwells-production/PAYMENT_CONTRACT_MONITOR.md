@@ -9,7 +9,7 @@ Read-only watchdog for the 2026-10-27 Checkout V2 contract incident. It checks n
 | `PROCESS_ROLE_MISSING` | A required process name is absent. Extra unrelated workers do not alert. |
 | `PROCESS_ROLE_NOT_ONLINE` | A required process is present but not `online`. |
 | `API_HEALTH_FAILED` | `/api/health` did not return HTTP 200 with `status: OK`, or the request timed out. |
-| `PAYMENT_CONTRACT_MISMATCH` | Live capabilities are not Checkout V2 with both finalize flags enabled and `paymentContractVersion` `checkout-payment-v2-finalize-1`. |
+| `PAYMENT_CONTRACT_MISMATCH` | Live capabilities are not Checkout V2 with both finalize flags enabled and `paymentContractVersion` `checkout-payment-v2-recovery-2`. |
 
 Default required roles:
 

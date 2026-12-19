@@ -28,7 +28,10 @@ const {
   sessionHasCompleteFinalizeIntent,
   hashFinalizeIntent
 } = require('../services/checkout/finalizeIntentService');
-const { loadSessionOrThrow } = require('../services/checkout/checkoutSessionService');
+const {
+  createCheckoutSession,
+  loadSessionOrThrow
+} = require('../services/checkout/checkoutSessionService');
 const { CHECKOUT_SESSION_ERROR_CODES } = require('../services/checkout/checkoutSessionErrors');
 
 let mongoServer;
@@ -241,9 +244,24 @@ test('REGRESSION: missing finalize payload + null checkoutId creates orphan sess
   assert.equal(createdPiIds.length, 0);
 });
 
-test('1-5. cold-start strict V2 with stable checkoutId succeeds: one session, intent before PI', async () => {
+test('0. client-minted cold-start checkoutId is rejected without session or PI', async () => {
   const { input, quote } = buildCabinTypeCase();
-  const checkoutId = 'chk_cold_stable_0001';
+  const checkoutId = 'chk_client_minted_should_not_exist';
+  input.checkoutId = checkoutId;
+  const stripe = makeStripe();
+
+  await assert.rejects(
+    () => ensureCanonicalPaymentIntent({ checkoutId, input, quote, stripe }),
+    (err) => err.code === CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND
+  );
+  assert.equal(await CheckoutSession.countDocuments({}), 0);
+  assert.equal(createdPiIds.length, 0);
+});
+
+test('1-5. server-issued cold-start session prepares strict V2: one session, intent before PI', async () => {
+  const { input, quote } = buildCabinTypeCase();
+  const created = await createCheckoutSession({ input, quote });
+  const checkoutId = created.session.checkoutId;
   input.checkoutId = checkoutId;
   const stripe = makeStripe();
 
@@ -271,7 +289,8 @@ test('1-5. cold-start strict V2 with stable checkoutId succeeds: one session, in
 
 test('6-7. three simulated retries with same checkoutId produce one session and one PI', async () => {
   const { input, quote } = buildCabinTypeCase();
-  const checkoutId = 'chk_cold_retry_0002';
+  const created = await createCheckoutSession({ input, quote });
+  const checkoutId = created.session.checkoutId;
   input.checkoutId = checkoutId;
   const stripe = makeStripe();
 
@@ -297,7 +316,8 @@ test('6-7. three simulated retries with same checkoutId produce one session and 
 
 test('8-9. timeout-style re-entry reuses persisted intent and PI', async () => {
   const { input, quote } = buildCabinTypeCase();
-  const checkoutId = 'chk_cold_timeout_0003';
+  const created = await createCheckoutSession({ input, quote });
+  const checkoutId = created.session.checkoutId;
   input.checkoutId = checkoutId;
   const stripe = makeStripe();
 
@@ -332,7 +352,8 @@ test('10. FINALIZE_INTENT_REQUIRED details include generated checkoutId', async 
 
 test('12. cold-start default client sessionVersion does not cause false concurrency conflict', async () => {
   const { input, quote } = buildCabinTypeCase();
-  const checkoutId = 'chk_cold_version_0004';
+  const created = await createCheckoutSession({ input, quote });
+  const checkoutId = created.session.checkoutId;
   input.checkoutId = checkoutId;
   input.expectedSessionVersion = 1;
   const stripe = makeStripe();
@@ -343,7 +364,8 @@ test('12. cold-start default client sessionVersion does not cause false concurre
 
 test('13. real resumed-session stale version still produces concurrency conflict', async () => {
   const { input, quote } = buildCabinTypeCase();
-  const checkoutId = 'chk_cold_stale_0005';
+  const created = await createCheckoutSession({ input, quote });
+  const checkoutId = created.session.checkoutId;
   input.checkoutId = checkoutId;
   const stripe = makeStripe();
   await ensureCanonicalPaymentIntent({ checkoutId, input, quote, stripe });
@@ -366,12 +388,13 @@ test('13. real resumed-session stale version still produces concurrency conflict
 
 test('14-15. invalid phone rejects with field validation and creates no PI; valid phone succeeds', async () => {
   const { input, quote } = buildCabinTypeCase();
+  const stripe = makeStripe();
   const bad = {
     ...input,
-    checkoutId: 'chk_cold_phone_bad',
     guestInfo: { ...input.guestInfo, phone: '' }
   };
-  const stripe = makeStripe();
+  const badCreated = await createCheckoutSession({ input: bad, quote });
+  bad.checkoutId = badCreated.session.checkoutId;
   await assert.rejects(
     () => ensureCanonicalPaymentIntent({ checkoutId: bad.checkoutId, input: bad, quote, stripe }),
     (err) => {
@@ -384,9 +407,10 @@ test('14-15. invalid phone rejects with field validation and creates no PI; vali
 
   const good = {
     ...input,
-    checkoutId: 'chk_cold_phone_ok',
     guestInfo: { ...input.guestInfo, phone: '+359888111222' }
   };
+  const goodCreated = await createCheckoutSession({ input: good, quote });
+  good.checkoutId = goodCreated.session.checkoutId;
   const dto = await ensureCanonicalPaymentIntent({
     checkoutId: good.checkoutId,
     input: good,
@@ -409,7 +433,8 @@ test('18-20. optional consents false; strict on; no booking/charge/refund', asyn
   assert.equal(process.env.FINALIZE_INTENT_REQUIRED_FOR_PI, '1');
   assert.equal(process.env.FINALIZE_INTENT_PERSIST, '1');
   const { input, quote } = buildCabinTypeCase();
-  input.checkoutId = 'chk_cold_consents_0006';
+  const created = await createCheckoutSession({ input, quote });
+  input.checkoutId = created.session.checkoutId;
   const stripe = makeStripe();
   const dto = await ensureCanonicalPaymentIntent({
     checkoutId: input.checkoutId,
@@ -428,7 +453,8 @@ test('18-20. optional consents false; strict on; no booking/charge/refund', asyn
 
 test('REGRESSION ASSERTION: bounded retry sequence never yields three null-hash sessions', async () => {
   const { input, quote } = buildCabinTypeCase();
-  const checkoutId = 'chk_cold_no_orphans_0007';
+  const created = await createCheckoutSession({ input, quote });
+  const checkoutId = created.session.checkoutId;
   input.checkoutId = checkoutId;
   const stripe = makeStripe();
   for (let i = 0; i < 3; i += 1) {

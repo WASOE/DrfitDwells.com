@@ -230,6 +230,50 @@ test('publication refuses a report that did not pass staging coverage', () => {
   assert.ok(assertStagingEvidence(rawSecret.staging, 'd'.repeat(40), '9001').some((error) => /raw Stripe client secret/.test(error)));
 });
 
+test('the staging artifact shape produced by the staging spec passes publication verification', () => {
+  const sha = 'd'.repeat(40);
+  const runId = '9001';
+  const staging = buildPassingEvidence(sha, runId).staging;
+  staging.responses = [
+    { step: 'quote', status: 200, success: true },
+    { step: 'finalize-intent', status: 200, success: true, finalizeIntentHash: 'hash_test' },
+    {
+      step: 'create-payment-intent',
+      status: 200,
+      success: true,
+      clientSecret: { redacted: true, prefix: 'pi_', hasTestSecret: true, length: 32 }
+    }
+  ];
+  staging.lifecycleResponses = [
+    { step: 'bootstrap', status: 409 },
+    { step: 'webhook', status: 200 },
+    { step: 'booking-finalize', status: 201 },
+    { step: 'replay', status: 200 },
+    { step: 'recovery-no-token', status: 404 },
+    { step: 'recovery-valid-token', status: 200 }
+  ];
+  assert.deepEqual(assertStagingEvidence(staging, sha, runId), []);
+
+  const oldShape = structuredClone(staging);
+  oldShape.responses = [
+    { step: 'bootstrap', status: 409 },
+    ...staging.responses,
+    { step: 'webhook', status: 200 }
+  ];
+  delete oldShape.lifecycleResponses;
+  assert.ok(
+    assertStagingEvidence(oldShape, sha, runId).some((error) => /call order/.test(error)),
+    'extra lifecycle rows in responses must be rejected'
+  );
+
+  const missingHost = structuredClone(staging);
+  delete missingHost.stripeApiHost;
+  assert.ok(
+    assertStagingEvidence(missingHost, sha, runId).some((error) => /Stripe API/.test(error)),
+    'stripeApiHost is required'
+  );
+});
+
 test('CI staging refuses production MongoDB and live Stripe', () => {
   assert.throws(
     () => assertReleaseCiStagingEnv({

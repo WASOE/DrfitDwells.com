@@ -2,8 +2,9 @@
  * Batch 9 — Frontend recovery UX helpers / panel.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, cleanup } from '@testing-library/react';
 import {
+  isAmbiguousStripeConfirmation,
   shouldEnterRecoveryAfterPayment,
   mapStatusToPanelPhase,
   shouldHidePaymentControls,
@@ -26,29 +27,45 @@ import {
 import CheckoutRecoveryPanel from '../components/booking/CheckoutRecoveryPanel.jsx';
 
 describe('checkout recovery flow helpers', () => {
-  it('13/15) recovery enters only when flag on and payment may have succeeded', () => {
+  it('13/15) truthful recovery is not gated behind disabled flags', () => {
     expect(
       shouldEnterRecoveryAfterPayment({ flagEnabled: false, paymentMayHaveSucceeded: true })
-    ).toBe(false);
+    ).toBe(true);
     expect(
       shouldEnterRecoveryAfterPayment({ flagEnabled: true, paymentMayHaveSucceeded: true })
     ).toBe(true);
     expect(
       shouldHidePaymentControls({
-        flagEnabled: true,
+        flagEnabled: false,
         recoveryActive: false,
+        paymentMayHaveSucceeded: true
+      })
+    ).toBe(true);
+    expect(
+      shouldHidePaymentControls({
+        flagEnabled: false,
+        recoveryActive: true,
+        paymentMayHaveSucceeded: false
+      })
+    ).toBe(true);
+  });
+
+  it('14) booking create failure after payment starts polling regardless of flag', () => {
+    expect(
+      shouldStartPollingAfterBookingCreateFailure({
+        flagEnabled: false,
         paymentMayHaveSucceeded: true
       })
     ).toBe(true);
   });
 
-  it('14) booking create failure after payment starts polling', () => {
-    expect(
-      shouldStartPollingAfterBookingCreateFailure({
-        flagEnabled: true,
-        paymentMayHaveSucceeded: true
-      })
-    ).toBe(true);
+  it('14b) ambiguous Stripe confirmation never offers another payment', () => {
+    expect(isAmbiguousStripeConfirmation({ paymentIntent: { status: 'processing' } })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: { payment_intent: { status: 'requires_action' } } })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: { type: 'network_error' } })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: new Error('socket hang up') })).toBe(true);
+    expect(isAmbiguousStripeConfirmation({ error: { type: 'card_error' } })).toBe(false);
+    expect(isAmbiguousStripeConfirmation({ paymentIntent: { status: 'requires_payment_method' } })).toBe(false);
   });
 
   it('16) finalizing maps to confirming phase', () => {
@@ -110,6 +127,10 @@ describe('checkout recovery storage (23)', () => {
 });
 
 describe('CheckoutRecoveryPanel copy', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
   it('16) finalizing shows Confirming your reservation', () => {
     render(<CheckoutRecoveryPanel phase="finalizing" checkoutId="chk_x" />);
     expect(screen.getByText('Confirming your reservation')).toBeTruthy();
@@ -151,5 +172,16 @@ describe('CheckoutRecoveryPanel copy', () => {
       />
     );
     expect(screen.getByText('Try payment again')).toBeTruthy();
+  });
+
+  it('confirmed state is truthful, stops spinner, and exposes no booking identifier', () => {
+    const { container } = render(
+      <CheckoutRecoveryPanel phase="confirmed" checkoutId="chk_x" />
+    );
+    expect(screen.getByText('Your reservation is confirmed')).toBeTruthy();
+    expect(screen.getByText(/check your email for your booking details/i)).toBeTruthy();
+    expect(screen.queryByText('Try payment again')).toBeNull();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+    expect(screen.queryByText(/bookingReference|bookingId/i)).toBeNull();
   });
 });

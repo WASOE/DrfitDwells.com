@@ -3,10 +3,11 @@
  */
 
 export function shouldEnterRecoveryAfterPayment({
-  flagEnabled = false,
   paymentMayHaveSucceeded = false
 } = {}) {
-  return flagEnabled === true && paymentMayHaveSucceeded === true;
+  // Truthful post-payment recovery is a safety requirement, not an optional
+  // feature: once payment may have succeeded we must never show pay-again copy.
+  return paymentMayHaveSucceeded === true;
 }
 
 export function mapStatusToPanelPhase({ status = null, delayed = false } = {}) {
@@ -22,17 +23,39 @@ export function mapStatusToPanelPhase({ status = null, delayed = false } = {}) {
 }
 
 export function shouldHidePaymentControls({
-  flagEnabled = false,
   recoveryActive = false,
   paymentMayHaveSucceeded = false
 } = {}) {
-  if (!flagEnabled) return false;
   return recoveryActive === true || paymentMayHaveSucceeded === true;
 }
 
 export function shouldStartPollingAfterBookingCreateFailure({
-  flagEnabled = false,
   paymentMayHaveSucceeded = false
 } = {}) {
-  return shouldEnterRecoveryAfterPayment({ flagEnabled, paymentMayHaveSucceeded });
+  return shouldEnterRecoveryAfterPayment({ paymentMayHaveSucceeded });
+}
+
+/**
+ * True when a Stripe confirmation outcome is not established: the PaymentIntent
+ * may still succeed (processing / action required / capture pending), or the
+ * error carries no definitive payment status (network, timeout, unknown).
+ * Callers must enter read-only recovery and must not offer another payment.
+ */
+export function isAmbiguousStripeConfirmation({ error = null, paymentIntent = null } = {}) {
+  const status = String(
+    paymentIntent?.status ||
+      error?.payment_intent?.status ||
+      error?.paymentIntent?.status ||
+      ''
+  ).toLowerCase();
+  if (status) {
+    return ['processing', 'requires_action', 'requires_capture', 'requires_confirmation'].includes(status);
+  }
+  const type = String(error?.type || error?.rawType || '').toLowerCase();
+  if (type === 'card_error' || type === 'validation_error') return false;
+  const code = String(error?.code || error?.rawType || '').toLowerCase();
+  if (code === 'payment_intent_authentication_failure') return false;
+  // No PaymentIntent status: a network/API/unknown failure might have reached
+  // Stripe, so assume the original outcome is unresolved.
+  return true;
 }

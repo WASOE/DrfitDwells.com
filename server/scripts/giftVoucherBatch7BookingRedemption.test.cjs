@@ -405,7 +405,6 @@ test('route-level partial voucher creates Stripe PI only for residual', async ()
     checkOut: nextDate(5).toISOString(),
     adults: 2,
     children: 0,
-    checkoutId: 'chk_batch7_route_partial_1',
     voucherCode: voucher.code
   }));
 
@@ -442,7 +441,6 @@ test('route-level full voucher creates no Stripe PI and returns full coverage', 
     checkOut: nextDate(5).toISOString(),
     adults: 2,
     children: 0,
-    checkoutId: 'chk_batch7_route_full_1',
     voucherCode: voucher.code
   });
 
@@ -458,14 +456,12 @@ test('lost Stripe response preserves reservation and retry recovers the idempote
   setCheckoutSessionV2Flag('1');
   const cabin = await createCabin();
   const voucher = await createVoucher({ balanceRemainingCents: 25000 });
-  const checkoutId = 'chk_batch7_route_fail_1';
   const body = {
     cabinId: String(cabin._id),
     checkIn: nextDate(3).toISOString(),
     checkOut: nextDate(5).toISOString(),
     adults: 2,
     children: 0,
-    checkoutId,
     voucherCode: voucher.code
   };
   const paymentBody = withFinalizeDetails(body);
@@ -496,13 +492,21 @@ test('lost Stripe response preserves reservation and retry recovers the idempote
 
   const firstResponse = await request(app).post('/api/bookings/create-payment-intent').send(paymentBody);
   assert.equal(firstResponse.status, 500);
+  const checkoutId = firstResponse.body?.details?.checkoutId;
+  const recoveryToken = firstResponse.body?.details?.recoveryToken;
+  assert.ok(checkoutId, JSON.stringify(firstResponse.body));
+  assert.ok(recoveryToken, JSON.stringify(firstResponse.body));
 
   const firstRedemption = await GiftVoucherRedemption.findOne({ checkoutId }).lean();
+  assert.ok(firstRedemption);
   assert.equal(firstRedemption.status, 'reserved');
   assert.equal((await GiftVoucher.findById(voucher._id).lean()).balanceRemainingCents, 0);
 
-  const retryResponse = await request(app).post('/api/bookings/create-payment-intent').send(paymentBody);
-  assert.equal(retryResponse.status, 200);
+  const retryResponse = await request(app)
+    .post('/api/bookings/create-payment-intent')
+    .set('X-Checkout-Recovery-Token', recoveryToken)
+    .send({ ...paymentBody, checkoutId });
+  assert.equal(retryResponse.status, 200, JSON.stringify(retryResponse.body));
   assert.equal(retryResponse.body.success, true);
   assert.equal(retryResponse.body.voucherRedemptionId, String(firstRedemption._id));
   assert.equal(retryResponse.body.canonicalPaymentIntentId, 'pi_route_fail_1');

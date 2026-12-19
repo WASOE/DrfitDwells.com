@@ -70,11 +70,16 @@ const {
   markSavedQuoteConverted,
   scheduleSavedQuoteTask
 } = require('../services/savedQuotes/savedQuoteService');
-const { isCheckoutSessionError } = require('../services/checkout/checkoutSessionErrors');
+const {
+  isCheckoutSessionError,
+  CheckoutSessionError,
+  CHECKOUT_SESSION_ERROR_CODES
+} = require('../services/checkout/checkoutSessionErrors');
 const {
   shouldUseCheckoutSessionV2,
   shouldUseCheckoutSessionV2ForPaymentPreparation,
   handleGetCheckoutSession,
+  assertPublicCheckoutSessionAccess,
   getCheckoutPaymentCapabilities,
   handleCreatePaymentIntentV2,
   handlePersistFinalizeIntent,
@@ -83,7 +88,14 @@ const {
   sendCheckoutSessionError,
   assertV2CheckoutSessionCanFinalize
 } = require('./checkoutSessionRouteAdapter');
-const { runCheckoutFinalizeOrchestration } = require('../services/checkout/checkoutFinalizeService');
+const {
+  runCheckoutFinalizeOrchestration,
+  markFinalizeNeedsReview
+} = require('../services/checkout/checkoutFinalizeService');
+const {
+  getRecoveryTokenFromRequest,
+  claimLegacyCheckoutRecoveryToken
+} = require('../services/checkout/checkoutSessionService');
 const {
   executeBookingFinalizeWork,
   createDefaultDependencies
@@ -555,6 +567,21 @@ const bookingQuoteLimiter = rateLimit({
   message: { success: false, message: 'Too many quote requests. Please try again shortly.' }
 });
 
+// B1: public recovery state reads require a capability token; rate-limit them
+// independently so missing/invalid token probing is bounded without affecting
+// payment preparation limits.
+const checkoutRecoveryLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: process.env.RELEASE_CI_STAGING === '1' ? 120 : 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    code: 'CHECKOUT_RECOVERY_RATE_LIMITED',
+    message: 'Too many checkout status requests. Please try again shortly.'
+  }
+});
+
 function buildLegalAcceptanceConfirmationEmailPayload(booking) {
   const acceptance = booking.legalAcceptance || {};
   const legalSubject = `Legal acceptance confirmation — booking ${String(booking._id)}`;
@@ -813,18 +840,17 @@ router.get('/checkout-capabilities', async (req, res) => {
 });
 
 // GET /api/bookings/checkout-sessions/:checkoutId — safe CheckoutSession V2 state (no Stripe, no secrets)
-router.get('/checkout-sessions/:checkoutId', async (req, res) => {
+router.get('/checkout-sessions/:checkoutId', checkoutRecoveryLimiter, async (req, res) => {
   try {
     const checkoutId = normalizeCheckoutId(req.params.checkoutId);
     if (!checkoutId || !isValidCheckoutId(checkoutId)) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_CHECKOUT_ID',
-        message: 'Invalid checkout session id',
-        details: null
-      });
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+        'Checkout session not found'
+      );
     }
 
+    await assertPublicCheckoutSessionAccess(req, checkoutId);
     const state = await handleGetCheckoutSession(checkoutId);
     return res.json({
       success: true,
@@ -847,11 +873,10 @@ router.put('/checkout-sessions/:checkoutId/payment-choice', paymentIntentLimiter
   try {
     const checkoutId = normalizeCheckoutId(req.params.checkoutId);
     if (!checkoutId || !isValidCheckoutId(checkoutId)) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_CHECKOUT_ID',
-        message: 'Invalid checkout session id'
-      });
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+        'Checkout session not found'
+      );
     }
     const {
       loadSessionOrThrow,
@@ -865,6 +890,7 @@ router.put('/checkout-sessions/:checkoutId/payment-choice', paymentIntentLimiter
       formatPublicSplitOffer
     } = require('../services/splitPaymentChoiceService');
 
+    await assertPublicCheckoutSessionAccess(req, checkoutId);
     const session = await loadSessionOrThrow(checkoutId);
     assertSessionUsable(session);
     try {
@@ -901,8 +927,52 @@ router.put('/checkout-sessions/:checkoutId/payment-choice', paymentIntentLimiter
   }
 });
 
+// POST /api/bookings/checkout-sessions/:checkoutId/recovery-token
+// B1 compatibility: upgrade a pre-B1 session that has no recoveryTokenHash by
+// requiring proof of its canonical PaymentIntent id. Unknown/mismatch/already-
+// claimed sessions return the same uniform not-found response.
+router.post('/checkout-sessions/:checkoutId/recovery-token', paymentIntentLimiter, async (req, res) => {
+  try {
+    const checkoutId = normalizeCheckoutId(req.params.checkoutId);
+    const paymentIntentId =
+      typeof req.body?.paymentIntentId === 'string' && req.body.paymentIntentId.trim()
+        ? req.body.paymentIntentId.trim()
+        : '';
+    if (!checkoutId || !isValidCheckoutId(checkoutId) || !paymentIntentId) {
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+        'Checkout session not found'
+      );
+    }
+    const claimed = await claimLegacyCheckoutRecoveryToken({ checkoutId, paymentIntentId });
+    if (!claimed) {
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+        'Checkout session not found'
+      );
+    }
+    return res.json({
+      success: true,
+      checkoutId: claimed.checkoutId,
+      recoveryToken: claimed.recoveryToken
+    });
+  } catch (err) {
+    if (isCheckoutSessionError(err)) {
+      return sendCheckoutSessionError(res, err);
+    }
+    console.error('Claim legacy checkout recovery token error:', {
+      code: err?.code || null,
+      message: err?.message ? String(err.message).slice(0, 200) : null
+    });
+    return res.status(500).json({
+      success: false,
+      message: 'Checkout recovery unavailable'
+    });
+  }
+});
+
 // GET /api/bookings/checkout-sessions/:checkoutId/status — Batch 9 public recovery status (read-only)
-router.get('/checkout-sessions/:checkoutId/status', async (req, res) => {
+router.get('/checkout-sessions/:checkoutId/status', checkoutRecoveryLimiter, async (req, res) => {
   const {
     getPublicCheckoutRecoveryStatus,
     CheckoutRecoveryStatusError
@@ -911,20 +981,25 @@ router.get('/checkout-sessions/:checkoutId/status', async (req, res) => {
   try {
     const checkoutId = normalizeCheckoutId(req.params.checkoutId);
     if (!checkoutId || !isValidCheckoutId(checkoutId)) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_CHECKOUT_ID',
-        message: 'Invalid checkout session id'
-      });
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+        'Checkout session not found'
+      );
     }
 
-    // Auth = knowledge of unguessable checkoutId (same credential as other checkout-session routes).
-    const status = await getPublicCheckoutRecoveryStatus(checkoutId);
+    // B1: explicit recovery capability token; never rely on checkoutId knowledge alone.
+    await assertPublicCheckoutSessionAccess(req, checkoutId);
+    const status = await getPublicCheckoutRecoveryStatus(checkoutId, {
+      recoveryToken: getRecoveryTokenFromRequest(req)
+    });
     return res.json({
       success: true,
       ...status
     });
   } catch (err) {
+    if (isCheckoutSessionError(err)) {
+      return sendCheckoutSessionError(res, err);
+    }
     if (err instanceof CheckoutRecoveryStatusError) {
       return res.status(err.httpStatus).json({
         success: false,
@@ -946,14 +1021,18 @@ router.put('/checkout-sessions/:checkoutId/finalize-intent', paymentIntentLimite
   try {
     const checkoutId = normalizeCheckoutId(req.params.checkoutId);
     if (!checkoutId || !isValidCheckoutId(checkoutId)) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_CHECKOUT_ID',
-        message: 'Invalid checkout session id',
-        details: null
-      });
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_FOUND,
+        'Checkout session not found'
+      );
     }
 
+    // Preserve the deploy-flag guard/monitor contract without touching the
+    // database or disclosing session existence when persistence is disabled.
+    const { isFinalizeIntentPersistEnabled } = require('../services/checkout/finalizeIntentService');
+    if (isFinalizeIntentPersistEnabled()) {
+      await assertPublicCheckoutSessionAccess(req, checkoutId);
+    }
     const outcome = await handlePersistFinalizeIntent(req, stripe);
     return res.status(outcome.status).json(outcome.body);
   } catch (err) {
@@ -1037,6 +1116,23 @@ router.post('/create-payment-intent', paymentIntentLimiter, bookingQuoteBodyVali
       } catch (err) {
         if (isCheckoutSessionError(err)) {
           return sendCheckoutSessionError(res, err);
+        }
+        const failedCheckoutId =
+          err?.details?.checkoutId ||
+          err?.checkoutId ||
+          null;
+        if (failedCheckoutId) {
+          const issuedRecoveryToken =
+            typeof err?.details?.recoveryToken === 'string' ? err.details.recoveryToken : null;
+          return res.status(500).json({
+            success: false,
+            code: 'PAYMENT_PREPARATION_FAILED',
+            message: process.env.NODE_ENV === 'development' ? err.message : 'Payment setup failed',
+            details: {
+              checkoutId: String(failedCheckoutId),
+              ...(issuedRecoveryToken ? { recoveryToken: issuedRecoveryToken } : {})
+            }
+          });
         }
         throw err;
       }
@@ -1399,6 +1495,441 @@ router.post('/', bookingCreateLimiter, [
     }
   };
 
+  /**
+   * P1 B1 authoritative V2 finalization.
+   * Runs BEFORE any legacy entity lookup, availability decision, or legacy quote
+   * recomputation. finalizePaidCheckout verifies the canonical PaymentIntent
+   * against the persisted quoteSnapshot/finalizeIntent and builds the Booking
+   * solely from that stored commercial snapshot.
+   */
+  const executeV2BookingFinalize = async ({
+    checkoutId,
+    cabinId,
+    cabinTypeId,
+    guestInfo,
+    legalAcceptance,
+    specialRequests,
+    checkInDate,
+    checkOutDate,
+    adults,
+    children,
+    paymentIntentId,
+    attribution,
+    metaClientContext
+  }) => {
+    paymentIntentIdForReview = paymentIntentId ? String(paymentIntentId).trim() : null;
+    sanitizedAttribution = attribution;
+    bookingAttemptContext = {
+      entityType: cabinId ? 'cabin' : 'cabinType',
+      cabinId: cabinId || null,
+      cabinTypeId: cabinTypeId || null,
+      checkInDate,
+      checkOutDate,
+      adults: parseInt(adults, 10),
+      children: parseInt(children ?? 0, 10),
+      guestInfo,
+      promoCode: null
+    };
+
+    const finalizeWorkDependencies = {
+      ...createDefaultDependencies(),
+      stripe,
+      recordPaidBookingResolutionIssue: (params) =>
+        recordPaidBookingResolutionIssueSafe({
+          ...params,
+          paymentIntentId: params.paymentIntentId || paymentIntentIdForReview,
+          paymentIntent: verifiedPaymentIntent,
+          bookingAttempt: params.bookingAttempt || bookingAttemptContext,
+          attribution: sanitizedAttribution,
+          checkoutId: params.checkoutId || checkoutId,
+          finalizationStage: params.finalizationStage || PAID_BOOKING_FINALIZATION_STAGES.UNKNOWN,
+          failureSource: 'booking_finalize_frontend',
+          stripePaymentVerified: true
+        }),
+      openManualReviewItem
+    };
+
+    const scheduleV2PostFinalizeWork = async ({ booking, orchResult, idempotentReplay }) => {
+      if (idempotentReplay) return;
+      let entityForEmail = null;
+      try {
+        entityForEmail = cabinId
+          ? await Cabin.findById(cabinId)
+          : cabinTypeId
+            ? await CabinType.findById(cabinTypeId)
+            : null;
+      } catch (entityErr) {
+        console.error(JSON.stringify({
+          source: 'booking-email',
+          phase: 'resolve_entity_for_email',
+          bookingId: String(booking._id),
+          error: entityErr?.message || String(entityErr)
+        }));
+      }
+      const initialStatus = booking.status;
+      let runSecondarySideEffects = false;
+
+      if (featureFlags.isFinalizeSideEffectsEnabled()) {
+        runSecondarySideEffects = true;
+        void (async () => {
+          try {
+            await runCheckoutFinalizeSideEffects({
+              booking,
+              session: orchResult.session || null,
+              source: 'frontend',
+              adoptedExisting: orchResult.adoptedExisting === true,
+              sendConfirmation: true,
+              workerId: `frontend#${process.pid}`,
+              entity: entityForEmail,
+              now: new Date()
+            });
+            const internalOutcome =
+              await bookingLifecycleEmailService.sendInternalNewBookingNotification({
+                booking,
+                entity: entityForEmail,
+                lifecycleSource: 'automatic'
+              });
+            if (!internalOutcome.success) {
+              console.error('[booking-email] Internal notification not sent:', {
+                bookingId: String(booking._id),
+                method: internalOutcome.sendResult?.method,
+                error: internalOutcome.sendResult?.error
+              });
+            }
+            await sendLegalAcceptanceConfirmationWithRetry(booking);
+          } catch (emailError) {
+            console.error('[booking-email] Async delivery error (side-effects path):', emailError);
+          }
+        })();
+        void (async () => {
+          try {
+            const { syncGuestContactPreferencesForBooking } = require('../services/messaging/guestContactPreferenceSync');
+            await syncGuestContactPreferencesForBooking(booking);
+          } catch (err) {
+            console.error(JSON.stringify({
+              source: 'guestContactPreferenceSync',
+              phase: 'booking_create',
+              bookingId: String(booking._id),
+              error: err?.message || String(err)
+            }));
+          }
+        })();
+      } else {
+        const claimResult = await claimBookingConfirmationSideEffectsOnceImpl({
+          bookingId: booking._id,
+          checkoutSessionId: booking.checkoutSessionId || orchResult.session?._id || null,
+          now: new Date()
+        });
+        if (claimResult.claimed) {
+          runSecondarySideEffects = true;
+          void (async () => {
+            try {
+              const guestTemplateKey =
+                initialStatus === 'confirmed'
+                  ? bookingLifecycleEmailService.TEMPLATE_KEYS.BOOKING_CONFIRMED
+                  : bookingLifecycleEmailService.TEMPLATE_KEYS.BOOKING_RECEIVED;
+              const guestOutcome = await bookingLifecycleEmailService.sendBookingLifecycleEmail({
+                booking,
+                templateKey: guestTemplateKey,
+                overrideRecipient: null,
+                lifecycleSource: 'automatic',
+                actorContext: null,
+                entity: entityForEmail
+              });
+              if (!guestOutcome.success) {
+                console.error(
+                  initialStatus === 'confirmed'
+                    ? '[booking-email] Guest booking_confirmed not sent:'
+                    : '[booking-email] Guest booking_received not sent:',
+                  {
+                    bookingId: String(booking._id),
+                    method: guestOutcome.sendResult?.method,
+                    error: guestOutcome.sendResult?.error
+                  }
+                );
+              }
+              const internalOutcome =
+                await bookingLifecycleEmailService.sendInternalNewBookingNotification({
+                  booking,
+                  entity: entityForEmail,
+                  lifecycleSource: 'automatic'
+                });
+              if (!internalOutcome.success) {
+                console.error('[booking-email] Internal notification not sent:', {
+                  bookingId: String(booking._id),
+                  method: internalOutcome.sendResult?.method,
+                  error: internalOutcome.sendResult?.error
+                });
+              }
+              await sendLegalAcceptanceConfirmationWithRetry(booking);
+            } catch (emailError) {
+              console.error('[booking-email] Async delivery error:', emailError);
+            }
+          })();
+          void (async () => {
+            try {
+              const { syncGuestContactPreferencesForBooking } = require('../services/messaging/guestContactPreferenceSync');
+              await syncGuestContactPreferencesForBooking(booking);
+            } catch (err) {
+              console.error(JSON.stringify({
+                source: 'guestContactPreferenceSync',
+                phase: 'booking_create',
+                bookingId: String(booking._id),
+                error: err?.message || String(err)
+              }));
+            }
+          })();
+        }
+      }
+
+      if (!runSecondarySideEffects) return;
+      if (initialStatus === 'confirmed') {
+        void processMetaPurchaseAfterConfirm(String(booking._id), req).catch((err) => {
+          console.error('[meta-purchase] Post-confirm CAPI error:', err);
+        });
+      }
+      void (async () => {
+        try {
+          const { notifyBookingCreated } = require('../services/messaging/messageOrchestrator');
+          await notifyBookingCreated({ bookingId: booking._id });
+        } catch (err) {
+          console.error(JSON.stringify({
+            source: 'message-orchestrator',
+            phase: 'booking_create_hook_error',
+            bookingId: String(booking._id),
+            error: err?.message || String(err)
+          }));
+        }
+      })();
+      void (async () => {
+        try {
+          const { notifyOpsPushBookingCreated } = require('../services/ops/push/opsPushEventNotifications');
+          await notifyOpsPushBookingCreated({ bookingId: booking._id });
+        } catch (err) {
+          console.error(JSON.stringify({
+            source: 'ops-push',
+            phase: 'booking_create_hook_error',
+            bookingId: String(booking._id),
+            error: err?.message || String(err)
+          }));
+        }
+      })();
+      void (async () => {
+        try {
+          const { scheduleOpsPushForBooking } = require('../services/ops/push/opsPushScheduleOrchestrator');
+          await scheduleOpsPushForBooking({ bookingId: booking._id });
+        } catch (err) {
+          console.error(JSON.stringify({
+            source: 'ops-push-scheduler',
+            phase: 'booking_create_schedule_error',
+            bookingId: String(booking._id),
+            error: err?.message || String(err)
+          }));
+        }
+      })();
+      scheduleBookingFunnelConversion(booking, req, { idempotentReplay: false });
+    };
+
+    try {
+      const orchResult = await finalizePaidCheckout({
+        checkoutId,
+        paymentIntentId: paymentIntentIdForReview,
+        source: 'frontend',
+        confirmBody: {
+          guestInfo,
+          legalAcceptance,
+          specialRequests,
+          cabinId: cabinId || null,
+          cabinTypeId: cabinTypeId || null,
+          checkIn: checkInDate,
+          checkOut: checkOutDate,
+          adults: parseInt(adults, 10),
+          children: parseInt(children ?? 0, 10),
+          tripType: req.body.tripType,
+          transportMethod: req.body.transportMethod,
+          romanticSetup: req.body.romanticSetup,
+          customTripType: req.body.customTripType,
+          totalPrice: req.body.totalPrice,
+          subtotalPrice: req.body.subtotalPrice,
+          discountAmount: req.body.discountAmount,
+          currency: req.body.currency,
+          ratePlan: req.body.ratePlan,
+          attribution,
+          metaClientContext
+        },
+        dependencies: finalizeWorkDependencies
+      });
+
+      const httpMap = mapFinalizeOrchestrationResultToHttp(orchResult);
+      let booking =
+        orchResult.booking ||
+        (orchResult.bookingId ? await Booking.findById(orchResult.bookingId) : null);
+      if (!booking) {
+        return res.status(500).json({
+          success: false,
+          message: 'Booking not found after checkout finalization'
+        });
+      }
+
+      if (cabinId) {
+        await booking.populate(
+          'cabinId',
+          'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
+        );
+      } else if (cabinTypeId) {
+        await booking.populate(
+          'cabinTypeId',
+          'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
+        );
+        await booking.populate('unitId', 'unitNumber displayName');
+      }
+
+      const idempotentReplay = httpMap.idempotentReplay === true;
+      res.status(httpMap.statusCode).json(
+        buildCreateBookingSuccessPayload({
+          booking,
+          checkInDate,
+          checkOutDate,
+          totalPrice: booking.totalPrice,
+          idempotentReplay
+        })
+      );
+
+      void scheduleV2PostFinalizeWork({ booking, orchResult, idempotentReplay }).catch((scheduleErr) => {
+        console.error(JSON.stringify({
+          source: 'booking-email',
+          phase: 'v2_post_finalize_schedule_error',
+          bookingId: String(booking._id),
+          error: scheduleErr?.message || String(scheduleErr)
+        }));
+      });
+      return;
+    } catch (v2Err) {
+      if (isFinalizeReplayError(v2Err)) {
+        const replay = getFinalizeReplayFromError(v2Err);
+        const replayBooking = replay?.bookingId
+          ? await Booking.findById(replay.bookingId)
+          : null;
+        if (!replayBooking) {
+          return res.status(500).json({
+            success: false,
+            message: 'Booking not found for checkout replay'
+          });
+        }
+        if (cabinId) {
+          await replayBooking.populate(
+            'cabinId',
+            'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
+          );
+        } else if (cabinTypeId) {
+          await replayBooking.populate(
+            'cabinTypeId',
+            'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
+          );
+          await replayBooking.populate('unitId', 'unitNumber displayName');
+        }
+        return res.status(200).json(
+          buildCreateBookingSuccessPayload({
+            booking: replayBooking,
+            checkInDate,
+            checkOutDate,
+            totalPrice: replayBooking.totalPrice,
+            idempotentReplay: true
+          })
+        );
+      }
+
+      if (v2Err?.paymentNotCaptured) {
+        return res.status(409).json({
+          success: false,
+          code: v2Err.ambiguousPayment ? 'PAYMENT_PROCESSING' : 'PAYMENT_NOT_CAPTURED',
+          message: v2Err.ambiguousPayment
+            ? 'We are still confirming your payment. Please do not pay again; we will show the status here.'
+            : 'Your payment was not captured. No completed charge was recorded for this attempt.',
+          checkoutId,
+          canRetryPayment: false
+        });
+      }
+
+      const permanentPaidReview =
+        paymentIntentIdForReview &&
+        (v2Err?.needsReview === true ||
+          v2Err?.requiresManualReview === true ||
+          v2Err?.details?.permanent === true);
+
+      if (permanentPaidReview) {
+        const errorCode =
+          v2Err?.details?.verificationErrorCode ||
+          v2Err?.errorCode ||
+          v2Err?.code ||
+          'PAID_FINALIZE_REVIEW_REQUIRED';
+        const stage = mapV2FinalizeErrorToStage(v2Err);
+        try {
+          const currentSession = await CheckoutSession.findOne({ checkoutId })
+            .select('finalizeStatus')
+            .lean();
+          if (currentSession && currentSession.finalizeStatus !== 'finalized') {
+            await markFinalizeNeedsReview({
+              checkoutId,
+              reason: errorCode,
+              details: v2Err?.details || { message: v2Err?.message || null }
+            });
+          }
+        } catch (markErr) {
+          console.error('[booking-v2] markFinalizeNeedsReview failed', {
+            checkoutId,
+            errorCode,
+            error: markErr?.message || String(markErr)
+          });
+        }
+        if (!v2Err.observabilityRecorded) {
+          await recordPaidBookingResolutionIssueSafe({
+            issueType:
+              errorCode === 'AMOUNT_MISMATCH' ||
+              errorCode === 'CURRENCY_MISMATCH' ||
+              errorCode === 'DATE_MISMATCH' ||
+              errorCode === 'ENTITY_MISMATCH' ||
+              errorCode === 'QUOTE_SNAPSHOT_HASH_MISMATCH' ||
+              errorCode === 'FINALIZE_INTENT_HASH_MISMATCH' ||
+              errorCode === 'SUPERSEDED_PAYMENT_INTENT' ||
+              errorCode === 'NONCANONICAL_PAYMENT_INTENT' ||
+              errorCode === 'DUPLICATE_STAY_CONFLICT' ||
+              errorCode === 'CONFIRM_BODY_MISMATCH'
+                ? 'paid_booking_conflict'
+                : 'paid_booking_unknown_failure',
+            errorCode,
+            errorSummary: summarizeError(v2Err),
+            paymentIntentId: paymentIntentIdForReview,
+            paymentIntent: verifiedPaymentIntent,
+            bookingAttempt: bookingAttemptContext,
+            attribution: sanitizedAttribution,
+            checkoutId,
+            finalizationStage: stage,
+            failureSource: 'booking_route',
+            stripePaymentVerified: true
+          });
+        }
+        return res.status(409).json(bookingNeedsReviewGuestResponse(paymentIntentIdForReview));
+      }
+
+      if (isCheckoutSessionError(v2Err)) {
+        return sendCheckoutSessionError(res, v2Err);
+      }
+      if (v2Err?.code === 'CHECKOUT_ID_CONFLICT' || v2Err?.code === 'PAYMENT_INTENT_ALREADY_USED') {
+        return res.status(409).json({
+          success: false,
+          message: v2Err.message,
+          error: { code: v2Err.code },
+          ...(v2Err.bookingId ? { bookingId: String(v2Err.bookingId) } : {})
+        });
+      }
+      if (v2Err?.guestPayload) {
+        return res.status(409).json(v2Err.guestPayload);
+      }
+      throw v2Err;
+    }
+  };
+
   try {
     // Check for validation errors
     const errors = validationResult(req);
@@ -1447,6 +1978,37 @@ router.post('/', bookingCreateLimiter, [
       });
     }
 
+    // B1: V2 finalization must not run legacy pricing or PI verification.
+    // Branch here, before any Cabin/CabinType lookup or legacy quote compute.
+    if (checkoutId && isValidCheckoutId(checkoutId)) {
+      const isV2FinalizeRequest = await shouldUseCheckoutSessionV2(checkoutId);
+      if (isV2FinalizeRequest) {
+        try {
+          await assertPublicCheckoutSessionAccess(req, checkoutId, {
+            legacyPaymentIntentId: paymentIntentId
+          });
+        } catch (accessErr) {
+          if (isCheckoutSessionError(accessErr)) return sendCheckoutSessionError(res, accessErr);
+          throw accessErr;
+        }
+        return await executeV2BookingFinalize({
+          checkoutId,
+          cabinId,
+          cabinTypeId,
+          guestInfo,
+          legalAcceptance,
+          specialRequests,
+          checkInDate,
+          checkOutDate,
+          adults,
+          children,
+          paymentIntentId,
+          attribution: sanitizeAttribution(req.body.attribution),
+          metaClientContext: sanitizeMetaClientContext(req.body.metaClientContext) || null
+        });
+      }
+    }
+
     if (checkoutId && isValidCheckoutId(checkoutId)) {
       useCheckoutSessionV2Finalize = await shouldUseCheckoutSessionV2(checkoutId);
       if (useCheckoutSessionV2Finalize) {
@@ -1465,6 +2027,14 @@ router.post('/', bookingCreateLimiter, [
             paymentIntentId: paymentIntentId ? String(paymentIntentId).trim() : null
           };
           if (replayBooking && bookingMatchesCheckoutFingerprint(replayBooking, earlyCheckoutFingerprint)) {
+            try {
+              await assertPublicCheckoutSessionAccess(req, checkoutId, {
+                legacyPaymentIntentId: paymentIntentId
+              });
+            } catch (accessErr) {
+              if (isCheckoutSessionError(accessErr)) return sendCheckoutSessionError(res, accessErr);
+              throw accessErr;
+            }
             return res.status(200).json(
               buildCreateBookingSuccessPayload({
                 booking: replayBooking,
@@ -1865,468 +2435,6 @@ router.post('/', bookingCreateLimiter, [
       guestInfo,
       promoCode: appliedPromoCode || null
     };
-
-    if (useCheckoutSessionV2Finalize) {
-      const finalizeWorkDependencies = {
-        ...createDefaultDependencies(),
-        stripe,
-        recordPaidBookingResolutionIssue: (params) =>
-          recordPaidBookingResolutionIssueSafe({
-            ...params,
-            paymentIntentId: params.paymentIntentId || paymentIntentIdForReview,
-            paymentIntent: verifiedPaymentIntent,
-            bookingAttempt: params.bookingAttempt || bookingAttemptContext,
-            attribution: sanitizedAttribution,
-            checkoutId:
-              params.checkoutId ||
-              (typeof req.body?.checkoutId === 'string' ? req.body.checkoutId.trim() : null),
-            finalizationStage: params.finalizationStage || PAID_BOOKING_FINALIZATION_STAGES.UNKNOWN,
-            failureSource: 'booking_finalize_worker',
-            stripePaymentVerified: true
-          }),
-        openManualReviewItem
-      };
-
-      try {
-        let orchResult;
-
-        if (featureFlags.isFinalizeDomainServiceEnabled()) {
-          orchResult = await finalizePaidCheckout({
-            checkoutId,
-            paymentIntentId: paymentIntentIdForReview,
-            source: 'frontend',
-            confirmBody: {
-              guestInfo,
-              legalAcceptance,
-              specialRequests,
-              cabinId: cabinId || null,
-              cabinTypeId: cabinTypeId || null,
-              checkIn: checkInDate,
-              checkOut: checkOutDate,
-              adults: parseInt(adults, 10),
-              children: parseInt(children, 10),
-              tripType: req.body.tripType,
-              transportMethod: req.body.transportMethod,
-              romanticSetup: req.body.romanticSetup,
-              customTripType: req.body.customTripType,
-              attribution,
-              metaClientContext
-            },
-            dependencies: finalizeWorkDependencies
-          });
-        } else {
-          const trustedBookingPayload = buildTrustedBookingPayloadForFinalize({
-            cabinId,
-            cabinTypeId,
-            unitId: assignedUnitId,
-            checkInDate,
-            checkOutDate,
-            guestInfo
-          });
-
-          const finalizeContext = {
-            cabinId,
-            cabinTypeId,
-            assignedUnitId,
-            parentCabinForUnit,
-            bookingAttemptContext,
-            checkInDate,
-            checkOutDate,
-            adults: parseInt(adults, 10),
-            children: parseInt(children, 10),
-            guestInfo,
-            specialRequests,
-            totalPrice,
-            subtotalPrice,
-            discountAmount,
-            subtotalCents,
-            discountAmountCents,
-            giftVoucherAppliedCents,
-            stripePaidAmountCents,
-            totalValueCents,
-            paymentMethod,
-            stripePaymentVerified,
-            paymentIntentId: paymentIntentIdForReview,
-            appliedPromoCode,
-            promoSnapshot,
-            voucherReservationContext,
-            voucherEvidence: buildVoucherEvidence({
-              subtotalCents,
-              discountAmountCents,
-              giftVoucherAppliedCents,
-              stripePaidAmountCents,
-              totalValueCents
-            }),
-            attribution,
-            metaClientContext,
-            legalAcceptance,
-            requestMeta: {
-              ip: String(req.ip || '').trim() || null,
-              userAgent: String(req.get('user-agent') || '').trim() || null,
-              acceptLanguage:
-                typeof req.get('accept-language') === 'string' ? req.get('accept-language') : null
-            },
-            transportOptions,
-            tripType: req.body.tripType,
-            transportMethod: req.body.transportMethod,
-            romanticSetup: req.body.romanticSetup,
-            customTripType: req.body.customTripType
-          };
-
-          orchResult = await runCheckoutFinalizeOrchestration({
-            checkoutId,
-            paymentIntentId: paymentIntentIdForReview,
-            bookingPayload: trustedBookingPayload,
-            source: 'frontend',
-            finalizeWork: async (workInput) =>
-              executeBookingFinalizeWork({
-                session: workInput.session,
-                checkoutId: workInput.checkoutId,
-                paymentIntentId: workInput.paymentIntentId,
-                bookingPayload: workInput.bookingPayload,
-                finalizeContext,
-                source: workInput.source,
-                dependencies: finalizeWorkDependencies
-              })
-          });
-        }
-
-        const httpMap = mapFinalizeOrchestrationResultToHttp(orchResult);
-        let booking =
-          orchResult.booking ||
-          (orchResult.bookingId ? await Booking.findById(orchResult.bookingId) : null);
-        if (!booking) {
-          return res.status(500).json({
-            success: false,
-            message: 'Booking not found after checkout finalization'
-          });
-        }
-
-        if (cabinId) {
-          await booking.populate(
-            'cabinId',
-            'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
-          );
-        } else if (cabinTypeId) {
-          await booking.populate(
-            'cabinTypeId',
-            'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
-          );
-          await booking.populate('unitId', 'unitNumber displayName');
-        }
-
-        const idempotentReplay = httpMap.idempotentReplay === true;
-        const initialStatus = booking.status;
-
-        res.status(httpMap.statusCode).json(
-          buildCreateBookingSuccessPayload({
-            booking,
-            checkInDate,
-            checkOutDate,
-            totalPrice: booking.totalPrice ?? totalPrice,
-            idempotentReplay
-          })
-        );
-
-        if (!idempotentReplay) {
-          const useCrashSafeConfirmation = featureFlags.isFinalizeSideEffectsEnabled();
-          let runSecondarySideEffects = false;
-
-          if (useCrashSafeConfirmation) {
-            runSecondarySideEffects = true;
-            const entityForEmail = cabin || cabinType;
-            void (async () => {
-              try {
-                await runCheckoutFinalizeSideEffects({
-                  booking,
-                  session: orchResult.session || null,
-                  source: 'frontend',
-                  adoptedExisting: orchResult.adoptedExisting === true,
-                  sendConfirmation: true,
-                  workerId: `frontend#${process.pid}`,
-                  entity: entityForEmail,
-                  now: new Date()
-                });
-
-                const internalOutcome =
-                  await bookingLifecycleEmailService.sendInternalNewBookingNotification({
-                    booking,
-                    entity: entityForEmail,
-                    lifecycleSource: 'automatic'
-                  });
-                if (!internalOutcome.success) {
-                  console.error('[booking-email] Internal notification not sent:', {
-                    bookingId: String(booking._id),
-                    method: internalOutcome.sendResult?.method,
-                    error: internalOutcome.sendResult?.error
-                  });
-                }
-
-                await sendLegalAcceptanceConfirmationWithRetry(booking);
-              } catch (emailError) {
-                console.error('[booking-email] Async delivery error (side-effects path):', emailError);
-              }
-            })();
-
-            void (async () => {
-              try {
-                const {
-                  syncGuestContactPreferencesForBooking
-                } = require('../services/messaging/guestContactPreferenceSync');
-                await syncGuestContactPreferencesForBooking(booking);
-              } catch (err) {
-                console.error(
-                  JSON.stringify({
-                    source: 'guestContactPreferenceSync',
-                    phase: 'booking_create',
-                    bookingId: String(booking._id),
-                    error: err?.message || String(err)
-                  })
-                );
-              }
-            })();
-          } else {
-            const claimResult = await claimBookingConfirmationSideEffectsOnceImpl({
-              bookingId: booking._id,
-              checkoutSessionId: booking.checkoutSessionId || orchResult.session?._id || null,
-              now: new Date()
-            });
-
-            if (claimResult.claimed) {
-              runSecondarySideEffects = true;
-              const entityForEmail = cabin || cabinType;
-
-              void (async () => {
-                try {
-                  const guestTemplateKey =
-                    initialStatus === 'confirmed'
-                      ? bookingLifecycleEmailService.TEMPLATE_KEYS.BOOKING_CONFIRMED
-                      : bookingLifecycleEmailService.TEMPLATE_KEYS.BOOKING_RECEIVED;
-                  const guestOutcome = await bookingLifecycleEmailService.sendBookingLifecycleEmail({
-                    booking,
-                    templateKey: guestTemplateKey,
-                    overrideRecipient: null,
-                    lifecycleSource: 'automatic',
-                    actorContext: null,
-                    entity: entityForEmail
-                  });
-                  if (!guestOutcome.success) {
-                    console.error(
-                      initialStatus === 'confirmed'
-                        ? '[booking-email] Guest booking_confirmed not sent:'
-                        : '[booking-email] Guest booking_received not sent:',
-                      {
-                        bookingId: String(booking._id),
-                        method: guestOutcome.sendResult?.method,
-                        error: guestOutcome.sendResult?.error
-                      }
-                    );
-                  }
-
-                  const internalOutcome =
-                    await bookingLifecycleEmailService.sendInternalNewBookingNotification({
-                      booking,
-                      entity: entityForEmail,
-                      lifecycleSource: 'automatic'
-                    });
-                  if (!internalOutcome.success) {
-                    console.error('[booking-email] Internal notification not sent:', {
-                      bookingId: String(booking._id),
-                      method: internalOutcome.sendResult?.method,
-                      error: internalOutcome.sendResult?.error
-                    });
-                  }
-
-                  await sendLegalAcceptanceConfirmationWithRetry(booking);
-                } catch (emailError) {
-                  console.error('[booking-email] Async delivery error:', emailError);
-                }
-              })();
-
-              void (async () => {
-                try {
-                  const {
-                    syncGuestContactPreferencesForBooking
-                  } = require('../services/messaging/guestContactPreferenceSync');
-                  await syncGuestContactPreferencesForBooking(booking);
-                } catch (err) {
-                  console.error(
-                    JSON.stringify({
-                      source: 'guestContactPreferenceSync',
-                      phase: 'booking_create',
-                      bookingId: String(booking._id),
-                      error: err?.message || String(err)
-                    })
-                  );
-                }
-              })();
-            }
-          }
-
-          if (runSecondarySideEffects) {
-            if (initialStatus === 'confirmed') {
-              void processMetaPurchaseAfterConfirm(String(booking._id), req).catch((err) => {
-                console.error('[meta-purchase] Post-confirm CAPI error:', err);
-              });
-            }
-
-            void (async () => {
-              try {
-                const { notifyBookingCreated } = require('../services/messaging/messageOrchestrator');
-                await notifyBookingCreated({ bookingId: booking._id });
-              } catch (err) {
-                console.error(
-                  JSON.stringify({
-                    source: 'message-orchestrator',
-                    phase: 'booking_create_hook_error',
-                    bookingId: String(booking._id),
-                    error: err?.message || String(err)
-                  })
-                );
-              }
-            })();
-
-            void (async () => {
-              try {
-                const { notifyOpsPushBookingCreated } = require('../services/ops/push/opsPushEventNotifications');
-                await notifyOpsPushBookingCreated({ bookingId: booking._id });
-              } catch (err) {
-                console.error(
-                  JSON.stringify({
-                    source: 'ops-push',
-                    phase: 'booking_create_hook_error',
-                    bookingId: String(booking._id),
-                    error: err?.message || String(err)
-                  })
-                );
-              }
-            })();
-
-            void (async () => {
-              try {
-                const { scheduleOpsPushForBooking } = require('../services/ops/push/opsPushScheduleOrchestrator');
-                await scheduleOpsPushForBooking({ bookingId: booking._id });
-              } catch (err) {
-                console.error(
-                  JSON.stringify({
-                    source: 'ops-push-scheduler',
-                    phase: 'booking_create_schedule_error',
-                    bookingId: String(booking._id),
-                    error: err?.message || String(err)
-                  })
-                );
-              }
-            })();
-
-            scheduleBookingFunnelConversion(booking, req, { idempotentReplay });
-          }
-        }
-
-        return;
-      } catch (v2Err) {
-        if (isFinalizeReplayError(v2Err)) {
-          const replay = getFinalizeReplayFromError(v2Err);
-          const replayBooking = replay?.bookingId
-            ? await Booking.findById(replay.bookingId)
-            : null;
-          if (!replayBooking) {
-            return res.status(500).json({
-              success: false,
-              message: 'Booking not found for checkout replay'
-            });
-          }
-          if (cabinId) {
-            await replayBooking.populate(
-              'cabinId',
-              'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
-            );
-          } else if (cabinTypeId) {
-            await replayBooking.populate(
-              'cabinTypeId',
-              'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs'
-            );
-            await replayBooking.populate('unitId', 'unitNumber displayName');
-          }
-          return res.status(200).json(
-            buildCreateBookingSuccessPayload({
-              booking: replayBooking,
-              checkInDate,
-              checkOutDate,
-              totalPrice: replayBooking.totalPrice,
-              idempotentReplay: true
-            })
-          );
-        }
-
-        if (isCheckoutSessionError(v2Err)) {
-          return sendCheckoutSessionError(res, v2Err);
-        }
-
-        if (v2Err?.code === 'CHECKOUT_ID_CONFLICT' || v2Err?.code === 'PAYMENT_INTENT_ALREADY_USED') {
-          return res.status(409).json({
-            success: false,
-            message: v2Err.message,
-            error: { code: v2Err.code },
-            ...(v2Err.bookingId ? { bookingId: String(v2Err.bookingId) } : {})
-          });
-        }
-
-        if (v2Err?.guestPayload) {
-          return res.status(409).json(v2Err.guestPayload);
-        }
-
-        if (v2Err?.code === 'VOUCHER_CONFIRM_FAILED') {
-          await tryReleaseVoucherOnFailure({
-            reason: 'voucher_confirm_failed',
-            note: 'release voucher reservation after voucher confirm failure',
-            paidCard: Boolean(paymentIntentIdForReview),
-            evidence: buildVoucherEvidence({
-              subtotalCents,
-              discountAmountCents,
-              giftVoucherAppliedCents,
-              stripePaidAmountCents,
-              totalValueCents
-            })
-          });
-          if (paymentIntentIdForReview) {
-            const handled = await handlePaidBookingFailure({
-              issueType: 'paid_booking_unknown_failure',
-              errorCode: v2Err.code,
-              errorSummary: summarizeError(v2Err),
-              finalizationStage: PAID_BOOKING_FINALIZATION_STAGES.VOUCHER_CONFIRM,
-              sourceError: v2Err
-            });
-            if (handled) return;
-          }
-        }
-
-        if (v2Err?.needsReview) {
-          await tryReleaseVoucherOnFailure({
-            reason: 'booking_finalize_needs_review',
-            note: 'release voucher reservation after finalize needs review',
-            paidCard: Boolean(paymentIntentIdForReview),
-            evidence: buildVoucherEvidence({
-              subtotalCents,
-              discountAmountCents,
-              giftVoucherAppliedCents,
-              stripePaidAmountCents,
-              totalValueCents
-            })
-          });
-          if (paymentIntentIdForReview) {
-            const handled = await handlePaidBookingFailure({
-              issueType: v2Err.code === 'PAID_BOOKING_SAVE_FAILED' ? 'paid_booking_save_failed' : 'paid_booking_unknown_failure',
-              errorCode: v2Err.errorCode || v2Err.code,
-              errorSummary: summarizeError(v2Err),
-              sourceError: v2Err
-            });
-            if (handled) return;
-          }
-        }
-
-        throw v2Err;
-      }
-    }
 
     const checkoutFingerprint = {
       cabinId: cabinId || null,

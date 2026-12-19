@@ -14,7 +14,7 @@ const verifier = path.join(repoRoot, 'scripts/verifyPaymentContractRuntime.mjs')
 function writeManifest(dir, overrides = {}) {
   const manifest = {
     ok: true,
-    paymentContractVersion: 'checkout-payment-v2-finalize-1',
+    paymentContractVersion: 'checkout-payment-v2-recovery-2',
     checkoutSessionV2: true,
     finalizeIntentPersist: true,
     finalizeIntentRequiredForPi: true,
@@ -69,7 +69,7 @@ const alignedCapabilities = {
   checkoutSessionV2: true,
   finalizeIntentPersist: true,
   finalizeIntentRequiredForPi: true,
-  paymentContractVersion: 'checkout-payment-v2-finalize-1',
+  paymentContractVersion: 'checkout-payment-v2-recovery-2',
   frontendReleaseHint: 'frontend-2026-10-27',
   applicationRelease: 'api-2026-10-27',
   stripeSecret: 'sk_test_should_not_appear'
@@ -86,7 +86,7 @@ test('aligned manifest and runtime exit zero without echoing secrets', async () 
           status: 'OK',
           applicationRelease: 'api-2026-10-27',
           frontendRelease: 'frontend-2026-10-27',
-          paymentContractVersion: 'checkout-payment-v2-finalize-1',
+          paymentContractVersion: 'checkout-payment-v2-recovery-2',
           nestedSecret: 'sk_test_should_not_appear'
         })
       );

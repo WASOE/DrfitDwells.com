@@ -22,9 +22,9 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const distDir = path.join(repoRoot, 'client/dist');
 const manifestPath = path.join(distDir, 'release-manifest.json');
 
-if (PRODUCTION_PAYMENT_CONTRACT_VERSION !== 'checkout-payment-v2-finalize-1') {
+if (PRODUCTION_PAYMENT_CONTRACT_VERSION !== 'checkout-payment-v2-recovery-2') {
   console.error(
-    '[verify-checkout-payment-prep] FAIL: Production payment contract version drifted from checkout-payment-v2-finalize-1.'
+    '[verify-checkout-payment-prep] FAIL: Production payment contract version drifted from checkout-payment-v2-recovery-2.'
   );
   process.exit(1);
 }

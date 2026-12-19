@@ -38,7 +38,7 @@ const alignedCaps = {
   checkoutSessionV2: true,
   finalizeIntentPersist: true,
   finalizeIntentRequiredForPi: true,
-  paymentContractVersion: 'checkout-payment-v2-finalize-1'
+  paymentContractVersion: 'checkout-payment-v2-recovery-2'
 };
 
 test('monitor accepts additional unrelated workers and ignores PM2 secrets', async () => {

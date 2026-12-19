@@ -119,7 +119,7 @@ async function get(base, route, { fetchImpl, token, timeoutMs }) {
  * Read-only production checks. No bookings, payment intents or lead records
  * are created. A successful response proves capabilities, not a payment.
  */
-export async function smokeProduction({ origin = 'https://driftdwells.com', token, releaseAsset, wishlist = true, expectedApiRelease, fetchImpl = fetch, timeoutMs = 10000 } = {}) {
+export async function smokeProduction({ origin = 'https://driftdwells.com', token, releaseAsset, wishlist = true, expectedApiRelease, expectedContractVersion = 'checkout-payment-v2-recovery-2', fetchImpl = fetch, timeoutMs = 10000 } = {}) {
   const base = new URL(origin);
   if (base.protocol !== 'https:' || !SITE_HOSTS.has(base.hostname) || base.port || base.username ||
       base.password || base.pathname !== '/' || base.search || base.hash) {
@@ -128,6 +128,7 @@ export async function smokeProduction({ origin = 'https://driftdwells.com', toke
   if (typeof token !== 'string' || !token.trim()) throw new Error('An existing authorized Ops token is required');
   if (!/^\/assets\/[A-Za-z0-9._-]+\.js$/.test(releaseAsset || '')) throw new Error('A release-specific script path is required');
   if (expectedApiRelease && !/^[a-f0-9]{40}$/.test(expectedApiRelease)) throw new Error('Expected API release must be a full lowercase SHA');
+  if (typeof expectedContractVersion !== 'string' || !/^checkout-payment-v2-[a-z0-9-]+$/.test(expectedContractVersion)) throw new Error('Expected payment contract version is invalid');
   const options = { fetchImpl, timeoutMs };
   const routes = ['/', '/search', '/checkout', '/ops'];
   if (wishlist) routes.push('/wishlist', '/bg/wishlist');
@@ -144,7 +145,7 @@ export async function smokeProduction({ origin = 'https://driftdwells.com', toke
       (!expectedApiRelease || x.applicationRelease === expectedApiRelease)],
     ['/api/bookings/config', x => x.success === true],
     ['/api/bookings/checkout-capabilities', x => x.success === true && x.contractVersion === 2 &&
-      x.paymentContractVersion === 'checkout-payment-v2-finalize-1' && x.checkoutSessionV2 === true &&
+      x.paymentContractVersion === expectedContractVersion && x.checkoutSessionV2 === true &&
       x.finalizeIntentPersist === true && x.finalizeIntentRequiredForPi === true],
     ['/api/ops/session', x => x.success === true && x.data?.authenticated === true],
     ['/api/ops/readiness/summary', x => x.success === true && Boolean(x.data?.readinessByModule)]

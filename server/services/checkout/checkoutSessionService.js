@@ -22,15 +22,110 @@ const {
   releaseStayCreditReservation,
   StayCreditError
 } = require('../stayCreditService');
+const { setIssuedRecoveryToken } = require('./checkoutRequestContext');
 
 const CHECKOUT_ID_PATTERN = /^[A-Za-z0-9:_-]{8,128}$/;
 const DEFAULT_SESSION_TTL_MS = 48 * 60 * 60 * 1000;
+const RECOVERY_TOKEN_BYTES = 32;
+const RECOVERY_TOKEN_HEADER = 'x-checkout-recovery-token';
 
 function mintCheckoutId() {
   if (typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
   return `chk_${crypto.randomBytes(16).toString('hex')}`;
+}
+
+function mintCheckoutRecoveryToken() {
+  return crypto.randomBytes(RECOVERY_TOKEN_BYTES).toString('base64url');
+}
+
+function hashCheckoutRecoveryToken(token) {
+  const normalized = typeof token === 'string' ? token.trim() : '';
+  if (!normalized) return null;
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
+}
+
+function normalizeRecoveryToken(token) {
+  return typeof token === 'string' ? token.trim() : '';
+}
+
+function getRecoveryTokenFromRequest(req) {
+  if (!req || typeof req.get !== 'function') {
+    const headers = req && req.headers ? req.headers : {};
+    const raw = headers[RECOVERY_TOKEN_HEADER];
+    return Array.isArray(raw) ? String(raw[0] || '').trim() : normalizeRecoveryToken(raw);
+  }
+  return normalizeRecoveryToken(req.get(RECOVERY_TOKEN_HEADER));
+}
+
+function verifyCheckoutRecoveryToken(session, token) {
+  const storedHash = session && typeof session.recoveryTokenHash === 'string'
+    ? session.recoveryTokenHash.trim()
+    : '';
+  const normalizedToken = normalizeRecoveryToken(token);
+  if (!storedHash || !normalizedToken) return false;
+  const suppliedHash = hashCheckoutRecoveryToken(normalizedToken);
+  if (!suppliedHash) return false;
+  const a = Buffer.from(storedHash, 'utf8');
+  const b = Buffer.from(suppliedHash, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * B1 compatibility: legacy V2 sessions created before recovery-token issuance
+ * have no recoveryTokenHash. They can be upgraded once when the caller proves
+ * knowledge of the canonical PaymentIntent id stored on that session.
+ * Returns null for unknown, non-legacy, already-claimed or mismatched sessions.
+ */
+async function claimLegacyCheckoutRecoveryToken({ checkoutId, paymentIntentId } = {}) {
+  const normalizedCheckoutId = trimString(checkoutId);
+  const normalizedPiId = trimString(paymentIntentId);
+  if (
+    !normalizedCheckoutId ||
+    !CHECKOUT_ID_PATTERN.test(normalizedCheckoutId) ||
+    !normalizedPiId
+  ) {
+    return null;
+  }
+
+  const existing = await CheckoutSession.findOne({ checkoutId: normalizedCheckoutId })
+    .select('checkoutId flowVersion canonicalPaymentIntentId recoveryTokenHash')
+    .lean();
+  if (
+    !existing ||
+    existing.flowVersion !== 'v2' ||
+    existing.recoveryTokenHash ||
+    !existing.canonicalPaymentIntentId ||
+    String(existing.canonicalPaymentIntentId).trim() !== normalizedPiId
+  ) {
+    return null;
+  }
+
+  const recoveryToken = mintCheckoutRecoveryToken();
+  const recoveryTokenHash = hashCheckoutRecoveryToken(recoveryToken);
+  const claimed = await CheckoutSession.findOneAndUpdate(
+    {
+      checkoutId: normalizedCheckoutId,
+      flowVersion: 'v2',
+      canonicalPaymentIntentId: normalizedPiId,
+      $or: [
+        { recoveryTokenHash: null },
+        { recoveryTokenHash: '' },
+        { recoveryTokenHash: { $exists: false } }
+      ]
+    },
+    { $set: { recoveryTokenHash } },
+    { new: true }
+  );
+  if (!claimed) {
+    return null;
+  }
+  return {
+    checkoutId: normalizedCheckoutId,
+    recoveryToken
+  };
 }
 
 function trimString(value) {
@@ -283,7 +378,8 @@ async function loadSessionOrThrow(checkoutId) {
 /**
  * Create session after a successful quote (C2D: first payment-intent request).
  * Skips `quoted` — payable state is set immediately from snapshot cents.
- * Optional `checkoutId` lets a client-minted identity be adopted on cold start.
+ * Public V2 sessions are server-issued: resolveCheckoutId is minted unless an
+ * internal caller explicitly supplies an already-authorized id.
  */
 async function createCheckoutSession({ input, quote, metadata = null, checkoutId = null } = {}) {
   const normalizedInput = normalizeCheckoutSessionInput(input);
@@ -294,6 +390,8 @@ async function createCheckoutSession({ input, quote, metadata = null, checkoutId
           return checkoutId.trim();
         })()
       : mintCheckoutId();
+  const recoveryToken = mintCheckoutRecoveryToken();
+  const recoveryTokenHash = hashCheckoutRecoveryToken(recoveryToken);
 
   const expiresAt = computeExpiresAt();
   const stayReservation = await applyAuthoritativeStayCreditReservation({
@@ -342,6 +440,7 @@ async function createCheckoutSession({ input, quote, metadata = null, checkoutId
     stayFingerprint: buildStayFingerprint(normalizedInput),
     replayFingerprint: buildReplayFingerprint(normalizedInput),
     guestEmail: normalizedInput.guestEmail,
+    recoveryTokenHash,
     quoteSnapshot,
     quoteSnapshotHash,
     stripeAmountCents: payable.stripeAmountCents,
@@ -383,7 +482,8 @@ async function createCheckoutSession({ input, quote, metadata = null, checkoutId
     session,
     quoteSnapshotHash,
     requiresPaymentIntentRefresh: false,
-    created: true
+    created: true,
+    recoveryToken
   };
 }
 
@@ -663,6 +763,7 @@ async function getCheckoutSessionStateById(checkoutId) {
 module.exports = {
   CHECKOUT_ID_PATTERN,
   DEFAULT_SESSION_TTL_MS,
+  RECOVERY_TOKEN_HEADER,
   CHECKOUT_SESSION_ERROR_CODES,
   CheckoutSessionError,
   normalizeCheckoutSessionInput,
@@ -681,5 +782,10 @@ module.exports = {
   resolvePayableState,
   computeExpiresAt,
   isSessionExpired,
-  PaymentScheduleError
+  PaymentScheduleError,
+  mintCheckoutRecoveryToken,
+  hashCheckoutRecoveryToken,
+  claimLegacyCheckoutRecoveryToken,
+  getRecoveryTokenFromRequest,
+  verifyCheckoutRecoveryToken
 };

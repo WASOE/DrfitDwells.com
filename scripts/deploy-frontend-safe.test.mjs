@@ -239,7 +239,7 @@ function makeMockDist(tmpRoot, { frontendRelease = TEST_RELEASE_SHA, paymentFlag
   const flags = paymentFlagsEnabled ? '!0' : '!1';
   const entry = [
     'function readPaymentContractCompiled(){return {',
-    '"paymentContractVersion":"checkout-payment-v2-finalize-1",',
+    '"paymentContractVersion":"checkout-payment-v2-recovery-2",',
     `"checkoutSessionV2":${flags},`,
     `"finalizeIntentPersist":${flags},`,
     `"finalizeIntentRequiredForPi":${flags},`,
@@ -555,7 +555,7 @@ test('stripInheritedPaymentManifestFields drops capability claims from prior rel
     checkoutSessionV2: true,
     finalizeIntentPersist: true,
     finalizeIntentRequiredForPi: true,
-    paymentContractVersion: 'checkout-payment-v2-finalize-1',
+    paymentContractVersion: 'checkout-payment-v2-recovery-2',
     enabledCapabilities: { checkoutSessionV2: true },
     assetFiles: ['index-old.js']
   });
@@ -628,7 +628,7 @@ test('publisher refuses to inherit previous payment flags when building the next
         checkoutSessionV2: true,
         finalizeIntentPersist: true,
         finalizeIntentRequiredForPi: true,
-        paymentContractVersion: 'checkout-payment-v2-finalize-1',
+        paymentContractVersion: 'checkout-payment-v2-recovery-2',
         buildTimestamp: '2020-01-01T00:00:00.000Z',
         assetFiles: ['assets/old.js'],
         retainedAssetFiles: ['assets/old.js']

@@ -316,7 +316,7 @@ test('FINALIZE_INTENT_REQUIRED is an immediate contract alert', async () => {
   assert.equal(result.alerted, true);
   assert.equal(result.immediate, true);
   assert.equal(manualReviewCalls[0].category, 'payment_flow_contract_incident');
-  assert.equal(manualReviewCalls[0].evidence.paymentContractVersion, 'checkout-payment-v2-finalize-1');
+  assert.equal(manualReviewCalls[0].evidence.paymentContractVersion, 'checkout-payment-v2-recovery-2');
 });
 
 test('FINALIZE_INTENT_PERSIST_DISABLED triggers an immediate contract alert', async () => {
@@ -336,7 +336,7 @@ test('FINALIZE_INTENT_PERSIST_DISABLED triggers an immediate contract alert', as
   assert.equal(manualReviewCalls[0].category, 'payment_flow_contract_incident');
   assert.equal(manualReviewCalls[0].severity, 'high');
   assert.equal(manualReviewCalls[0].evidence.errorCode, 'FINALIZE_INTENT_PERSIST_DISABLED');
-  assert.equal(manualReviewCalls[0].evidence.paymentContractVersion, 'checkout-payment-v2-finalize-1');
+  assert.equal(manualReviewCalls[0].evidence.paymentContractVersion, 'checkout-payment-v2-recovery-2');
   assert.ok('applicationRelease' in manualReviewCalls[0].evidence);
   const serialized = JSON.stringify(manualReviewCalls[0]);
   assert.equal(serialized.includes('guest@example.test'), false);

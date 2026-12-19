@@ -563,10 +563,15 @@ async function ensureFinalizeIntentForPaymentPreparation({
       // Preserve server-owned meta on the stored intent for material comparison.
       candidate.requestMeta = session.finalizeIntent.requestMeta;
       if (!materialFinalizeIntentEqual(session.finalizeIntent, candidate)) {
+        const stored = buildMaterialComparePayload(session.finalizeIntent);
+        const incoming = buildMaterialComparePayload(candidate);
+        const mismatchedFields = Object.keys(stored).filter(
+          (field) => stableStringify(stored[field]) !== stableStringify(incoming[field])
+        );
         throw new CheckoutSessionError(
           CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_IMMUTABLE,
           'Submitted finalizeIntent conflicts with the persisted intent for this checkout',
-          { checkoutId: session.checkoutId }
+          { checkoutId: session.checkoutId, mismatchedFields }
         );
       }
     }

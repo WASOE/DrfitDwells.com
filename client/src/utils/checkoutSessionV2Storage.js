@@ -60,7 +60,7 @@ function sanitizePersistedState(raw) {
     return null;
   }
 
-  return {
+  const sanitized = {
     checkoutId,
     commercialBoundaryKey,
     quoteSnapshotHash: trimString(raw.quoteSnapshotHash),
@@ -72,6 +72,9 @@ function sanitizePersistedState(raw) {
     noPaymentRequired: Boolean(raw.noPaymentRequired),
     updatedAt: trimString(raw.updatedAt) || new Date().toISOString()
   };
+  const recoveryToken = trimString(raw.recoveryToken);
+  if (recoveryToken) sanitized.recoveryToken = recoveryToken;
+  return sanitized;
 }
 
 function stripSecretFields(value) {
@@ -123,6 +126,22 @@ export function writeCheckoutSessionV2Storage(state) {
 
   const draft = { ...state };
   stripSecretFields(draft);
+  if (!Object.prototype.hasOwnProperty.call(draft, 'recoveryToken')) {
+    // Preserve a token only for the same checkout identity. Never carry one
+    // checkout's capability token onto a different checkoutId.
+    try {
+      const raw = sessionStorage.getItem(CHECKOUT_SESSION_V2_STORAGE_KEY);
+      const stored = raw ? JSON.parse(raw) : null;
+      const storedCheckoutId = trimString(stored?.checkoutId);
+      const nextCheckoutId = trimString(draft.checkoutId);
+      const existingToken = trimString(stored?.recoveryToken);
+      if (existingToken && storedCheckoutId && storedCheckoutId === nextCheckoutId) {
+        draft.recoveryToken = existingToken;
+      }
+    } catch {
+      // ignore malformed stored state; the sanitizer below handles it
+    }
+  }
 
   const sanitized = sanitizePersistedState({
     ...draft,
@@ -146,6 +165,24 @@ export function clearCheckoutSessionV2Storage() {
     sessionStorage.removeItem(CHECKOUT_SESSION_V2_STORAGE_KEY);
   } catch {
     // ignore quota / private mode errors
+  }
+}
+
+/**
+ * B1: read the checkout recovery capability token for the API interceptor.
+ * The token is kept in sessionStorage only; never placed in URLs or logged.
+ */
+export function getStoredCheckoutRecoveryToken(expectedCheckoutId = '') {
+  try {
+    const raw = sessionStorage.getItem(CHECKOUT_SESSION_V2_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const expected = trimString(expectedCheckoutId);
+    if (expected && trimString(parsed?.checkoutId) !== expected) return null;
+    const token = trimString(parsed?.recoveryToken);
+    return token || null;
+  } catch {
+    return null;
   }
 }
 

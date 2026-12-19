@@ -133,6 +133,50 @@ function throwVerificationFailure(errorCode, message, details = null) {
   return err;
 }
 
+function throwUncapturedPayment(paymentIntentId, status, details = {}) {
+  const normalizedStatus = String(status || '').toLowerCase();
+  const err = new CheckoutSessionError(
+    CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_USABLE,
+    'Payment has not been captured successfully',
+    {
+      paymentIntentId: paymentIntentId || null,
+      paymentIntentStatus: normalizedStatus || null,
+      ...details,
+      verificationErrorCode: DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED,
+      permanent: false
+    }
+  );
+  err.verificationErrorCode = DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED;
+  err.paymentNotCaptured = true;
+  err.ambiguousPayment =
+    !normalizedStatus ||
+    ['processing', 'requires_action', 'requires_confirmation', 'requires_capture'].includes(normalizedStatus);
+  err.needsReview = false;
+  err.requiresManualReview = false;
+  return err;
+}
+
+function throwStripeVerificationUnavailable(paymentIntentId, cause = null, details = {}) {
+  const err = new CheckoutSessionError(
+    CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_USABLE,
+    'Payment could not be verified with Stripe',
+    {
+      paymentIntentId: paymentIntentId ? String(paymentIntentId) : null,
+      ...details,
+      verificationErrorCode: DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED,
+      permanent: false
+    }
+  );
+  err.verificationErrorCode = DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED;
+  err.paymentNotCaptured = true;
+  err.ambiguousPayment = true;
+  err.stripeUnavailable = true;
+  err.stripeErrorCode = cause?.code || cause?.rawType || null;
+  err.needsReview = false;
+  err.requiresManualReview = false;
+  return err;
+}
+
 function needsStripePayment(session) {
   return !NO_PAYMENT_CANONICAL_PI_OPTIONAL_STATUSES.has(session.status);
 }
@@ -458,19 +502,23 @@ function assertAdoptableBookingMatches({ booking, session, paymentIntentId }) {
 function verifySucceededPaymentIntentAgainstSession({ session, paymentIntent }) {
   const pi = paymentIntent;
   if (!pi || typeof pi !== 'object') {
-    throw throwVerificationFailure(
-      DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED,
-      'PaymentIntent could not be verified'
-    );
+    throw throwStripeVerificationUnavailable(null, null, { reason: 'payment_intent_not_returned' });
   }
 
   const piId = String(pi.id || '').trim();
-  if (String(pi.status || '').toLowerCase() !== 'succeeded') {
-    throw throwVerificationFailure(
-      DOMAIN_VERIFICATION_CODES.PAYMENT_NOT_SUCCEEDED,
-      'PaymentIntent status is not succeeded',
-      { paymentIntentId: piId || null }
-    );
+  if (!piId) {
+    throw throwStripeVerificationUnavailable(null, null, { reason: 'payment_intent_missing_id' });
+  }
+  const piStatus = String(pi.status || '').toLowerCase();
+  if (piStatus !== 'succeeded') {
+    throw throwUncapturedPayment(piId, piStatus);
+  }
+  const explicitCapturedAmount = pi.amount_received != null ? Number(pi.amount_received) : null;
+  if (pi.captured === false || (explicitCapturedAmount != null && (!Number.isFinite(explicitCapturedAmount) || explicitCapturedAmount <= 0))) {
+    throw throwUncapturedPayment(piId, piStatus, {
+      captured: pi.captured !== false,
+      amountReceived: Number.isFinite(explicitCapturedAmount) ? explicitCapturedAmount : null
+    });
   }
 
   const superseded = (session.supersededPaymentIntentIds || []).map(String);
@@ -560,7 +608,12 @@ function verifySucceededPaymentIntentAgainstSession({ session, paymentIntent }) 
     }
   }
 
-  const amountReceived = Number(pi.amount_received != null ? pi.amount_received : pi.amount);
+  const amountReceived = pi.amount_received != null ? Number(pi.amount_received) : Number(pi.amount);
+  if (!Number.isFinite(amountReceived) || amountReceived <= 0) {
+    throw throwUncapturedPayment(piId, piStatus, {
+      amountReceived: Number.isFinite(amountReceived) ? amountReceived : null
+    });
+  }
   const {
     resolveExpectedChargeCents
   } = require('../splitPaymentChoiceService');
@@ -629,25 +682,20 @@ function verifySucceededPaymentIntentAgainstSession({ session, paymentIntent }) 
 async function retrieveSucceededPaymentIntent({ stripe, paymentIntentId }) {
   const piId = String(paymentIntentId || '').trim();
   if (!piId) {
-    throw throwVerificationFailure(
-      DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED,
-      'paymentIntentId is required'
-    );
+    throw throwStripeVerificationUnavailable(null, null, { reason: 'payment_intent_id_required' });
   }
   if (!stripe?.paymentIntents?.retrieve) {
-    throw throwVerificationFailure(
-      DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED,
-      'Stripe client is not available for PaymentIntent verification'
-    );
+    throw throwStripeVerificationUnavailable(piId, null, { reason: 'stripe_client_unavailable' });
   }
   try {
     return await stripe.paymentIntents.retrieve(piId);
   } catch (err) {
-    throw throwVerificationFailure(
-      DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED,
-      err?.message || 'Failed to retrieve PaymentIntent from Stripe',
-      { paymentIntentId: piId }
-    );
+    const missing = err?.code === 'resource_missing' || Number(err?.statusCode) === 404;
+    const error = throwStripeVerificationUnavailable(piId, err, {
+      reason: missing ? 'payment_intent_missing' : 'stripe_retrieve_failed'
+    });
+    if (missing) error.ambiguousPayment = false;
+    throw error;
   }
 }
 
@@ -702,6 +750,48 @@ function assertConfirmBodyMatchesPersisted({ confirmBody, session }) {
   }
   if (bodyCheckOut && snapCheckOut && bodyCheckOut !== snapCheckOut) {
     mismatches.push('checkOut');
+  }
+
+  // Price-bearing client fields are confirmation hints only; when supplied
+  // they must match the persisted snapshot. They never override snapshot.
+  const bodyTotalPrice = confirmBody.totalPrice;
+  if (bodyTotalPrice != null && confirmBody.totalPrice !== '') {
+    const snapshotTotalEuros = (Number(snapshot.totalValueCents) || 0) / 100;
+    if (!Number.isFinite(Number(bodyTotalPrice)) || Number(bodyTotalPrice) !== snapshotTotalEuros) {
+      mismatches.push('totalPrice');
+    }
+  }
+  const bodySubtotalPrice = confirmBody.subtotalPrice;
+  if (bodySubtotalPrice != null && confirmBody.subtotalPrice !== '') {
+    const snapshotSubtotalEuros = (Number(snapshot.subtotalCents) || 0) / 100;
+    if (!Number.isFinite(Number(bodySubtotalPrice)) || Number(bodySubtotalPrice) !== snapshotSubtotalEuros) {
+      mismatches.push('subtotalPrice');
+    }
+  }
+  const bodyDiscountAmount = confirmBody.discountAmount;
+  if (bodyDiscountAmount != null && confirmBody.discountAmount !== '') {
+    const snapshotDiscountEuros = (Number(snapshot.discountAmountCents) || 0) / 100;
+    if (!Number.isFinite(Number(bodyDiscountAmount)) || Number(bodyDiscountAmount) !== snapshotDiscountEuros) {
+      mismatches.push('discountAmount');
+    }
+  }
+  if (confirmBody.currency != null && confirmBody.currency !== '') {
+    const bodyCurrency = String(confirmBody.currency).trim().toLowerCase();
+    const snapCurrency = String(snapshot.currency || 'eur').trim().toLowerCase();
+    if (bodyCurrency !== snapCurrency) mismatches.push('currency');
+  }
+  if (confirmBody.ratePlan && typeof confirmBody.ratePlan === 'object') {
+    const snapRatePlan = snapshot.ratePlan && typeof snapshot.ratePlan === 'object' ? snapshot.ratePlan : null;
+    if (confirmBody.ratePlan.code != null) {
+      if (!snapRatePlan || String(confirmBody.ratePlan.code) !== String(snapRatePlan.code || '')) {
+        mismatches.push('ratePlan.code');
+      }
+    }
+    if (confirmBody.ratePlan.version != null) {
+      if (!snapRatePlan || Number(confirmBody.ratePlan.version) !== Number(snapRatePlan.version)) {
+        mismatches.push('ratePlan.version');
+      }
+    }
   }
 
   if (mismatches.length > 0) {
@@ -1276,10 +1366,7 @@ async function finalizePaidCheckout({
 
   if (needsStripePayment(session) || piIdInput) {
     if (!piIdInput) {
-      throw throwVerificationFailure(
-        DOMAIN_VERIFICATION_CODES.STRIPE_RETRIEVE_FAILED,
-        'paymentIntentId is required for paid checkout finalization'
-      );
+      throw throwStripeVerificationUnavailable(null, null, { reason: 'payment_intent_id_required' });
     }
 
     // Canonical / superseded checks happen in verifySucceededPaymentIntentAgainstSession

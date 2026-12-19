@@ -73,7 +73,10 @@ function frontendReleaseFromEnv(env) {
  * Read-only assessment. Does not write a manifest.
  * Pass env only for the release command, which must align with the bundle.
  */
-export function assessPaymentContractBundle(distDir, { env = null } = {}) {
+export function assessPaymentContractBundle(
+  distDir,
+  { env = null, expectedContractVersion = EXPECTED_PAYMENT_CONTRACT_VERSION } = {}
+) {
   const errors = [];
   if (!distDir || !fs.existsSync(distDir)) {
     return { ok: false, errors: ['client/dist missing. Build the client first.'], compiled: null };
@@ -108,9 +111,9 @@ export function assessPaymentContractBundle(distDir, { env = null } = {}) {
   } else if (!compiled) {
     errors.push('Compiled checkout bundle contains conflicting payment-contract objects.');
   } else {
-    if (compiled.paymentContractVersion !== EXPECTED_PAYMENT_CONTRACT_VERSION) {
+    if (compiled.paymentContractVersion !== expectedContractVersion) {
       errors.push(
-        `Compiled payment contract version is ${compiled.paymentContractVersion || 'missing'}, expected ${EXPECTED_PAYMENT_CONTRACT_VERSION}.`
+        `Compiled payment contract version is ${compiled.paymentContractVersion || 'missing'}, expected ${expectedContractVersion}.`
       );
     }
     for (const field of ['checkoutSessionV2', 'finalizeIntentPersist', 'finalizeIntentRequiredForPi']) {

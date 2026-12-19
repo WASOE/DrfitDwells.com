@@ -45,6 +45,14 @@ const { seedDefaultCancellationPolicies, seedCancellationPolicy } = require('./t
 
 let mongo;
 let app;
+
+const recoveryTokenByCheckoutId = new Map();
+
+function recoveryTokenFor(checkoutId) {
+  const token = recoveryTokenByCheckoutId.get(String(checkoutId || ''));
+  if (!token) throw new Error(`missing recovery token for ${checkoutId}`);
+  return token;
+}
 let savedFlag;
 let savedPersist;
 let savedRequired;
@@ -81,6 +89,7 @@ function buildStripeMock() {
           id: 'pi_e2e_policy_1',
           client_secret: 'cs_e2e_policy_1',
           amount: payload.amount,
+          currency: payload.currency || 'eur',
           metadata: { ...(payload.metadata || {}) },
           status: 'requires_payment_method'
         };
@@ -251,7 +260,10 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
   assert.equal(prepRes.status, 409);
   assert.equal(prepRes.body.code, 'FINALIZE_INTENT_REQUIRED');
   const checkoutId = prepRes.body.details?.checkoutId;
+  const recoveryToken = prepRes.body.details?.recoveryToken;
   assert.ok(checkoutId);
+  assert.ok(recoveryToken);
+  recoveryTokenByCheckoutId.set(String(checkoutId), recoveryToken);
 
   // A newer policy becomes active after checkout creation; the checkout must keep v2.
   await seedCancellationPolicy({ version: 3, status: 'active' });
@@ -268,12 +280,14 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
   };
   const persistRes = await request(app)
     .put(`/api/bookings/checkout-sessions/${checkoutId}/finalize-intent`)
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.99.0.3')
     .send(finalizeBody);
   assert.equal(persistRes.status, 200, `status=${persistRes.status} ${JSON.stringify(persistRes.body)}`);
 
   const createRes = await request(app)
     .post('/api/bookings/create-payment-intent')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.99.0.1')
     .send({
       cabinId: String(cabin._id),
@@ -292,6 +306,7 @@ test('real quote->checkout->finalize persists policy and settles exactly once', 
 
   const bookingRes = await request(app)
     .post('/api/bookings')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.99.0.2')
     .send({
       cabinId: String(cabin._id),
@@ -403,6 +418,9 @@ test('real split-payment lifecycle persists policy and settles through StayCredi
     });
   assert.equal(prepRes.status, 409);
   const checkoutId = prepRes.body.details?.checkoutId;
+  const recoveryToken = prepRes.body.details?.recoveryToken;
+  assert.ok(recoveryToken);
+  recoveryTokenByCheckoutId.set(String(checkoutId), recoveryToken);
   const sessionBefore = await CheckoutSession.findOne({ checkoutId }).lean();
   assert.ok(sessionBefore.splitPaymentOfferSnapshot, 'split offer expected');
 
@@ -419,6 +437,7 @@ test('real split-payment lifecycle persists policy and settles through StayCredi
   };
   const persistRes = await request(app)
     .put(`/api/bookings/checkout-sessions/${checkoutId}/finalize-intent`)
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.99.1.3')
     .send(finalizeBody);
   assert.equal(persistRes.status, 200, JSON.stringify(persistRes.body));
@@ -430,6 +449,7 @@ test('real split-payment lifecycle persists policy and settles through StayCredi
   );
   const choiceRes = await request(app)
     .put(`/api/bookings/checkout-sessions/${checkoutId}/payment-choice`)
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.99.1.4')
     .send({
       paymentChoice: 'split',
@@ -446,6 +466,7 @@ test('real split-payment lifecycle persists policy and settles through StayCredi
 
   const createRes = await request(app)
     .post('/api/bookings/create-payment-intent')
+    .set('X-Checkout-Recovery-Token', recoveryTokenFor(checkoutId))
     .set('X-Forwarded-For', '10.99.1.1')
     .send({
       cabinId: String(cabin._id),

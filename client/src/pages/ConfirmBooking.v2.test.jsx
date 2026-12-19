@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildCheckoutSessionV2BoundaryKey,
   CHECKOUT_SESSION_V2_STORAGE_KEY,
-  clearCheckoutSessionV2Storage,
   readCheckoutSessionV2Storage,
   writeCheckoutSessionV2Storage
 } from '../utils/checkoutSessionV2Storage';
@@ -686,5 +685,14 @@ describe('ConfirmBooking V2 no-payment finalization', () => {
         'fallback'
       )
     ).toBe(V2_CHECKOUT_RETRY_PAYMENT_MESSAGE);
+  });
+
+  it('mapCreateBookingErrorMessage never invites another payment for ambiguous or uncaptured outcomes', () => {
+    expect(
+      mapCreateBookingErrorMessage({ response: { data: { code: 'PAYMENT_PROCESSING' } } }, 'fallback')
+    ).toMatch(/do not pay again/i);
+    expect(
+      mapCreateBookingErrorMessage({ response: { data: { code: 'PAYMENT_NOT_CAPTURED' } } }, 'fallback')
+    ).toMatch(/not captured/i);
   });
 });
