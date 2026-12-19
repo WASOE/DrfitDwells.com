@@ -147,6 +147,17 @@ async function supersedeCanonicalPaymentIntent({ session, reason = null, stripe 
     };
   }
 
+  // Release the B2 commercial-stay claim when known (not yet stashed on the model).
+  try {
+    if (session.__commercialStayClaim?.ok) {
+      const guard = require('./commercialStayGuardService');
+      await guard.releaseCommercialStayLiveClaim({
+        checkoutId: session.checkoutId, reason: 'superseded'
+      });
+      session.__commercialStayClaim = null;
+    }
+  } catch { /* best-effort; the PI or journey logic is the authority */ }
+
   let existingPi = null;
   if (stripe?.paymentIntents?.retrieve) {
     try {
@@ -900,19 +911,37 @@ async function ensureCanonicalPaymentIntentLegacy({
   let session = sessionResult.session;
   assertSessionUsable(session);
 
-  // B2: pre-payment commercial-stay guard. Blocks a duplicate stay before any
-  // PaymentIntent is created/reused. Only paid checkouts are guarded — a
-  // duplicate charge is only possible when there is an amount to charge;
-  // zero-due promo / full-voucher checkouts (no charge) are exempt.
-  const guardAmountCents = Number(session.stripeAmountCents) || 0;
-  if (guardAmountCents > 0) {
-    const {
-      assertNoCommercialStayConflict
-    } = require('./commercialStayGuardService');
-    await assertNoCommercialStayConflict({
-      commercialStayFingerprint: session.stayFingerprint,
-      checkoutId: session.checkoutId
+  // B2: pre-payment commercial-stay guard. Atomically acquire the exclusive live claim
+  // before any PaymentIntent is created/reused. The unique index enforces cross-checkout
+  // exclusivity at the DB level — a concurrent request for the same guest/stay gets E11000
+  // and is refused.
+  // Only paid checkouts are guarded — a duplicate charge is only possible when there is an
+  // amount to charge; zero-due promo / full-voucher checkouts (no charge) are exempt.
+  const guardRequiresClaim = Number(session.stripeAmountCents || 0) > 0;
+  if (guardRequiresClaim) {
+    const guard = require('./commercialStayGuardService');
+    const snapshot = session.quoteSnapshot || {};
+    const claim = await guard.acquireCommercialStayLiveClaim({
+      checkoutId: session.checkoutId,
+      guestEmail: session.guestEmail || (snapshot.guestInfo && snapshot.guestInfo.email) || null,
+      entityType: snapshot.entityType || 'cabin',
+      entityId: snapshot.cabinId || snapshot.cabinTypeId || '',
+      checkInDateOnly: snapshot.checkInDateOnly || (snapshot.checkInISO ? snapshot.checkInISO.slice(0, 10) : ''),
+      checkOutDateOnly: snapshot.checkOutDateOnly || (snapshot.checkOutISO ? snapshot.checkOutISO.slice(0, 10) : ''),
+      quoteSnapshotHash: session.quoteSnapshotHash || '',
+      generation: Number(session.sessionVersion) || 1,
+      startedAt: session.createdAt || new Date(),
+      bundleValidUntil: new Date(Date.now() + 86_400_000)
     });
+    if (!claim.ok) {
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.DUPLICATE_STAY_CONFLICT,
+        'A live payment session already exists for this stay',
+        { commercialStayKey: claim.key, checkoutId: session.checkoutId }
+      );
+    }
+    // Stash the claim on the session so downstream failure paths can release it.
+    session.__commercialStayClaim = claim;
   }
 
   // Refuse voucher attach / quote drift after a payment already succeeded on this session.

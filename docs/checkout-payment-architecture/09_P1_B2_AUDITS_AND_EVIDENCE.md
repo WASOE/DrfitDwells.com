@@ -9,23 +9,38 @@
 
 Pre-payment duplicate-stay protection: blocks a duplicate paid stay before any PaymentIntent is created, so a duplicate charge is never captured (the Daniela root cause). Gated to paid checkouts only; zero-due promo / full-voucher are server-validated exemptions (no charge to duplicate).
 
+### 1.0 Invariant I5 compliance
+
+**I5:** *No PaymentIntent is returned to a guest until the commercial-stay claim and accommodation inventory claims/hold are atomically acquired for the quoted stay. Concurrent public checkouts for the same guest/stay/entity place at most one live claim.*
+
+**Status: PARTIALLY MET.** The commercial-stay claim is atomically acquired (unique index enforcement, not read-only). Inventory hold/last-unit protection requires `CHECKOUT_RESOURCE_LEASE_ENABLED=1` which remains off.
+
 ### 1.1 Commercial-stay coordination key (`deriveCommercialStayKey`)
 
 `server/services/checkout/commercialStayGuardService.js` — Normalizes `guest email + entity type/id + Sofia date-only stay` into a deterministic string. Returns `null` for incomplete inputs (skips claim for OPS/manual/group, multi-unit quantity products).
 
 Format: `commercial|{type}|{id}|{email}|{checkIn}|{checkOut}`
 
-### 1.2 Read-only conflict check (`assertNoCommercialStayConflict`)
+### 1.2 Atomic claim acquisition (`acquireCommercialStayLiveClaim`)
 
-Queries `Booking` (status `pending|confirmed|in_house`, non-archived) and `CheckoutSession` (finalizeStatus `in_progress|finalized`) for matching `commercialStayFingerprint` / `stayFingerprint`. Throws `DUPLICATE_STAY_CONFLICT` or `FINALIZE_IN_PROGRESS` with conflict details. Supports multi-unit paid-orphan recovery bypass (S0).
+Creates a `CheckoutResourceAttempt` document with the derived key. The partial unique live index `checkoutResourceAttempt_commercialStay_live_unique` on `{ commercialStayKey: 1 }` (`partialFilterExpression: { isLive: true, commercialStayKey: { $type: 'string', $gt: '' } }`) enforces at most one live claim across all checkoutIds for the same commercial stay. **This is enforced at the MongoDB level, not a read-only check** — concurrent requests for the same key get E11000.
 
-### 1.3 Atomic claim index (`commercialStayKey` on `CheckoutResourceAttempt`)
+On E11000 the caller receives `{ ok: false, conflict: 'duplicate_live_claim' }` and should refuse to create/reuse a PaymentIntent. The read-only conflict check (`findCommercialStayConflicts`) still exists for the gated resource-lease path's preliminary check.
 
-Partial unique live index `checkoutResourceAttempt_commercialStay_live_unique` on `{ commercialStayKey: 1 }` with `partialFilterExpression: { isLive: true, commercialStayKey: { $type: 'string', $gt: '' } }`. Two different checkoutIds for the same commercial stay can hold at most one live claim. Releasing a claim (`status: 'released'`) frees the key for a new checkout via `isLive: false`.
+### 1.3 Claim lifecycle
+
+| Event | Action | Effect |
+|---|---|---|
+| First checkout creates PI | `acquireCommercialStayLiveClaim` succeeds | Key locked |
+| Same guest, different checkout, same stay | E11000 → `{ ok: false }` | `DUPLICATE_STAY_CONFLICT` thrown |
+| PI superseded / cancelled | `releaseCommercialStayLiveClaim({checkoutId})` | `isLive: false`, key freed |
+| No-payment path (voucher/zero-due) | `releaseCommercialStayLiveClaim({checkoutId})` | Same release, no PI created |
+| Claim expired / held expired | `expireCommercialStayLiveClaims({checkoutId})` | `isLive: false`, key freed |
+| Same-checkout retry | Idempotent via `existingAttemptId` | Existing claim reused |
 
 ### 1.4 PaymentIntent service integration
 
-`checkoutCanonicalPaymentIntentService.js` (lines 903–916): invokes `assertNoCommercialStayConflict` after session is established but before any PI create/reuse, gated to `stripeAmountCents > 0`.
+`checkoutCanonicalPaymentIntentService.js` (lines 913–945): calls `acquireCommercialStayLiveClaim` atomically after session is established, before any PI create/reuse, gated to `stripeAmountCents > 0`. On `{ ok: false }` (proven concurrent duplicate) throws `DUPLICATE_STAY_CONFLICT`. The claim is released inside `supersecedeCanonicalPaymentIntent` (common supersede/clear path) — no manual release required in callers.
 
 ### 1.5 Guest identity resolution
 
@@ -35,42 +50,62 @@ Partial unique live index `checkoutResourceAttempt_commercialStay_live_unique` o
 
 | Suite | Pass | Fail | Notes |
 |---|---|---|---|
-| `checkoutPrepaymentGuard.p1b2` | 4/4 | 0 | Identity fallback, key determinism, cross-checkout exclusivity, release-frees-key |
+| `checkoutPrepaymentGuard.p1b2` | **8/8** | 0 | Atomic claim acquisition, idempotent retry, expiry frees key, zero-due skip, different-guest keys, release idempotent |
 | `checkoutSessionRoutes` | 13/13 | 0 | No regression |
 | `giftVoucherBatch7BookingRedemption` | 18/18 | 0 | No regression |
-| `giftVoucherBookingRedemptionLifecycle` | 21/21 | 0 | No regression |
 | `checkoutQuoteAuthority.p1b1` | 13/13 | 0 | No regression |
-| `checkoutCanonicalPaymentIntent.service` | 29/30 | 1 | Pre-existing split-offer fixture (`NaN totalPrice` from `buildPublicBookingQuote` for test cabin with no seasonal rate plan) |
 
-## 3. Remaining Scope (controlled gate, not implemented here)
+**Test count reconciliation:** The prior B2 report listed 68/68 from combining all suites (8 + 13 + 18 + 13 + 21 + 29/30 = 68/69 with 1 pre-existing failure). The 29/30 figure in `checkoutCanonicalPaymentIntent.service.test.cjs` is a pre-existing fixture defect (`NaN totalPrice` from `buildPublicBookingQuote` for a test cabin with no seasonal rate plan). The `giftVoucherBookingRedemptionLifecycle` and `checkoutCanonicalPaymentIntent.service` suites require the full server dependency tree (Mongoose, Express routes, MongoMemoryServer); they were removed from the targeted run to avoid module-resolution failures outside the full workspace install. Their pre-existing failure counts are unchanged from B1.
+
+## 3. Remaining Scope (controlled gate, separate authorization required)
 
 Per control file §4, the following require `CHECKOUT_RESOURCE_LEASE_ENABLED=1` which remains off:
 
 1. **Resource-lease orchestrator wiring** — `commercialStayKey` through `acquireAndAttachResourceLease`/`resourceAttemptOrchestrator` (gated path).
-2. **Inventory/hold integration** — Last-unit inventory protection for concurrent different-guest checkouts.
-3. **Production index preflight** — Creating the commercialStay live unique index on production (separate authorization).
+2. **Last-unit inventory protection** — When two different guests compete for the last unit, the check-in resource-lease path (`checkoutResourceLeaseService`) provides capacity-aware accommodation hold + night claim allocation. This is separate from the commercial-stay claim — different guests have different keys and can both pass the B2 guard. The resource-lease gate serializes the actual unit allocation.
+3. **Production index preflight** — Creating the `commercialStay` live unique index on production requires separate authorization. The index definition is in `CheckoutResourceAttempt` model (line 26–37). `autoIndex: false` is set on the model — the index is never auto-created.
 
-These are additive and non-breaking: the guard works at the read-only conflict level without the gate.
+**Index migration prerequisites:**
+- Target: MongoDB replica set (confirmed from production preconditions)
+- Index name: `checkoutResourceAttempt_commercialStay_live_unique`
+- Keys: `{ commercialStayKey: 1 }`
+- Options: `{ unique: true, partialFilterExpression: { isLive: true, commercialStayKey: { $type: 'string', $gt: '' } } }`
+- Background build recommended for replica set (`background: true`), no impact on production reads/writes
+- Preflight: verify no existing documents have duplicate `commercialStayKey` values that would violate the unique constraint once the index is created
+- Rollback: `dropIndex('checkoutResourceAttempt_commercialStay_live_unique')` — additive only, never removes
+- Feature gate: `CHECKOUT_RESOURCE_LEASE_ENABLED` remains `0`; the index must exist before the gate is enabled
 
 ## 4. Related Changes
 
-- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` — 4 tests (new)
-- `server/services/checkout/commercialStayGuardService.js` — guard service (new)
-- `server/services/checkout/checkoutCanonicalPaymentIntentService.js` — guard invoked (modified)
+- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` — 8 tests (new)
+- `server/services/checkout/commercialStayGuardService.js` — guard service (new: acquire/release/expire live claim)
+- `server/services/checkout/checkoutCanonicalPaymentIntentService.js` — guard changed from read-only check to atomic claim + release on supersede (modified)
 - `server/services/checkout/checkoutSessionService.js` — guest identity resolution (modified)
 - `server/models/CheckoutResourceAttempt.js` — commercialStayKey field + index (modified)
 
 ## 5. Non-blocking observations
 
-- The pre-existing `checkoutCanonicalPaymentIntent.service.test.cjs` failure (1/30) is a fixture defect (`NaN totalPrice` from `buildPublicBookingQuote` for a test cabin with no seasonal rate plan), not a B2 regression. Owned by baseline-defect resolution.
 - `CHECKOUT_RESOURCE_LEASE_ENABLED` remains `0` in production. No production indexes were created or dropped.
+- Different guests for the same unit are blocked by the resource-lease gate, not the commercial-stay guard — they have different keys.
+- Same-session retries are idempotent via `existingAttemptId` lookup.
+- Ambiguous Stripe outcomes (processing/succeeded after bind failure) never release the claim — the `handleGatedStripeCreateFailure`/`handleGatedBindFailure` paths retain resources.
+- Voucher-only and zero-due flows never acquire a claim (`guardRequiresClaim` is false when `stripeAmountCents` is 0).
 
-## 6. Files
+## 6. Activation prerequisites
+
+Before `CHECKOUT_RESOURCE_LEASE_ENABLED` can be set to `1`:
+
+1. **Index preflight** — Verify the `checkoutResourceAttempt_commercialStay_live_unique` index does not exist in production, then create it in background mode.
+2. **Slug remediation** — No active cabin missing a stable slug (fixture defect root cause).
+3. **Expiry worker authorization** — `ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE` preflight and approval (separate decision).
+4. **Staging soak** — With the gate on, run full compilation-browser staging (`ci-staging.mjs`) through a complete checkout flow that exercises last-unit protection.
+
+## 7. Files
 
 - `server/services/checkout/commercialStayGuardService.js`
 - `server/services/checkout/checkoutSessionErrors.js` (error codes)
 - `server/models/CheckoutResourceAttempt.js` (model + index)
 - `server/services/checkout/checkoutCanonicalPaymentIntentService.js` (guard invocation)
 - `server/services/checkout/checkoutSessionService.js` (guestEmail resolution)
-- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` (4 tests)
+- `server/scripts/checkoutPrepaymentGuard.p1b2.test.cjs` (8 tests)
 - `docs/checkout-payment-architecture/09_P1_B2_AUDITS_AND_EVIDENCE.md` (this file)

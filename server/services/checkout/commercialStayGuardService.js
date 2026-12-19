@@ -235,11 +235,102 @@ async function assertNoCommercialStayConflict({
   );
 }
 
+/**
+ * Atomically acquire (or prove already-held) the exclusive commercial-stay live claim.
+ * The unique partial index on `{ commercialStayKey: 1 }` where `isLive: true` enforces at most
+ * one live claim across all checkoutIds for the same commercial stay.
+ *
+ * When the same checkoutId already holds the live claim (idempotent retry) the existing document
+ * is returned. When a different checkoutId holds it the create fails with E11000 → caller
+ * interprets as DUPLICATE_STAY_CONFLICT.
+ *
+ * On success returns the created (or re-found) live CheckoutResourceAttempt.
+ * On E11000 returns null — caller should interpret as a proven concurrent duplicate.
+ */
+async function acquireCommercialStayLiveClaim({
+  checkoutId,
+  guestEmail,
+  entityType,
+  entityId,
+  checkInDateOnly,
+  checkOutDateOnly,
+  quoteSnapshotHash,
+  generation,
+  startedAt,
+  bundleValidUntil,
+  existingAttemptId = null
+} = {}) {
+  const CheckoutResourceAttempt = require('../../models/CheckoutResourceAttempt');
+  const key = deriveCommercialStayKey({ guestEmail, entityType, entityId, checkInDateOnly, checkOutDateOnly });
+  if (!key) {
+    // Non-public-direct (OPS/manual/group, multi-unit quantity): no claim needed.
+    return { ok: true, skipped: true, key: null };
+  }
+
+  // Idempotent retry: if the same checkout already holds the exact live claim, reuse it.
+  if (existingAttemptId) {
+    const existing = await CheckoutResourceAttempt.findOne({
+      attemptId: existingAttemptId,
+      checkoutId,
+      commercialStayKey: key,
+      isLive: true
+    }).lean();
+    if (existing) return { ok: true, claim: existing, key };
+  }
+
+  const attemptId = `commercial_${checkoutId}_${Date.now().toString(36)}`;
+  try {
+    const claim = await CheckoutResourceAttempt.create({
+      attemptId,
+      checkoutId,
+      commercialStayKey: key,
+      quoteSnapshotHash: String(quoteSnapshotHash || ''),
+      generation: Number(generation) || 1,
+      status: 'open',
+      isLive: true,
+      startedAt: startedAt || new Date(),
+      bundleValidUntil: bundleValidUntil || new Date(Date.now() + 86_400_000)
+    });
+    return { ok: true, claim, key };
+  } catch (err) {
+    if (err?.code === 11000 || /E11000|duplicate key/i.test(String(err))) {
+      // A different checkout already holds the live claim. This is a proven concurrent duplicate.
+      return { ok: false, key, conflict: 'duplicate_live_claim' };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Release the live commercial-stay claim so a new checkout can acquire it.
+ * Idempotent: returns { ok: true, released: false } when the claim does not exist or is not live.
+ */
+async function releaseCommercialStayLiveClaim({ claimId, checkoutId, reason = 'completed' } = {}) {
+  const CheckoutResourceAttempt = require('../../models/CheckoutResourceAttempt');
+  const query = checkoutId
+    ? { checkoutId, isLive: true, commercialStayKey: { $type: 'string', $gt: '' } }
+    : { _id: claimId, isLive: true };
+  const update = { $set: { status: 'released', isLive: false, releasedAt: new Date() } };
+  const result = await CheckoutResourceAttempt.updateOne(query, update);
+  return { ok: true, released: result.modifiedCount > 0 };
+}
+
+async function expireCommercialStayLiveClaims(checkoutId) {
+  const CheckoutResourceAttempt = require('../../models/CheckoutResourceAttempt');
+  await CheckoutResourceAttempt.updateMany(
+    { checkoutId, isLive: true },
+    { $set: { status: 'expired', isLive: false, releasedAt: new Date() } }
+  );
+}
+
 module.exports = {
   BLOCKING_COMMERCIAL_STAY_BOOKING_STATUSES,
   BLOCKING_COMMERCIAL_STAY_SESSION_FINALIZE_STATUSES,
   buildCommercialStayConflictQuery,
   findCommercialStayConflicts,
   assertNoCommercialStayConflict,
-  deriveCommercialStayKey
+  deriveCommercialStayKey,
+  acquireCommercialStayLiveClaim,
+  releaseCommercialStayLiveClaim,
+  expireCommercialStayLiveClaims
 };

@@ -1,8 +1,8 @@
 # P1 B1 — Independent Audits and Test Evidence
 
-**Status:** Record of the two independent audits of Batch B1, the `origin/master` B3.0 reconciliation, and the final test evidence.
+**Status:** CLOSED. B1 merged and deployed to production at master `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd`. Payments enabled on `checkout-payment-v2-recovery-2`. All evidence preserved. Prepared B2 starting point.
 **Parent control:** `docs/checkout-payment-architecture/05_P1_CHECKOUT_REMEDIATION_CONTROL.md`  
-**Branch:** `fix/p1-b1-authoritative-checkout` (original baseline `cb1b11e3ad7d35e4190c148217fa1f520041894d`; reconciled with `origin/master` `28aaf00651d7d365d538f0ddcea303748d20ff27` in merge `e37951cc`). Fresh independent review is required for the updated commit; earlier acceptance of the pre-reconciliation implementation does not transfer.
+**Branch:** `fix/p1-b1-authoritative-checkout` (original baseline `cb1b11e3ad7d35e4190c148217fa1f520041894d`; reconciled with `origin/master` `28aaf00651d7d365d538f0ddcea303748d20ff27` in merge `e37951cc`). **Production master SHA:** `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` (`28aaf00651d7d365d538f0ddcea303748d20ff27` + accepted `b86431b50cb78fda6bbc351444520cf290911e5a`).
 
 ---
 
@@ -218,3 +218,62 @@ E2E baseline failures (`corePaymentsNotificationsStabilityE2E.test.cjs` 3, `paym
 1. **Legacy claim endpoint**: currently authorizes on `checkoutId` + exact canonical `paymentIntentId` only. Low practical risk (PI id is high-entropy, endpoint rate-limited, once-only, token bound per-session, and the token's blast radius is limited to opaque status + finalizing the guest's own already-paid PI). Recommend adding the guest email as a second factor.
 2. **`stripe-mock-local.mjs`**: does not enforce Stripe's amount=integer / currency / metadata constraints (mitigated by unit tests asserting exact params). Recommend fail-closed validation.
 3. **`GET /checkout-sessions/:checkoutId`** (pre-existing, B1 added the token requirement): returns internal fields (`stayFingerprint`, `replayFingerprint`, `finalizeIntentHash`) beyond §3.3 "minimum state". Recommend trimming the client-facing response.
+
+## 6. Final Implementation Acceptance and Production Acceptance
+
+### 6.1 Ninth Independent Review (2026-12-19, `14ce35ed79c4334df952fedc6eda1b74d5663b7c`) — Verdict: B1 IMPLEMENTATION ACCEPTED
+
+The ninth independent review reports **B1 implementation ACCEPTED** at exact SHA `14ce35ed79c4334df952fedc6eda1b74d5663b7c`. Implementation is frozen.
+
+**Operational rehearsal verification:**
+- Docker image: `drift-b1-operational-rehearsal` (`sha256:8128c443d090cde8be2f2e78b76b67ec450b44da2b829de569c81c42b6290362`)
+- Node 22, PM2 6.0.14, `ss` and Python
+- All four scenarios pass at committed SHA `14ce35ed79c4334df952fedc6eda1b74d5663b7c`
+- Final identities include listener PID, PM2 API ID/PID, six worker PM2 and `/proc` identities, frontend pointer, and cleared journal
+
+**Production readiness assessment:**
+- Live API: B3.0 SHA `28aaf00651d7d365d538f0ddcea303748d20ff27` (all 1,103 files hash correctly)
+- Worker provenance: All 6 required workers online with correct release SHA
+- Process identity: PM2 and `/proc` identities match across all processes
+- Configuration: Env file secure, required keys present, prerequisites met
+- Public access: All tested routes respond correctly
+
+### 6.2 Production Acceptance (2026-12-19, master `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd`)
+
+**Merge:** PR #101 merged to master at `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` (parents: `28aaf00651d7d365d538f0ddcea303748d20ff27` + accepted `b86431b50cb78fda6bbc351444520cf290911e5a`). Master tree equals accepted head tree.
+
+**Guarded coordinated deployment:**
+- API cutover: ID 197 (B3.0 `28aaf006…`) → ID 212 (B1 `290b38cf…`). Forward plan `preflight_passed` and `verified`.
+- Worker sync: All 10 authorized roles (finalize, arrival, confirmation, paid-checkout-reconciler, hold-expiry, split-payment-collection, build-enquiry, cabin-priority, corporate-gift, ops-push) repointed to B1 release. Arrival-coverage monitor excluded and preserved. 0 issues.
+- Frontend activation: Atomic switch, artifact run `50511849583` verified prior B3.0 frontend via Release Safety evidence. Activation journal clear.
+
+**Live production evidence (PM2 ID 212, port 5000):**
+
+| Evidence | Value |
+|---|---|
+| API release SHA | `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` |
+| API payment contract | `checkout-payment-v2-recovery-2` |
+| Frontend pointer | `/home/illoc/releases/frontend/releases/290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` |
+| Frontend files | 768/768 clean |
+| Approved PDF (EN) | `6b0f00cf…` (match) |
+| Approved PDF (BG) | `9ae23a3e…` (match) |
+| Public routes | All 200 (/, search, checkout, wishlists, legal v3 PDF) |
+| Workers in B1 release | 10/10 online |
+| API process count | 1 (probes cleaned) |
+| Pending activation journal | None |
+| Old B3.0 frontend | Preserved (`28aaf006…` release directory) |
+| Old `1439be05…` frontend | Preserved (draft-inventory release) |
+| Checkout V2 | `true` |
+| Payments | Enabled |
+
+**B3.0 restoration candidate:**
+- API: `/home/illoc/releases/api-28aaf006-b1-restore`, SHA `28aaf006…`, contract `checkout-payment-v2-finalize-1` — separately verified by `--verify-candidate`. `cb1b11e3` excluded.
+- Frontend: `28aaf00651d7d365d538f0ddcea303748d20ff27`, artifact run `50498698855`, both approved PDF fingerprints verified.
+
+**Note on the verifier correction (SHA `b86431b5`):**
+- `deployAtomicProduction` now verifies the prior frontend via `contractFromVerifiedEvidence: true`, reading the contract from Release Safety evidence. Without this correction, rolling back from B1 to a B3.0 frontend would have failed because the default contract version is `recovery-2`.
+- Legacy B3.0 staging evidence, which predates `checks.contractVersion`, can establish `finalize-1` only for exact SHA `28aaf00651d7d365d538f0ddcea303748d20ff27` after provenance validation and all four legacy checks pass. The compiled bundle must still match.
+
+### 6.3 B1 Closed
+
+PR #101 merged. Payments enabled on `checkout-payment-v2-recovery-2`. All deployment, rollback, restoration and operational rehearsal evidence is at `/tmp/opencode/b1-release-prep/`. B2 preparation begins from current master.
