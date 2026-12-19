@@ -57,7 +57,10 @@ export async function deployAtomicProduction({ runId, commit, previousRunId, pre
   if (current !== path.join(fs.realpathSync(releases), previousCommit)) throw new Error('Active release does not match the independently specified rollback commit');
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-atomic-production-'));
   try {
-    const previous = download({ runId: previousRunId, commit: previousCommit, destination: path.join(temporary, 'previous'), key });
+    const previous = download({
+      runId: previousRunId, commit: previousCommit, destination: path.join(temporary, 'previous'), key,
+      contractFromVerifiedEvidence: true
+    });
     const candidate = download({
       runId,
       commit,
@@ -71,6 +74,9 @@ export async function deployAtomicProduction({ runId, commit, previousRunId, pre
       throw new Error('Rollback artifact has no independently established payment contract');
     }
     const currentContract = rollback ? contractFromVerifiedRelease(current) : undefined;
+    if (rollback && currentContract !== previous.paymentContractVersion) {
+      throw new Error('Active frontend contract differs from verified prior release evidence');
+    }
     const target = fs.existsSync(path.join(releases, commit)) ? path.join(releases, commit) : prepareRelease({
       source: path.join(temporary, 'candidate'), inventory: candidate.inventory, releases, sharedAssets, stableTest
     });

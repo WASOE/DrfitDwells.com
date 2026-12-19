@@ -11,7 +11,7 @@ import {
 } from './production-artifact.mjs';
 import {
   REPOSITORY, WORKFLOW, artifactName, assertTrustedRun, selectArtifact,
-  assertEvidence, downloadProductionArtifact, unpackDownload, RELEASE_WORKFLOW,
+  assertEvidence, downloadProductionArtifact, unpackDownload, verifyRequiredReleaseChecks, RELEASE_WORKFLOW,
   HISTORICAL_ROLLBACK, HISTORICAL_WORKFLOW_SHA256, rollbackArtifactName, assertHistoricalWorkflow
 } from './production-artifact-verify.mjs';
 
@@ -225,6 +225,33 @@ test('rollback download binds its contract to verified release evidence', t => {
     /does not establish a payment contract version/
   );
   assert.equal(fs.existsSync(missing), false);
+});
+
+test('only the exact verified B3.0 release can establish finalize-1 from legacy staging checks', t => {
+  const b3 = '28aaf00651d7d365d538f0ddcea303748d20ff27';
+  const legacyChecks = {
+    availability: true, refusedPaymentBeforeFinalize: true, voucher: true, capabilities: true
+  };
+  const { directory } = fixture(t);
+  const verify = (commit, mutateStaging) => {
+    const runDirectory = fs.mkdtempSync(path.join(directory, 'release-'));
+    const { api } = fakeApi(path.join(runDirectory, 'unused.zip'), { commit, mutateStaging });
+    return verifyRequiredReleaseChecks({ commit, api, directory: runDirectory }).paymentContractVersion;
+  };
+  const legacyEvidence = value => ({ ...value, checks: legacyChecks });
+  assert.equal(verify(b3, legacyEvidence), HISTORICAL_PAYMENT_CONTRACT_VERSION);
+  assert.equal(verify(COMMIT, legacyEvidence), null);
+  assert.equal(verify(b3, value => ({ ...value, checks: { ...legacyChecks, capabilities: false } })), null);
+  assert.throws(
+    () => verify(b3, value => ({ ...legacyEvidence(value), workflowRunId: '987' })),
+    /from a different Actions run/
+  );
+  assert.throws(
+    () => verify(b3, value => ({
+      ...value, checks: { ...legacyChecks, contractVersion: 'checkout-payment-v2-recovery-2' }
+    })),
+    /does not match the pinned release contract/
+  );
 });
 
 test('missing, test and malformed public keys are refused', () => {

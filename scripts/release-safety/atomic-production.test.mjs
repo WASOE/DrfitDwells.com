@@ -144,7 +144,8 @@ test('rollback verifies and smokes the rollback release contract, not the curren
     return {
       ok: true,
       inventory: selected.inventory,
-      ...(contractFromVerifiedEvidence ? { paymentContractVersion: 'checkout-payment-v2-finalize-1' } : {})
+      ...(contractFromVerifiedEvidence ? { paymentContractVersion: requested === previousCommit
+        ? 'checkout-payment-v2-recovery-2' : 'checkout-payment-v2-finalize-1' } : {})
     };
   };
   const smokeCalls = [];
@@ -158,7 +159,7 @@ test('rollback verifies and smokes the rollback release contract, not the curren
   const previousDownload = downloads.find(item => item.requested === previousCommit);
   assert.equal(candidateDownload.contractFromVerifiedEvidence, true);
   assert.equal('expectedContractVersion' in candidateDownload, false);
-  assert.equal('contractFromVerifiedEvidence' in previousDownload, false);
+  assert.equal(previousDownload.contractFromVerifiedEvidence, true);
   assert.equal('expectedContractVersion' in previousDownload, false);
   const target = path.join(fs.realpathSync(releases), commit);
   assert.equal(result.active, target);
@@ -199,7 +200,8 @@ test('failed rollback activation restores the current frontend and smokes the co
     return {
       ok: true,
       inventory: selected.inventory,
-      ...(contractFromVerifiedEvidence ? { paymentContractVersion: 'checkout-payment-v2-finalize-1' } : {})
+      ...(contractFromVerifiedEvidence ? { paymentContractVersion: requested === previousCommit
+        ? 'checkout-payment-v2-recovery-2' : 'checkout-payment-v2-finalize-1' } : {})
     };
   };
   const smokeCalls = [];

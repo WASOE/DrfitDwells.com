@@ -26,6 +26,8 @@ export const REPOSITORY = 'WASOE/DrfitDwells.com';
 export const WORKFLOW = '.github/workflows/production-artifact.yml';
 export const RELEASE_WORKFLOW = '.github/workflows/release-safety.yml';
 export const HISTORICAL_WORKFLOW_SHA256 = '89e904d7869a3f1db0d54c6f494b5fe12b36404f95d33e64cb9d711e0d7f2a24';
+const B3_RESTORATION_SHA = '28aaf00651d7d365d538f0ddcea303748d20ff27';
+const B3_STAGING_CHECKS = ['availability', 'refusedPaymentBeforeFinalize', 'voucher', 'capabilities'];
 export const artifactName = (commit, attempt) => `production-frontend-${commit}-${attempt}`;
 export const rollbackArtifactName = attempt => `production-rollback-${HISTORICAL_ROLLBACK}-${attempt}`;
 
@@ -124,6 +126,23 @@ export function assertReleaseRun(run, workflow, runId, commit) {
   assertWorkflowRun(run, workflow, runId, commit, RELEASE_WORKFLOW, 'push');
 }
 
+function stagingPaymentContract(commit, checks) {
+  const reported = checks?.contractVersion;
+  if (commit !== B3_RESTORATION_SHA) return reported ?? null;
+
+  // This exact production revision predates recording the version in the
+  // staging report. Its successful, provenance-verified legacy checks attest
+  // the finalize-1 release; the downloaded bundle must still match that pin.
+  if (Object.hasOwn(checks ?? {}, 'contractVersion')) {
+    if (reported !== HISTORICAL_PAYMENT_CONTRACT_VERSION) {
+      throw new Error('B3.0 staging contract does not match the pinned release contract');
+    }
+    return reported;
+  }
+  return B3_STAGING_CHECKS.every(check => checks?.[check] === true)
+    ? HISTORICAL_PAYMENT_CONTRACT_VERSION : null;
+}
+
 export function verifyRequiredReleaseChecks({ commit, api, directory }) {
   const base = `repos/${REPOSITORY}/actions`;
   const workflow = api(`${base}/workflows/release-safety.yml`);
@@ -172,7 +191,7 @@ export function verifyRequiredReleaseChecks({ commit, api, directory }) {
     runAttempt: run.run_attempt,
     artifacts: digests,
     recheck,
-    paymentContractVersion: evidence.staging?.checks?.contractVersion ?? null
+    paymentContractVersion: stagingPaymentContract(commit, evidence.staging?.checks)
   };
 }
 
