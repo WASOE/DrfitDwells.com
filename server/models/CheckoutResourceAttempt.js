@@ -22,7 +22,10 @@ const AUTHORITATIVE_LIVE_INDEX_SPEC = Object.freeze({
 
 // B2 — cross-checkout commercial-stay live claim. Two public direct checkouts
 // for the same guest/entity/dates can hold at most one live commercial-stay
-// claim, even with different checkoutIds.
+// claim, even with different checkoutIds. The authoritative preparation fence
+// also carries `commercialStayKey` while it is live; the durable claim document
+// (namespaced checkoutId `commercial:<checkoutId>`) carries it through the
+// chargeable PaymentIntent lifecycle after the preparation fence is released.
 const COMMERCIAL_STAY_LIVE_INDEX_SPEC = Object.freeze({
   keys: Object.freeze({ commercialStayKey: 1 }),
   options: Object.freeze({

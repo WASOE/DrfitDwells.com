@@ -247,6 +247,31 @@ async function assertNoCommercialStayConflict({
  * On success returns the created (or re-found) live CheckoutResourceAttempt.
  * On E11000 returns null — caller should interpret as a proven concurrent duplicate.
  */
+/**
+ * Namespaced checkoutId for the durable commercial-stay claim document.
+ * The claim is a CheckoutResourceAttempt (the authoritative fence model) but must
+ * not collide with the preparation fence's `{ checkoutId: 1 }` live unique index,
+ * which uses the real checkoutId. The namespace keeps the two live documents
+ * independent while the commercialStayKey unique index enforces cross-checkout
+ * exclusivity across all real checkoutIds.
+ */
+function commercialClaimCheckoutId(checkoutId) {
+  return `commercial:${String(checkoutId).trim()}`;
+}
+
+/**
+ * Atomically acquire (or prove already-held) the exclusive durable commercial-stay
+ * live claim. The partial unique index `checkoutResourceAttempt_commercialStay_live_unique`
+ * on `{ commercialStayKey: 1 }` where `isLive: true` actively enforces at most one live
+ * claim across all real checkoutIds for the same commercial stay.
+ *
+ * `commercialStayFingerprint` (from `buildStayFingerprint`) is used for the read-only
+ * Booking/CheckoutSession conflict check so it matches genuine B1 records; the derived
+ * `commercialStayKey` is the coordination identity for the unique index.
+ *
+ * Idempotent for the same real checkoutId. On cross-checkout E11000 returns
+ * { ok: false, conflict: 'duplicate_live_claim' }.
+ */
 async function acquireCommercialStayLiveClaim({
   checkoutId,
   guestEmail,
@@ -254,6 +279,7 @@ async function acquireCommercialStayLiveClaim({
   entityId,
   checkInDateOnly,
   checkOutDateOnly,
+  commercialStayFingerprint = null,
   quoteSnapshotHash,
   generation,
   startedAt,
@@ -267,22 +293,21 @@ async function acquireCommercialStayLiveClaim({
     return { ok: true, skipped: true, key: null };
   }
 
-  // Idempotent retry: if the same checkout already holds the exact live claim, reuse it.
-  if (existingAttemptId) {
-    const existing = await CheckoutResourceAttempt.findOne({
-      attemptId: existingAttemptId,
-      checkoutId,
-      commercialStayKey: key,
-      isLive: true
-    }).lean();
-    if (existing) return { ok: true, claim: existing, key };
-  }
+  const claimCheckoutId = commercialClaimCheckoutId(checkoutId);
+
+  // Idempotent retry: if this real checkout already holds the exact live claim, reuse it.
+  const existing = await CheckoutResourceAttempt.findOne({
+    checkoutId: claimCheckoutId,
+    commercialStayKey: key,
+    isLive: true
+  }).lean();
+  if (existing) return { ok: true, claim: existing, key };
 
   const attemptId = `commercial_${checkoutId}_${Date.now().toString(36)}`;
   try {
     const claim = await CheckoutResourceAttempt.create({
       attemptId,
-      checkoutId,
+      checkoutId: claimCheckoutId,
       commercialStayKey: key,
       quoteSnapshotHash: String(quoteSnapshotHash || ''),
       generation: Number(generation) || 1,
@@ -292,31 +317,30 @@ async function acquireCommercialStayLiveClaim({
       bundleValidUntil: bundleValidUntil || new Date(Date.now() + 86_400_000)
     });
     // B2 defense-in-depth: after the unique index proves no concurrent claim,
-    // also check for pre-existing blocking Bookings and CheckoutSessions
-    // (prior-payment scenarios that the unique index cannot catch).
-    // The derived key components are the same ones used for the claim; extract
-    // the commercialStayFingerprint (backward-compat) from the key so the
-    // read-only conflict check uses the same normalized identity.
-    // S0 recovery bypass handles multi-unit paid orphan scenarios.
-    try {
-      await assertNoCommercialStayConflict({
-        commercialStayFingerprint: key,
-        checkoutId,
-        bookingId: null,
-        checkoutSessionId: null,
-        paymentIntentId: null,
-        cabinTypeId: null,
-        evidenceDigest: null
-      });
-    } catch (conflictErr) {
-      // A blocking booking or in-progress session exists. Release the claim
-      // we just created so the key is not orphaned, then rethrow.
+    // also check for pre-existing blocking Bookings and CheckoutSessions using
+    // the canonical stayFingerprint (buildStayFingerprint) so it matches genuine
+    // B1 records. S0 recovery bypass handles multi-unit paid orphan scenarios.
+    const conflictFingerprint =
+      commercialStayFingerprint != null && String(commercialStayFingerprint).trim() !== ''
+        ? String(commercialStayFingerprint).trim()
+        : null;
+    if (conflictFingerprint) {
       try {
-        await releaseCommercialStayLiveClaim({ checkoutId, reason: 'read_only_conflict' });
-      } catch (_releaseErr) {
-        // best-effort release; the unique index protects against concurrent reuse
+        await assertNoCommercialStayConflict({
+          commercialStayFingerprint: conflictFingerprint,
+          checkoutId,
+          bookingId: null
+        });
+      } catch (conflictErr) {
+        // A blocking booking or in-progress session exists. Release the claim
+        // we just created so the key is not orphaned, then rethrow.
+        try {
+          await releaseCommercialStayLiveClaim({ checkoutId, reason: 'read_only_conflict' });
+        } catch (_releaseErr) {
+          // best-effort release; the unique index protects against concurrent reuse
+        }
+        throw conflictErr;
       }
-      throw conflictErr;
     }
     return { ok: true, claim, key };
   } catch (err) {
@@ -324,7 +348,7 @@ async function acquireCommercialStayLiveClaim({
       throw err; // rethrow blocking-booking / active-session errors directly
     }
     if (err?.code === 11000 || /E11000|duplicate key/i.test(String(err))) {
-      // A different checkout already holds the live claim. This is a proven concurrent duplicate.
+      // A different real checkout already holds the live claim. Proven concurrent duplicate.
       return { ok: false, key, conflict: 'duplicate_live_claim' };
     }
     throw err;
@@ -332,13 +356,37 @@ async function acquireCommercialStayLiveClaim({
 }
 
 /**
- * Release the live commercial-stay claim so a new checkout can acquire it.
+ * Derive the commercial-stay key from a CheckoutSession's persisted snapshot/identity.
+ * Returns null when the session is not a public-direct single-unit stay.
+ */
+function deriveCommercialStayKeyFromSession(session) {
+  if (!session) return null;
+  const snap = session.quoteSnapshot || {};
+  return deriveCommercialStayKey({
+    guestEmail: session.guestEmail || (snap.guestInfo && snap.guestInfo.email) || null,
+    entityType: snap.entityType || 'cabin',
+    entityId: snap.cabinId || snap.cabinTypeId || '',
+    checkInDateOnly:
+      snap.checkInDateOnly || (snap.checkInISO ? String(snap.checkInISO).slice(0, 10) : ''),
+    checkOutDateOnly:
+      snap.checkOutDateOnly || (snap.checkOutISO ? String(snap.checkOutISO).slice(0, 10) : '')
+  });
+}
+
+/**
+ * Release the durable commercial-stay claim so a new checkout can acquire it.
  * Idempotent: returns { ok: true, released: false } when the claim does not exist or is not live.
+ * Never releases a claim whose PaymentIntent is still chargeable — callers must verify
+ * definitive cancellation or a definitive unpaid outcome first.
  */
 async function releaseCommercialStayLiveClaim({ claimId, checkoutId, reason = 'completed' } = {}) {
   const CheckoutResourceAttempt = require('../../models/CheckoutResourceAttempt');
   const query = checkoutId
-    ? { checkoutId, isLive: true, commercialStayKey: { $type: 'string', $gt: '' } }
+    ? {
+        checkoutId: commercialClaimCheckoutId(checkoutId),
+        isLive: true,
+        commercialStayKey: { $type: 'string', $gt: '' }
+      }
     : { _id: claimId, isLive: true };
   const update = { $set: { status: 'released', isLive: false, releasedAt: new Date() } };
   const result = await CheckoutResourceAttempt.updateOne(query, update);
@@ -348,7 +396,7 @@ async function releaseCommercialStayLiveClaim({ claimId, checkoutId, reason = 'c
 async function expireCommercialStayLiveClaims(checkoutId) {
   const CheckoutResourceAttempt = require('../../models/CheckoutResourceAttempt');
   await CheckoutResourceAttempt.updateMany(
-    { checkoutId, isLive: true },
+    { checkoutId: commercialClaimCheckoutId(checkoutId), isLive: true },
     { $set: { status: 'expired', isLive: false, releasedAt: new Date() } }
   );
 }
@@ -360,7 +408,9 @@ module.exports = {
   findCommercialStayConflicts,
   assertNoCommercialStayConflict,
   deriveCommercialStayKey,
+  deriveCommercialStayKeyFromSession,
   acquireCommercialStayLiveClaim,
   releaseCommercialStayLiveClaim,
-  expireCommercialStayLiveClaims
+  expireCommercialStayLiveClaims,
+  commercialClaimCheckoutId
 };

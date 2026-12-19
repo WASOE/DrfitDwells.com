@@ -147,17 +147,6 @@ async function supersedeCanonicalPaymentIntent({ session, reason = null, stripe 
     };
   }
 
-  // Release the B2 commercial-stay claim when known (not yet stashed on the model).
-  try {
-    if (session.__commercialStayClaim?.ok) {
-      const guard = require('./commercialStayGuardService');
-      await guard.releaseCommercialStayLiveClaim({
-        checkoutId: session.checkoutId, reason: 'superseded'
-      });
-      session.__commercialStayClaim = null;
-    }
-  } catch { /* best-effort; the PI or journey logic is the authority */ }
-
   let existingPi = null;
   if (stripe?.paymentIntents?.retrieve) {
     try {
@@ -180,11 +169,32 @@ async function supersedeCanonicalPaymentIntent({ session, reason = null, stripe 
   }
   await saveSession(session);
 
+  // B2 defect 5: never release commercial-stay protection before verified
+  // cancellation or a definitive unpaid outcome. The PI may still be chargeable
+  // (processing / requires_* / retrieve failure) — retain the claim in that case.
+  const finalStatus = cancelResult.status || existingPi?.status || null;
+  const definitivelyUnpaid =
+    cancelResult.cancelled ||
+    finalStatus === 'canceled' ||
+    finalStatus === 'cancelled' ||
+    finalStatus === 'requires_payment_method' ||
+    finalStatus === null; // retrieve failed with no known chargeable state
+  try {
+    if (session.__commercialStayClaim?.ok && definitivelyUnpaid) {
+      const guard = require('./commercialStayGuardService');
+      await guard.releaseCommercialStayLiveClaim({
+        checkoutId: session.checkoutId, reason: 'superseded_verified_unpaid'
+      });
+      session.__commercialStayClaim = null;
+    }
+  } catch { /* best-effort; the PI or journey logic is the authority */ }
+
   return {
     supersededPaymentIntentId: String(paymentIntentId),
     cancelAttempted: cancelResult.attempted,
     cancelSucceeded: cancelResult.cancelled,
-    status: cancelResult.status || existingPi?.status || null,
+    status: finalStatus,
+    claimRetained: Boolean(session.__commercialStayClaim?.ok),
     reason
   };
 }
@@ -777,6 +787,17 @@ async function clearCanonicalForNoPayment({ session, stripe }) {
     await supersedeCanonicalPaymentIntent({ session, reason: 'no_payment_required', stripe });
     await saveSession(session);
   }
+  // B2: a zero-due / voucher-only path is a definitive unpaid outcome (no
+  // chargeable PI), so the durable commercial-stay claim is safe to release.
+  if (session.__commercialStayClaim?.ok && !session.canonicalPaymentIntentId) {
+    try {
+      const guard = require('./commercialStayGuardService');
+      await guard.releaseCommercialStayLiveClaim({
+        checkoutId: session.checkoutId, reason: 'no_payment_required'
+      });
+      session.__commercialStayClaim = null;
+    } catch { void 0; }
+  }
 }
 
 async function tryReuseCanonicalPaymentIntent({ session, stripe, redemptionId }) {
@@ -926,8 +947,13 @@ async function ensureCanonicalPaymentIntentLegacy({
       guestEmail: session.guestEmail || (snapshot.guestInfo && snapshot.guestInfo.email) || null,
       entityType: snapshot.entityType || 'cabin',
       entityId: snapshot.cabinId || snapshot.cabinTypeId || '',
-      checkInDateOnly: snapshot.checkInDateOnly || (snapshot.checkInISO ? snapshot.checkInISO.slice(0, 10) : ''),
-      checkOutDateOnly: snapshot.checkOutDateOnly || (snapshot.checkOutISO ? snapshot.checkOutISO.slice(0, 10) : ''),
+      checkInDateOnly:
+        snapshot.checkInDateOnly || (snapshot.checkInISO ? snapshot.checkInISO.slice(0, 10) : ''),
+      checkOutDateOnly:
+        snapshot.checkOutDateOnly || (snapshot.checkOutISO ? snapshot.checkOutISO.slice(0, 10) : ''),
+      // Canonical stayFingerprint (buildStayFingerprint) matches genuine Booking /
+      // CheckoutSession records for the read-only conflict check.
+      commercialStayFingerprint: session.stayFingerprint || null,
       quoteSnapshotHash: session.quoteSnapshotHash || '',
       generation: Number(session.sessionVersion) || 1,
       startedAt: session.createdAt || new Date(),

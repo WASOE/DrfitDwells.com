@@ -238,6 +238,16 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
   const bundleValidUntil = resolveBundleValidUntil(input, now);
   const Model = getModel(deps);
 
+  // B2 — the authoritative fence carries the commercial-stay coordination key.
+  // The partial unique index `checkoutResourceAttempt_commercialStay_live_unique`
+  // actively enforces cross-checkout exclusivity while this fence is live: a
+  // concurrent checkout for the same guest/stay/entity (different checkoutId,
+  // same commercialStayKey) is rejected at create with E11000.
+  const commercialStayKey =
+    input.commercialStayKey != null && String(input.commercialStayKey).trim() !== ''
+      ? String(input.commercialStayKey).trim()
+      : null;
+
   let live = await findLiveFence(checkoutId, deps);
   if (live) {
     live = await deactivateExpiredLive(live, now, deps);
@@ -266,6 +276,7 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
       generation,
       status: 'open',
       isLive: true,
+      commercialStayKey,
       startedAt: now,
       bundleValidUntil,
       releasedAt: null,
@@ -279,6 +290,7 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
       generation: doc.generation,
       status: doc.status,
       isLive: doc.isLive,
+      commercialStayKey: doc.commercialStayKey || null,
       startedAt: doc.startedAt,
       bundleValidUntil: doc.bundleValidUntil,
       failureCode: doc.failureCode || null
@@ -289,6 +301,22 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
         FENCE_ERROR_CODES.RESOURCE_ATTEMPT_INTEGRITY,
         'Unable to create resource attempt fence',
         { cause: err?.message || String(err) }
+      );
+    }
+    // A duplicate may be a same-checkout live fence OR a cross-checkout
+    // commercial-stay collision. Distinguish for a correct 409.
+    const crossCheckout = commercialStayKey
+      ? await Model.findOne({
+          commercialStayKey,
+          isLive: true,
+          checkoutId: { $ne: checkoutId }
+        }).lean()
+      : null;
+    if (crossCheckout) {
+      throw new CheckoutResourceAttemptFenceError(
+        'DUPLICATE_STAY_CONFLICT',
+        'A live payment session already exists for this commercial stay',
+        { commercialStayKey, checkoutId, ownerCheckoutId: crossCheckout.checkoutId }
       );
     }
     const winner = await findLiveFence(checkoutId, deps);

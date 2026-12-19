@@ -62,3 +62,4 @@ training-data/chat_feedback.jsonl
 # Misc
 .cache/
 .temp/
+.scratch/
