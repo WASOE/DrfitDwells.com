@@ -1,0 +1,35 @@
+{
+  "assumption": "Client built with VITE_FINALIZE_INTENT_*=1 but VITE_CHECKOUT_SESSION_V2 unset → ConfirmBooking does not attach guestInfo/legalAcceptance",
+  "requestBodyKeys": [
+    "cabinId",
+    "checkIn",
+    "checkOut",
+    "adults",
+    "children",
+    "experienceKeys",
+    "checkoutId",
+    "guestEmail",
+    "quoteDeliveryRequested",
+    "bookingReminderConsent",
+    "marketingConsent"
+  ],
+  "responseStatus": 409,
+  "responseBody": {
+    "success": false,
+    "code": "FINALIZE_INTENT_REQUIRED",
+    "message": "We couldn’t prepare the secure payment form. Please try again.",
+    "details": {
+      "checkoutId": "chk_forensic_v2_off_client_01",
+      "sessionVersion": 1,
+      "correlationId": "7550dc2a-e7f1-4cd8-bd7a-ee3680f904ff"
+    }
+  },
+  "session": {
+    "checkoutId": "chk_forensic_v2_off_client_01",
+    "status": "payment_required",
+    "sessionVersion": 1,
+    "finalizeIntentHash": null,
+    "canonicalPaymentIntentId": null
+  },
+  "failingSource": "server/services/checkout/finalizeIntentService.js ensureFinalizeIntentForPaymentPreparation (!hasPayload && required) → FINALIZE_INTENT_REQUIRED"
+}

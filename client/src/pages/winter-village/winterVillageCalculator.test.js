@@ -11,9 +11,10 @@ describe('winterVillageCalculator', () => {
       accommodationId: 'a-frame',
       nights: 2
     });
-    expect(result.total).toBe(150);
-    expect(result.deposit).toBe(45);
-    expect(result.balance).toBe(105);
+    expect(result.total).toBe(190);
+    expect(result.totalCents).toBe(19000);
+    expect(result.deposit).toBeUndefined();
+    expect(result.depositCents).toBeUndefined();
     expect(result.normalised.nights).toBe(2);
     expect(result.normalised.guests).toBe(2);
   });
@@ -24,9 +25,8 @@ describe('winterVillageCalculator', () => {
       accommodationId: 'lux-cabin',
       nights: 3
     });
-    expect(result.total).toBe(330);
-    expect(result.deposit).toBe(99);
-    expect(result.balance).toBe(231);
+    expect(result.total).toBe(420);
+    expect(result.totalCents).toBe(42000);
   });
 
   it('enforces Stone House minimum occupancy on stays', () => {
@@ -37,7 +37,7 @@ describe('winterVillageCalculator', () => {
       guests: 1
     });
     expect(result.normalised.guests).toBe(3);
-    expect(result.total).toBe(180); // 30 × 3 × 2
+    expect(result.total).toBe(180);
     expect(result.warnings.some((w) => /minimum/i.test(w))).toBe(true);
   });
 
@@ -49,7 +49,7 @@ describe('winterVillageCalculator', () => {
       guests: 8
     });
     expect(result.normalised.guests).toBe(6);
-    expect(result.total).toBe(360); // 30 × 6 × 2
+    expect(result.total).toBe(360);
     expect(result.warnings.some((w) => /maximum/i.test(w))).toBe(true);
   });
 
@@ -60,8 +60,19 @@ describe('winterVillageCalculator', () => {
       nights: 2,
       wellnessSelected: true
     });
-    expect(result.total).toBe(195);
+    expect(result.total).toBe(235);
+    expect(result.totalCents).toBe(23500);
     expect(result.lines.some((line) => /sauna/i.test(line.label))).toBe(true);
+  });
+
+  it('does not charge wellness on hosted packages even if selected', () => {
+    const result = calculateWinterVillageTotal({
+      productId: 'parent-child',
+      accommodationId: 'a-frame',
+      wellnessSelected: true
+    });
+    expect(result.total).toBe(420);
+    expect(result.lines.some((line) => /sauna/i.test(line.label))).toBe(false);
   });
 
   it('uses Parent & Child fixed package prices', () => {
@@ -70,13 +81,13 @@ describe('winterVillageCalculator', () => {
         productId: 'parent-child',
         accommodationId: 'a-frame'
       }).total
-    ).toBe(260);
+    ).toBe(420);
     expect(
       calculateWinterVillageTotal({
         productId: 'parent-child',
         accommodationId: 'lux-cabin'
       }).total
-    ).toBe(350);
+    ).toBe(520);
   });
 
   it('uses Christmas fixed package prices', () => {
@@ -85,13 +96,13 @@ describe('winterVillageCalculator', () => {
         productId: 'christmas',
         accommodationId: 'a-frame'
       }).total
-    ).toBe(490);
+    ).toBe(790);
     expect(
       calculateWinterVillageTotal({
         productId: 'christmas',
         accommodationId: 'lux-cabin'
       }).total
-    ).toBe(590);
+    ).toBe(950);
   });
 
   it('calculates Parent & Child Stone House adults and children', () => {
@@ -102,7 +113,7 @@ describe('winterVillageCalculator', () => {
       children4to12: 1,
       under4: 0
     });
-    expect(result.total).toBe(320); // 2×130 + 1×60
+    expect(result.total).toBe(520);
   });
 
   it('calculates Christmas Stone House adults and children', () => {
@@ -113,7 +124,7 @@ describe('winterVillageCalculator', () => {
       children4to12: 2,
       under4: 0
     });
-    expect(result.total).toBe(540); // 2×180 + 2×90
+    expect(result.total).toBe(960);
   });
 
   it('keeps children under 4 free', () => {
@@ -124,7 +135,7 @@ describe('winterVillageCalculator', () => {
       children4to12: 1,
       under4: 1
     });
-    expect(result.total).toBe(450); // 2×180 + 1×90 + free under 4
+    expect(result.total).toBe(800);
     expect(result.lines.some((line) => /under 4/i.test(line.label) && line.amount === 0)).toBe(
       true
     );
@@ -141,7 +152,7 @@ describe('winterVillageCalculator', () => {
     expect(result.normalised.guests).toBe(6);
     expect(result.normalised.nights).toBe(2);
     expect(result.normalised.wellnessSelected).toBe(true);
-    expect(result.total).toBe(405); // 30 × 6 × 2 + 45
+    expect(result.total).toBe(405);
   });
 
   it('enforces Stone House min/max on hosted packages', () => {
@@ -171,22 +182,21 @@ describe('winterVillageCalculator', () => {
       nights: 1
     });
     expect(result.normalised.nights).toBe(2);
-    expect(result.total).toBe(150);
+    expect(result.total).toBe(190);
   });
 
-  it('uses Christmas balance timing copy', () => {
+  it('exposes only full-payment totals with no deposit fields', () => {
     const result = calculateWinterVillageTotal({
-      productId: 'christmas',
-      accommodationId: 'a-frame'
+      productId: 'stay',
+      accommodationId: 'a-frame',
+      nights: 3
     });
-    expect(result.balanceLabel).toMatch(/45 days/i);
-  });
-
-  it('uses stay balance timing copy for Parent & Child', () => {
-    const result = calculateWinterVillageTotal({
-      productId: 'parent-child',
-      accommodationId: 'a-frame'
-    });
-    expect(result.balanceLabel).toMatch(/30 days/i);
+    expect(result.total).toBe(285);
+    expect(result.totalCents).toBe(28500);
+    expect(result).not.toHaveProperty('deposit');
+    expect(result).not.toHaveProperty('depositCents');
+    expect(result).not.toHaveProperty('balance');
+    expect(result).not.toHaveProperty('balanceCents');
+    expect(result).not.toHaveProperty('balanceLabel');
   });
 });

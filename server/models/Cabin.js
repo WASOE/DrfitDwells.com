@@ -185,6 +185,20 @@ const cabinSchema = new mongoose.Schema({
     type: Boolean,
     default: true
   },
+  /**
+   * Sales / operational readiness for single-unit cabins (Lux / Stone) — B5.
+   * Same semantics as Unit.salesStatus.
+   */
+  salesStatus: {
+    type: String,
+    enum: ['ready', 'planned', 'disabled', 'maintenance', 'retired'],
+    default: 'ready'
+  },
+  /** Earliest arrival date this cabin may be sold for; null = no extra date gate. */
+  sellableFrom: {
+    type: Date,
+    default: null
+  },
   archivedAt: {
     type: Date,
     default: null,

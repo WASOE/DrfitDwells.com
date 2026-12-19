@@ -6,17 +6,15 @@ const CabinChannelSyncState = require('../../../models/CabinChannelSyncState'); 
 const Cabin = require('../../../models/Cabin');
 const CabinType = require('../../../models/CabinType');
 const Unit = require('../../../models/Unit');
-const { resolveAccommodationIdentity } = require('./accommodationIdentity');
 const {
   PROPERTY_TIMEZONE,
   normalizeExclusiveDateRange,
-  normalizeDateToSofiaDayStart,
-  formatSofiaDateOnly
+  normalizeDateToSofiaDayStart
 } = require('../../../utils/dateTime');
 const { assertExclusiveCalendarRangeWithinMax } = require('../../../utils/calendarExclusiveRangeGuard');
 const { BLOCKING_BOOKING_STATUSES } = require('../../calendar/blockingStatusConstants');
 const { guestFacingCabinMatch } = require('../../../utils/fixtureExclusion');
-const { manualBlockPurposeLabel } = require('../manualBlockPurposeService');
+const { findParentCabinForCabinType } = require('../../publicAvailabilityService');
 const { LOCATION_REGISTRY, isAllowedLocationKey } = require('../domain/locationRegistry');
 const {
   collectCalendarConflictMarkers,
@@ -124,11 +122,7 @@ function enrichBlockRender(block, bookingById, windowStart, windowEndExclusive, 
     }
   }
   if (!labelShort) {
-    labelShort = block.isLocationWideBlock
-      ? 'Location-wide'
-      : block.blockType === 'manual_block'
-        ? manualBlockPurposeLabel(block.manualBlockPurpose) || 'Manual block'
-        : labelShortForBlockType(block.blockType);
+    labelShort = block.isLocationWideBlock ? 'Location-wide' : labelShortForBlockType(block.blockType);
   }
 
   return {
@@ -139,7 +133,6 @@ function enrichBlockRender(block, bookingById, windowStart, windowEndExclusive, 
       guestShortName,
       unitLabel,
       blockTypeToken: block.blockType,
-      manualBlockPurpose: block.manualBlockPurpose || null,
       holdCategory: block.blockType === 'reservation' ? 'internal_reservation' : 'internal_block',
       conflictToken: null,
       occupiedDayKeys
@@ -162,17 +155,6 @@ function aggregateSyncStatusFromOutcomes(rows) {
     return { syncStatus: 'healthy', lastSyncOutcome: 'success' };
   }
   return { syncStatus: 'stale', lastSyncOutcome: rows[rows.length - 1]?.lastSyncOutcome ?? null };
-}
-
-function calendarBoundaryFields(startInput, endInput) {
-  const startDate = normalizeDateToSofiaDayStart(startInput);
-  const endDate = normalizeDateToSofiaDayStart(endInput);
-  return {
-    startDate: startDate.toISOString(),
-    endDate: endDate.toISOString(),
-    startDateOnly: formatSofiaDateOnly(startDate),
-    endDateOnly: formatSofiaDateOnly(endDate)
-  };
 }
 
 async function syncIndicatorsForCabin(cabinId) {
@@ -222,8 +204,8 @@ async function resolveCalendarPropertyScope(propertyId) {
     return { scope: 'all', blockCabinId: null, bookingFilter: {}, calendarCabinId: null };
   }
 
-  const { cabin, cabinType, parentCabin } = await resolveAccommodationIdentity(propertyId);
-  if (cabin && !cabinType) {
+  const cabin = await Cabin.findById(propertyId).select('_id').lean();
+  if (cabin) {
     const cid = String(cabin._id);
     return {
       scope: 'cabin',
@@ -233,11 +215,12 @@ async function resolveCalendarPropertyScope(propertyId) {
     };
   }
 
+  const cabinType = await CabinType.findById(propertyId).select('_id').lean();
   if (cabinType) {
+    const parentCabin = await findParentCabinForCabinType(cabinType._id);
     const calendarCabinId = parentCabin ? String(parentCabin._id) : String(cabinType._id);
     return {
       scope: 'cabin_type',
-      cabinTypeId: String(cabinType._id),
       blockCabinId: parentCabin?._id || null,
       bookingFilter: { cabinTypeId: cabinType._id },
       calendarCabinId
@@ -271,7 +254,7 @@ function buildCalendarScope(requestedId, scope) {
       requestedId: requested,
       scope: 'cabin_type',
       renderCabinId: scope.calendarCabinId || null,
-      cabinTypeId: scope.cabinTypeId || requested
+      cabinTypeId: requested
     };
   }
   return {
@@ -303,8 +286,6 @@ async function buildBlocksForRange(normalized, propertyId) {
   const bookingFilters = {
     checkIn: { $lt: normalized.endDate },
     checkOut: { $gt: normalized.startDate },
-    isTest: { $ne: true },
-    $or: [{ archivedAt: null }, { archivedAt: { $exists: false } }],
     ...scope.bookingFilter
   };
 
@@ -333,7 +314,8 @@ async function buildBlocksForRange(normalized, propertyId) {
         sourceReference: String(b._id),
         cabinId: scope.calendarCabinId || (b.cabinId ? String(b.cabinId) : null),
         unitId: b.unitId ? String(b.unitId) : null,
-        ...calendarBoundaryFields(range.startDate, range.endDate),
+        startDate: range.startDate.toISOString(),
+        endDate: range.endDate.toISOString(),
         status: 'active',
         tombstonedAt: null,
         provenance: {
@@ -351,14 +333,13 @@ async function buildBlocksForRange(normalized, propertyId) {
       blk.blockType === 'reservation' && blk.reservationId ? String(blk.reservationId) : String(blk._id),
     cabinId: String(blk.cabinId),
     unitId: blk.unitId ? String(blk.unitId) : null,
-    ...calendarBoundaryFields(blk.startDate, blk.endDate),
+    startDate: normalizeDateToSofiaDayStart(blk.startDate).toISOString(),
+    endDate: normalizeDateToSofiaDayStart(blk.endDate).toISOString(),
     status: blk.status,
     tombstonedAt: blk.tombstonedAt || null,
     locationBlockGroupId: blk.metadata?.locationBlockGroupId || null,
     locationKey: blk.metadata?.locationKey || null,
     isLocationWideBlock: blk.metadata?.scope === 'location_wide',
-    manualBlockPurpose: blk.metadata?.manualBlockPurpose || null,
-    operatorNote: blk.metadata?.operatorNote || null,
     provenance: {
       source: blk.source,
       sourceReference: blk.sourceReference || null
@@ -447,8 +428,6 @@ async function listActiveLocationBlockGroups() {
       $group: {
         _id: '$metadata.locationBlockGroupId',
         locationKey: { $first: '$metadata.locationKey' },
-        manualBlockPurpose: { $first: '$metadata.manualBlockPurpose' },
-        operatorNote: { $first: '$metadata.operatorNote' },
         startDate: { $first: '$startDate' },
         endDate: { $first: '$endDate' },
         targetCount: { $sum: 1 }
@@ -467,10 +446,9 @@ async function listActiveLocationBlockGroups() {
     return {
       locationBlockGroupId: String(row._id),
       locationKey,
-      manualBlockPurpose: row.manualBlockPurpose || null,
-      operatorNote: row.operatorNote || null,
       locationLabel,
-      ...calendarBoundaryFields(row.startDate, row.endDate),
+      startDate: normalizeDateToSofiaDayStart(row.startDate).toISOString(),
+      endDate: normalizeDateToSofiaDayStart(row.endDate).toISOString(),
       targetCount: row.targetCount,
       blockType: 'manual_block'
     };
@@ -641,7 +619,6 @@ module.exports = {
   listActiveLocationBlockGroups,
   buildCalendarScope,
   resolveCalendarPropertyScope,
-  calendarBoundaryFields,
   // Test / shared helpers
   collectCalendarConflictMarkers,
   formatCalendarUnitLabel

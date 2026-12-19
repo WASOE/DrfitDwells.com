@@ -1,0 +1,60 @@
+{
+  "confirmUrl": "http://127.0.0.1:43239/cabin/6ae1aa25ac37b798a4b85988/confirm?checkIn=2026-11-17&checkOut=2026-11-19&adults=2&children=0",
+  "piRequestCount": 1,
+  "piRequests": [
+    {
+      "url": "http://127.0.0.1:43239/api/bookings/create-payment-intent",
+      "hasGuestInfo": true,
+      "hasLegalAcceptance": true,
+      "checkoutId": "73fc7825-91d7-4fba-aff3-5ecf9ae34805",
+      "bodyKeys": [
+        "checkIn",
+        "checkOut",
+        "adults",
+        "children",
+        "experienceKeys",
+        "checkoutId",
+        "attribution",
+        "cabinId",
+        "guestEmail",
+        "quoteDeliveryRequested",
+        "bookingReminderConsent",
+        "marketingConsent",
+        "guestInfo",
+        "specialRequests",
+        "legalAcceptance",
+        "consents",
+        "tripType",
+        "customTripType",
+        "transportMethod",
+        "romanticSetup",
+        "metaClientContext",
+        "expectedSessionVersion"
+      ]
+    }
+  ],
+  "piResponses": [
+    {
+      "status": 200,
+      "json": {
+        "success": true,
+        "checkoutId": "73fc7825-91d7-4fba-aff3-5ecf9ae34805",
+        "flowVersion": "v2",
+        "sessionStatus": "pi_active",
+        "paymentStatus": "unpaid",
+        "quoteSnapshotHash": "da3bb8f232a5ebe58fb14753c948963185e867f591a772a4d93ec5bc2b967e01",
+        "sessionVersion": 3,
+        "clientSecret": "pi_e2e_1_secret_test",
+        "canonicalPaymentIntentId": "pi_e2e_1",
+        "finalizeIntentHash": "88c1847e91a839930cf8bf3566dcb459364da66f2bdacac40a4eb69bcf4cf20a",
+        "stripeAmountCents": 44000,
+        "giftVoucherAppliedCents": 0,
+        "fullVoucherCoverage": false,
+        "voucherRedemptionId": null,
+        "idempotentReplay": false,
+        "noPaymentRequired": false
+      }
+    }
+  ],
+  "pageErrorText": 0
+}

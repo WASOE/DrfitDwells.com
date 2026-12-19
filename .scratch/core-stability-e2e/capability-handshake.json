@@ -1,0 +1,29 @@
+{
+  "serverCaps": {
+    "success": true,
+    "flowVersion": "v2",
+    "checkoutSessionV2": true,
+    "finalizeIntentPersist": true,
+    "finalizeIntentRequiredForPi": true,
+    "requiresFinalizeIntentPayload": true,
+    "applicationRelease": null,
+    "frontendReleaseHint": null,
+    "paymentContractVersion": "checkout-payment-v2-finalize-1",
+    "contractVersion": 2
+  },
+  "matched": {
+    "ok": true,
+    "reason": null,
+    "shouldReload": false
+  },
+  "staleMissingV2": {
+    "ok": false,
+    "reason": "stale_client_missing_v2",
+    "shouldReload": false
+  },
+  "staleLegacy": {
+    "ok": false,
+    "reason": "stale_client_missing_finalize_support",
+    "shouldReload": false
+  }
+}

@@ -1,11 +1,4 @@
 {
-  "consent": {
-    "ariaLabel": "Cookie and privacy choices",
-    "message": "We use optional analytics and marketing cookies to measure visits and improve ads. You can change your mind anytime.",
-    "privacyLink": "Privacy Policy",
-    "decline": "Decline optional",
-    "accept": "Accept"
-  },
   "footer": {
     "headline": "Notes from the mountains.",
     "subcopy": "Stories from the mountains, delivered quietly to your inbox.",
@@ -22,7 +15,7 @@
     "privacyLink": "Privacy Policy",
     "cancellationLink": "Cancellation Policy",
     "phoneExample": "+359 876342540",
-    "legalLine": "© 2024 Drift & Dwells. All rights reserved.",
+    "legalLine": "© {{year}} Drift & Dwells. All rights reserved.",
     "bottomStrip": {
       "mountainEscape": "MOUNTAIN ESCAPE",
       "natureFirst": "NATURE FIRST",
@@ -46,7 +39,7 @@
     "ctaValley": "Explore The Valley"
   },
   "announcement": {
-    "bar": "WE'VE GONE SOLO • BOOK DIRECT & SAVE FEES",
+    "bar": "BOOK DIRECT · NO PLATFORM FEES",
     "title": "We've Gone Wild.",
     "subtitle": "From platforms to 100% independent.",
     "body": "We realized something important: We'd rather invest in our guests than in platform fees. By booking direct, the 15% service fee stays in your pocket. Same luxury, better price.",
@@ -139,3 +132,4 @@
     "notHelpfulAria": "Not helpful"
   }
 }
+

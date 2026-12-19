@@ -1,0 +1,8 @@
+{
+  "id": 5,
+  "title": "Happy path unchanged",
+  "ok": true,
+  "recoveryUiCount": 0,
+  "stripeIframes": 6,
+  "payEnabled": true
+}

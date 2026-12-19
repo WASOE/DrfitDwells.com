@@ -1,6 +1,3 @@
-import { blockBoundaryDateOnly } from './opsCalendarDateUtils';
-import { MANUAL_BLOCK_PURPOSES } from '../../../utils/manualReservationPurpose';
-
 const LOCATION_KEY_LABELS = {
   valley: 'The Valley',
   cabin: 'The Cabin'
@@ -20,10 +17,7 @@ export function isLocationWideManualBlock(block) {
 }
 
 function baseBlockLabel(block) {
-  if (isLocationWideManualBlock(block)) {
-    const purpose = MANUAL_BLOCK_PURPOSES.find((entry) => entry.value === block?.manualBlockPurpose);
-    return purpose ? `Location-wide · ${purpose.label}` : 'Location-wide';
-  }
+  if (isLocationWideManualBlock(block)) return 'Location-wide';
   return block?.render?.labelShort || block?.blockType || 'Block';
 }
 
@@ -38,21 +32,19 @@ export function blockDisplayLabel(block) {
 }
 
 export function blockRangeTitle(block) {
-  const s = blockBoundaryDateOnly(block, 'start');
-  const e = blockBoundaryDateOnly(block, 'end');
+  const s = String(block?.startDate || '').slice(0, 10);
+  const e = String(block?.endDate || '').slice(0, 10);
   return `${s} → ${e} (exclusive end)`;
 }
 
 export function blockTooltip(block) {
   const dates = blockRangeTitle(block);
-  const note = typeof block?.operatorNote === 'string' ? block.operatorNote.trim() : '';
-  const notePart = note ? ` — ${note}` : '';
   if (isLocationWideManualBlock(block)) {
     const locLabel = LOCATION_KEY_LABELS[block.locationKey] || block.locationKey;
     const locPart = locLabel ? ` (${locLabel})` : '';
-    return `${blockDisplayLabel(block)} block${locPart} — blocks entire location — ${dates}${notePart}`;
+    return `Location-wide block${locPart} — blocks entire location — ${dates}`;
   }
-  return `${blockDisplayLabel(block)} — ${dates}${notePart}`;
+  return `${blockDisplayLabel(block)} — ${dates}`;
 }
 
 export { LOCATION_KEY_LABELS };

@@ -10,7 +10,6 @@ import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 import OpsInlineError from '../../ops/primitives/OpsInlineError';
 import OpsButton from '../../ops/primitives/OpsButton';
 import OpsConfirmDialog from '../../ops/primitives/OpsConfirmDialog';
-import OpsSurface, { OpsSurfaceHeader, OpsSurfaceTitle } from '../../ops/primitives/OpsSurface';
 import OpsTable, {
   OpsTableBody,
   OpsTableCell,
@@ -249,12 +248,12 @@ export default function OpsMessaging() {
 
         {showData ? (
           <>
-            <OpsSurface className="ops-messaging-surface" aria-labelledby="ops-messaging-flags-title">
-              <OpsSurfaceHeader className="ops-messaging-surface__head">
-                <OpsSurfaceTitle id="ops-messaging-flags-title" className="ops-messaging-surface__title">
+            <section className="ops-messaging-surface" aria-labelledby="ops-messaging-flags-title">
+              <div className="ops-messaging-surface__head">
+                <h2 id="ops-messaging-flags-title" className="ops-messaging-surface__title">
                   System flags
-                </OpsSurfaceTitle>
-              </OpsSurfaceHeader>
+                </h2>
+              </div>
               <p className="ops-messaging-note">
                 Values reflect server environment booleans only (no secrets). Shadow mode is active for email unless the
                 real provider flag is on.
@@ -278,19 +277,19 @@ export default function OpsMessaging() {
                   {system?.explanations?.dispatcher}
                 </p>
               </div>
-            </OpsSurface>
+            </section>
 
-            <OpsSurface className="ops-messaging-surface" aria-labelledby="ops-messaging-rules-title">
-              <OpsSurfaceHeader className="ops-messaging-surface__head">
-                <OpsSurfaceTitle id="ops-messaging-rules-title" className="ops-messaging-surface__title">
+            <section className="ops-messaging-surface" aria-labelledby="ops-messaging-rules-title">
+              <div className="ops-messaging-surface__head">
+                <h2 id="ops-messaging-rules-title" className="ops-messaging-surface__title">
                   Rules & template readiness
-                </OpsSurfaceTitle>
+                </h2>
                 {refreshing ? (
                   <p className="ops-messaging-refresh" aria-live="polite">
                     Refreshing…
                   </p>
                 ) : null}
-              </OpsSurfaceHeader>
+              </div>
               <p className="ops-messaging-note">
                 Mode Shadow uses internal providers only. Auto / Manual approval are not toggled from this page. Template
                 readiness is per channel (locale en, property scope from rule).
@@ -436,7 +435,7 @@ export default function OpsMessaging() {
                 </Link>{' '}
                 and see the &quot;Guest message automation&quot; panel.
               </p>
-            </OpsSurface>
+            </section>
           </>
         ) : null}
       </div>

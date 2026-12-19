@@ -10,13 +10,12 @@
  *   via centralized checkoutFinalizeSideEffects (never duplicates Booking/payment).
  * - No gift-voucher execution; no refund; no new PaymentIntent.
  *
- * Production execution is mandatory; non-production runs remain opt-in.
+ * Feature flag: FINALIZE_JOB_EXECUTE=1 (default off).
  * Standalone PM2 entry: server/scripts/runCheckoutFinalizationWorker.js
  */
 
 const os = require('os');
 const Stripe = require('stripe');
-const { STRIPE_API_VERSION } = require('../../config/stripeApiVersion');
 const featureFlags = require('../../utils/featureFlags');
 const CheckoutSession = require('../../models/CheckoutSession');
 const {
@@ -120,7 +119,6 @@ function buildWorkerId() {
 }
 
 function isExecuteEnabled() {
-  if (process.env.NODE_ENV === 'production') return true;
   return featureFlags.isFinalizeJobExecuteEnabled();
 }
 
@@ -154,7 +152,7 @@ function logLine(level, phase, fields) {
 function getStripeClient() {
   if (stripeClientOverride) return stripeClientOverride;
   if (!process.env.STRIPE_SECRET_KEY) return null;
-  return new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
+  return new Stripe(process.env.STRIPE_SECRET_KEY);
 }
 
 /**

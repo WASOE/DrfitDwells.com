@@ -1,0 +1,10 @@
+{
+  "id": 9,
+  "title": "BG locale items 1+4",
+  "ok": true,
+  "bgWebviewTitle": true,
+  "bgTerminalTitle": true,
+  "bgTryAgain": true,
+  "bgWhatsapp": true,
+  "enFallbackTerminal": false
+}

@@ -14,9 +14,6 @@ import OpsBanner from '../../ops/primitives/OpsBanner';
 import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 import OpsEmptyState from '../../ops/primitives/OpsEmptyState';
 import OpsPagination from '../../ops/primitives/OpsPagination';
-import OpsFilterBar from '../../ops/primitives/OpsFilterBar';
-import { useOpsSession } from '../../context/OpsSessionContext';
-import OpsIssueManualVoucher from './OpsIssueManualVoucher';
 import './OpsGiftVouchers.css';
 
 const DELIVERY_LABELS = {
@@ -35,9 +32,6 @@ function voucherTitle(row) {
 }
 
 function voucherMeta(row) {
-  if (row.issuanceSource === 'goodwill_ops') {
-    return `Manual goodwill credit → ${row.recipientName || 'No recipient name'} (${row.recipientEmail || 'No recipient email'})`;
-  }
   return `${row.buyerName || 'Unknown buyer'} (${row.buyerEmail || '—'}) → ${row.recipientName || 'Unknown recipient'} (${row.recipientEmail || '—'})`;
 }
 
@@ -53,13 +47,10 @@ function hasActiveGiftVoucherFilters(filters) {
 }
 
 export default function OpsGiftVouchers() {
-  const session = useOpsSession();
   const [searchParams, setSearchParams] = useSearchParams();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [reload, setReload] = useState(0);
-  const [issueOpen, setIssueOpen] = useState(false);
 
   const filters = useMemo(
     () => ({
@@ -101,7 +92,7 @@ export default function OpsGiftVouchers() {
     return () => {
       cancelled = true;
     };
-  }, [filters, reload]);
+  }, [filters]);
 
   const updateFilter = (key, value) => {
     const next = new URLSearchParams(searchParams);
@@ -142,35 +133,21 @@ export default function OpsGiftVouchers() {
       <OpsPageHeader
         title="Gift vouchers"
         description="Operational vouchers shown by default (active, partially redeemed, redeemed, expired)."
-        actions={session?.actions?.includes('ops.gift_voucher.issue') ? (
-          <OpsButton onClick={() => setIssueOpen(true)}>Issue Manual Voucher</OpsButton>
-        ) : null}
       />
 
       {error ? <OpsBanner tone="danger" body={error} /> : null}
-      {session?.actions?.includes('ops.gift_voucher.issue') ? (
-        <OpsIssueManualVoucher
-          open={issueOpen}
-          onClose={() => setIssueOpen(false)}
-          onIssued={() => setReload((value) => value + 1)}
-        />
-      ) : null}
 
-      <OpsFilterBar
-        footer={
-          <OpsButton variant="quiet" size="compact" onClick={resetFilters}>
-            Reset filters
-          </OpsButton>
-        }
-      >
+      <div className="ops-gv-toolbar">
+        <div className="ops-gv-filters">
           <OpsTextField
-            className="ops-filter-bar__search"
+            className="ops-gv-filters__search"
             label="Search"
             value={filters.search}
             onChange={(e) => updateFilter('search', e.target.value)}
             placeholder="Search code, buyer, recipient, email"
           />
           <OpsSelect
+            className="ops-gv-filters__select"
             label="Status"
             value={statusSelectValue}
             onChange={(e) => updateStatusFilter(e.target.value)}
@@ -186,6 +163,7 @@ export default function OpsGiftVouchers() {
             <option value="__all__">All statuses</option>
           </OpsSelect>
           <OpsSelect
+            className="ops-gv-filters__select"
             label="Delivery"
             value={filters.deliveryMode}
             onChange={(e) => updateFilter('deliveryMode', e.target.value)}
@@ -195,7 +173,11 @@ export default function OpsGiftVouchers() {
             <option value="postal">Postal</option>
             <option value="manual">Manual</option>
           </OpsSelect>
-      </OpsFilterBar>
+        </div>
+        <OpsButton className="ops-gv-toolbar__reset" variant="quiet" size="compact" onClick={resetFilters}>
+          Reset filters
+        </OpsButton>
+      </div>
 
       {loading ? (
         <OpsLoadingState label="Loading gift vouchers" />

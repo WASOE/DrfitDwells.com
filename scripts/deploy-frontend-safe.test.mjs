@@ -5,14 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import prerenderContract from '../client/scripts/prerender-contract.cjs';
 import {
   assertNoProtectedPathsDeleted,
   buildRemoteRsyncPhases,
   buildRsyncCommand,
   copyDirAdditive,
   executeLocalPublish,
-  ensureAvifMimeType,
   isProtectedPath,
   listHashedAssets,
   mergeReleaseManifest,
@@ -20,91 +18,14 @@ import {
 } from './deploy-frontend-safe.lib.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TEST_RELEASE_SHA = 'a'.repeat(40);
-const NEXT_RELEASE_SHA = 'b'.repeat(40);
-const routeRegistry = fs.readFileSync(path.join(__dirname, '../client/src/data/publicSeoRoutes.json'), 'utf8');
-const publicRoutes = JSON.parse(routeRegistry);
+const deployScript = path.join(__dirname, 'deploy-frontend-safe.mjs');
 
-function createValidRouteHtml(route) {
-  const context = prerenderContract.getSeoValidationContext(route);
-  const entry = publicRoutes.find((item) => item.path === context.entry.path);
-  const title = `Public ${route} | Drift & Dwells`;
-  const description = 'Useful public information for this mountain retreat and its accommodation.';
-  const image = `https://driftdwells.com${entry.ogImage}`;
-  const alternates = context.alternatePaths
-    .map(({ hreflang, path: alternatePath }) => `<link rel="alternate" hreflang="${hreflang}" href="https://driftdwells.com${alternatePath}">`)
-    .join('');
-  const schema = context.requiredSchemaTypes.map((type) => {
-    if (type === 'FAQPage') {
-      return {
-        '@context': 'https://schema.org',
-        '@type': type,
-        mainEntity: [{
-          '@type': 'Question',
-          name: 'What is included in a stay?',
-          acceptedAnswer: { '@type': 'Answer', text: 'A comfortable place to stay in the mountains.' }
-        }]
-      };
-    }
-    return { '@context': 'https://schema.org', '@type': type };
-  });
-  const schemas = schema.map((item) => `<script type="application/ld+json">${JSON.stringify(item)}</script>`).join('');
-  const faqCopy = context.requiredSchemaTypes.includes('FAQPage')
-    ? '<h2>What is included in a stay?</h2><p>A comfortable place to stay in the mountains.</p>'
-    : '';
-  return `<!doctype html><html lang="${context.locale}"><head>
-    <title>${title}</title><meta name="description" content="${description}">
-    <link rel="canonical" href="https://driftdwells.com${context.canonicalPath}">${alternates}
-    <meta property="og:title" content="${title}"><meta property="og:description" content="${description}">
-    <meta property="og:type" content="website"><meta property="og:url" content="https://driftdwells.com${context.canonicalPath}">
-    <meta property="og:image" content="${image}"><meta property="og:image:alt" content="${title}">
-    <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${title}">
-    <meta name="twitter:description" content="${description}"><meta name="twitter:image" content="${image}">
-    ${schemas}</head><body><div id="root" data-prerender-route="${route}"><main><h1>${prerenderContract.getExpectedHeading(route)}</h1>
-    ${faqCopy}<p>${'Public accommodation information. '.repeat(10)}</p></main></div></body></html>`;
-}
-
-function runCLI(args = [], env = {}, { invalidRoute, missingRoute, verificationOnly = false, verificationRoute } = {}) {
-  const sandbox = fs.mkdtempSync(path.join(__dirname, '.deploy-cli-test-'));
-  try {
-    for (const relative of [
-      'scripts/deploy-frontend-safe.mjs', 'scripts/deploy-frontend-safe.lib.mjs',
-      'client/scripts/prerender-contract.cjs', 'client/src/data/publicSeoRoutes.json'
-    ]) {
-      const target = path.join(sandbox, relative);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.copyFileSync(path.join(__dirname, '..', relative), target);
-    }
-    fs.symlinkSync(path.join(__dirname, '../client/node_modules'), path.join(sandbox, 'client/node_modules'), 'dir');
-    const dist = makeMockDist(sandbox);
-    for (const route of prerenderContract.ROUTES) {
-      const output = prerenderContract.artifactPath(dist, route);
-      fs.mkdirSync(path.dirname(output), { recursive: true });
-      fs.writeFileSync(output, createValidRouteHtml(route));
-    }
-    if (invalidRoute) fs.writeFileSync(prerenderContract.artifactPath(dist, invalidRoute), '<div id="root"></div>');
-    if (missingRoute) fs.unlinkSync(prerenderContract.artifactPath(dist, missingRoute));
-    if (verificationOnly) fs.writeFileSync(path.join(dist, `${prerenderContract.VERIFICATION_MARKER}.json`), '{}');
-    if (verificationRoute) {
-      const file = prerenderContract.artifactPath(dist, verificationRoute);
-      const html = fs.readFileSync(file, 'utf8').replace('</head>', `<meta name="${prerenderContract.VERIFICATION_MARKER}" content="not-for-publication"></head>`);
-      fs.writeFileSync(file, html);
-    }
-    return spawnSync(
-      process.execPath,
-      [path.join(sandbox, 'scripts/deploy-frontend-safe.mjs'), ...args],
-      {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          VITE_FRONTEND_RELEASE: TEST_RELEASE_SHA,
-          ...env
-        }
-      }
-    );
-  } finally {
-    fs.rmSync(sandbox, { recursive: true });
-  }
+function runCLI(args = [], env = {}) {
+  return spawnSync(
+    process.execPath,
+    [deployScript, ...args],
+    { encoding: 'utf8', env: { ...process.env, ...env } }
+  );
 }
 
 /** Extract the trailing JSON summary block from CLI stdout. */
@@ -198,8 +119,7 @@ test('executeLocalPublish writes assets first, shell last, in correct order', ()
   const phaseNames = result.log.map((e) => e.phase);
   assert.equal(phaseNames[0], 'assets-additive');
   assert.equal(phaseNames[1], 'static-without-shell');
-  assert.equal(phaseNames[2], 'uploads-additive');
-  assert.equal(phaseNames[3], 'shell-last');
+  assert.equal(phaseNames[2], 'shell-last');
 
   // Assets were written
   assert.ok(fs.existsSync(path.join(webroot, 'assets', 'index-abc123.js')));
@@ -214,37 +134,6 @@ test('executeLocalPublish writes assets first, shell last, in correct order', ()
   // Static files were written
   assert.ok(fs.existsSync(path.join(webroot, 'manifest.webmanifest')));
   assert.ok(fs.existsSync(path.join(webroot, 'robots.txt')));
-});
-
-test('executeLocalPublish additively publishes application uploads', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-uploads-'));
-  const dist = path.join(root, 'dist');
-  const webroot = path.join(root, 'webroot');
-  const uploads = path.join(root, 'uploads');
-  fs.mkdirSync(path.join(dist, 'assets'), { recursive: true });
-  fs.mkdirSync(path.join(uploads, 'Content website'), { recursive: true });
-  fs.writeFileSync(path.join(dist, 'assets', 'app.js'), 'new');
-  fs.writeFileSync(path.join(dist, 'index.html'), 'shell');
-  fs.writeFileSync(path.join(uploads, 'Content website', 'photo.avif'), 'photo');
-
-  const result = executeLocalPublish({ distDir: dist, webroot, uploadsDir: uploads });
-
-  assert.equal(result.log.find((entry) => entry.phase === 'uploads-additive').files, 1);
-  assert.equal(
-    fs.readFileSync(path.join(webroot, 'uploads', 'Content website', 'photo.avif'), 'utf8'),
-    'photo'
-  );
-});
-
-test('ensureAvifMimeType preserves existing htaccess rules and is idempotent', () => {
-  const webroot = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-mime-'));
-  const htaccess = path.join(webroot, '.htaccess');
-  fs.writeFileSync(htaccess, 'RewriteEngine On\n');
-
-  assert.equal(ensureAvifMimeType(webroot), true);
-  assert.match(fs.readFileSync(htaccess, 'utf8'), /RewriteEngine On/);
-  assert.match(fs.readFileSync(htaccess, 'utf8'), /AddType image\/avif \.avif/);
-  assert.equal(ensureAvifMimeType(webroot), false);
 });
 
 test('executeLocalPublish does NOT delete old hashed assets', () => {
@@ -398,71 +287,16 @@ test('mergeReleaseManifest retains previous hashed assets', () => {
   const merged = mergeReleaseManifest(
     {
       frontendRelease: 'release-a',
-      assetFiles: ['index-current.js'],
-      retainedAssetFiles: ['index-old.js', 'index-current.js']
+      assetFiles: ['index-old.js', 'OpsReservationDetail-old.js']
     },
     { frontendRelease: 'release-b', ok: true },
     ['index-new.js', 'OpsReservationDetail-new.js']
   );
 
   assert.deepEqual(merged.assetFiles, ['index-new.js', 'OpsReservationDetail-new.js']);
-  assert.ok(merged.retainedAssetFiles.includes('index-old.js'));
-  assert.ok(merged.retainedAssetFiles.includes('index-current.js'));
+  assert.ok(merged.retainedAssetFiles.includes('OpsReservationDetail-old.js'));
   assert.ok(merged.retainedAssetFiles.includes('OpsReservationDetail-new.js'));
   assert.equal(merged.deployStrategy, 'additive-no-delete');
-});
-
-test('publisher CLI refreshes the release id while retaining prior assets', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-cli-release-id-'));
-  try {
-    const dist = makeMockDist(tmp);
-    const webroot = makeMockWebroot(tmp);
-    fs.writeFileSync(path.join(webroot, 'release-manifest.json'), JSON.stringify({
-      ok: true,
-      frontendRelease: 'old-release',
-      applicationCommit: 'old-release',
-      assetFiles: ['assets/old.js'],
-      retainedAssetFiles: ['assets/old.js']
-    }));
-    const result = runCLI([], {
-      WEBROOT: webroot,
-      REMOTE: '',
-      DRY_RUN: '',
-      VITE_FRONTEND_RELEASE: NEXT_RELEASE_SHA
-    });
-    assert.equal(result.status, 0, `stderr: ${result.stderr}`);
-    const manifest = JSON.parse(fs.readFileSync(path.join(webroot, 'release-manifest.json'), 'utf8'));
-    assert.equal(manifest.frontendRelease, NEXT_RELEASE_SHA);
-    assert.equal(manifest.applicationCommit, NEXT_RELEASE_SHA);
-    assert.ok(manifest.retainedAssetFiles.includes('assets/old.js'));
-    assert.ok(manifest.retainedAssetFiles.includes('index-abc123.js'));
-  } finally {
-    fs.rmSync(tmp, { recursive: true });
-  }
-});
-
-test('publisher refuses to reuse a stale manifest release id when the new SHA is missing', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-cli-missing-release-id-'));
-  try {
-    const dist = makeMockDist(tmp);
-    const webroot = makeMockWebroot(tmp);
-    fs.writeFileSync(path.join(webroot, 'release-manifest.json'), JSON.stringify({
-      frontendRelease: 'old-release',
-      assetFiles: ['assets/old.js']
-    }));
-    const result = runCLI([], {
-      WEBROOT: webroot,
-      REMOTE: '',
-      DRY_RUN: '',
-      VITE_FRONTEND_RELEASE: '',
-      GIT_COMMIT: ''
-    });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /full release commit SHA before publication/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(webroot, 'release-manifest.json'), 'utf8')).frontendRelease, 'old-release');
-  } finally {
-    fs.rmSync(tmp, { recursive: true });
-  }
 });
 
 test('listHashedAssets reads dist/assets', () => {
@@ -473,38 +307,6 @@ test('listHashedAssets reads dist/assets', () => {
   fs.writeFileSync(path.join(assetsDir, 'readme.txt'), 'nope');
 
   assert.deepEqual(listHashedAssets(assetsDir), ['index-abc.js']);
-});
-
-test('nested prerender HTML survives local and remote static publication while root HTML is last', () => {
-  const tmp = fs.mkdtempSync(path.join(__dirname, '.prerender-publish-test-'));
-  try {
-    const dist = makeMockDist(tmp);
-    const relative = path.join('bg', 'stays', 'the-cabin', 'index.html');
-    fs.mkdirSync(path.dirname(path.join(dist, relative)), { recursive: true });
-    fs.writeFileSync(path.join(dist, relative), '<h1>Public stay</h1>');
-    const localRoot = path.join(tmp, 'local-public-html');
-    const local = executeLocalPublish({ distDir: dist, webroot: localRoot });
-    assert.ok(local.staticWritten.includes(relative));
-    assert.ok(local.shellWritten.includes('index.html'));
-
-    const remoteRoot = path.join(tmp, 'remote-public-html');
-    fs.mkdirSync(remoteRoot);
-    // Reproduce the old unanchored rsync exclusion, which matches every basename.
-    const old = spawnSync('rsync', ['-a', '--exclude=index.html', `${dist}/`, `${remoteRoot}/`], { encoding: 'utf8' });
-    assert.equal(old.status, 0, old.stderr);
-    assert.ok(!fs.existsSync(path.join(remoteRoot, relative)));
-
-    const phase = buildRemoteRsyncPhases({ distDir: dist, remoteRoot })[1];
-    const result = spawnSync('rsync', [
-      '-a', ...phase.excludes.map((exclude) => `--exclude=${exclude}`),
-      phase.source, phase.destination
-    ], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(fs.readFileSync(path.join(remoteRoot, relative), 'utf8'), '<h1>Public stay</h1>');
-    assert.ok(!fs.existsSync(path.join(remoteRoot, 'index.html')));
-  } finally {
-    fs.rmSync(tmp, { recursive: true });
-  }
 });
 
 // ---------------------------------------------------------------------------
@@ -529,41 +331,6 @@ test('no WEBROOT and no REMOTE fails closed with exit 1', () => {
   const result = runCLI([], { WEBROOT: '', REMOTE: '' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /FAIL/);
-});
-
-test('CLI refuses a generic home artifact before any publication', () => {
-  const tmp = fs.mkdtempSync(path.join(__dirname, '.invalid-prerender-test-'));
-  try {
-    const webroot = makeMockWebroot(tmp);
-    const before = fs.readdirSync(webroot).sort();
-    const result = runCLI([], { WEBROOT: webroot, REMOTE: '', DRY_RUN: '' }, { invalidRoute: '/' });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Required prerender output is invalid/);
-    assert.deepEqual(fs.readdirSync(webroot).sort(), before);
-  } finally {
-    fs.rmSync(tmp, { recursive: true });
-  }
-});
-
-test('CLI refuses verification-only artifacts before publication even in dry-run mode', () => {
-  const result = runCLI(['--dry-run'], { WEBROOT: '/tmp/seo-verification/not-published', REMOTE: '' }, { verificationOnly: true });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /must never be published/);
-  assert.doesNotMatch(result.stdout, /LOCAL mode|REMOTE mode/);
-});
-
-test('CLI rejects a missing required nested artifact before any publication', () => {
-  const result = runCLI(['--dry-run'], { WEBROOT: '/tmp/seo-verification/not-published', REMOTE: '' }, { missingRoute: '/bg/stays/stone-house' });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /Required prerender output is invalid:.*ENOENT/);
-  assert.doesNotMatch(result.stdout, /LOCAL mode|REMOTE mode/);
-});
-
-test('CLI rejects mixed output with only a nested verification page and no marker JSON', () => {
-  const result = runCLI(['--dry-run'], { WEBROOT: '/tmp/seo-verification/not-published', REMOTE: '' }, { verificationRoute: '/bg/stays/stone-house' });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /must never be published/);
-  assert.doesNotMatch(result.stdout, /LOCAL mode|REMOTE mode/);
 });
 
 test('--dry-run from argv is honoured: no files written, output reports dryRun true', () => {
@@ -641,7 +408,7 @@ test('without --dry-run flag an actual local publish writes files', () => {
   const summary = parseCLISummary(result.stdout);
   assert.equal(summary.dryRun, false);
 
-  // Files should now exist in the fixture webroot.
+  // Files should now exist in webroot (CLI publishes from real client/dist)
   assert.ok(fs.existsSync(path.join(webroot, 'index.html')));
   assert.ok(fs.existsSync(path.join(webroot, 'sw.js')));
   // At least some JS assets were published

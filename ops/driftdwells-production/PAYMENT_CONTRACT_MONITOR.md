@@ -13,12 +13,10 @@ Read-only watchdog for the 2026-10-27 Checkout V2 contract incident. It checks n
 
 Default required roles:
 
-- `driftdwells` (historical API name; not the current production API name)
+- `driftdwells` (API)
 - `driftdwells-confirmation-worker`
 
 `driftdwells-accommodation-hold-expiry-worker` is not required. Additional PM2 apps are ignored. Override the set with repeated `--require-role=` arguments. Do not assert an exact worker count.
-
-Current production documentation names the API `driftdwells-production-<short-sha>` (one numeric PM2 ID). The default `driftdwells` role will report `PROCESS_ROLE_MISSING` against that deployment. Production runs must pass `--require-role=driftdwells-production-<short-sha>` and `--require-role=driftdwells-confirmation-worker` after the live name is confirmed. Do not invent or rewrite the release-specific name in this repository.
 
 ## Install or update
 
@@ -26,15 +24,12 @@ Run on the app host as the service user. This copies nothing into systemd.
 
 ```bash
 cd /home/illoc/apps/driftdwells-booking-portal
+git pull
 node ops/driftdwells-production/payment-contract-monitor.mjs --help
 node ops/driftdwells-production/payment-contract-monitor.mjs \
   --base-url http://127.0.0.1:5000 \
-  --timeout-ms 5000 \
-  --require-role "driftdwells-production-SHORTSHA" \
-  --require-role driftdwells-confirmation-worker
+  --timeout-ms 5000
 ```
-
-Replace `SHORTSHA` with the confirmed live API name. Do not run the production check with the default role `driftdwells`.
 
 Exit 0 means the named roles are online and the live contract matches. Any alert is non-zero and the stdout JSON lists `alertCodes`.
 

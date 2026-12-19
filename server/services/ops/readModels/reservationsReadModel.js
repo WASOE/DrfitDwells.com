@@ -6,11 +6,9 @@ const { mapBookingToReservationCompatible } = require('../../../mappers/bookingT
 const { formatSofiaDateOnly } = require('../../../utils/dateTime');
 const { escapeRegex } = require('../../../utils/escapeRegex');
 const {
-  assessReservationPaymentCoverage,
-  derivePaymentAttention,
-  hasOutstandingNonCardBalance
+  classifyReservationPaymentStatus,
+  derivePaymentAttention
 } = require('../payment/reservationPaymentSignals');
-const { loadNonCardCoverageEvidence } = require('../payment/nonCardCoverageEvidence');
 
 const STAY_SCOPE_VALUES = ['active', 'past'];
 const OPS_BUCKET_VALUES = [
@@ -232,7 +230,7 @@ async function getReservationsWorkspaceReadModel(query = {}) {
     .map((b) => b.settledByStayChangeId)
     .filter(Boolean)
     .map((id) => String(id));
-  const [payments, conflicts, rebookStayChanges, nonCardEvidenceFor] = await Promise.all([
+  const [payments, conflicts, rebookStayChanges] = await Promise.all([
     Payment.find({ reservationId: { $in: reservationIds } }).lean(),
     AvailabilityBlock.find({
       reservationId: { $in: reservationIds },
@@ -240,8 +238,7 @@ async function getReservationsWorkspaceReadModel(query = {}) {
     }).lean(),
     stayChangeIds.length
       ? StayChange.find({ _id: { $in: stayChangeIds }, kind: 'rebook' }).lean()
-      : Promise.resolve([]),
-    loadNonCardCoverageEvidence(bookings)
+      : Promise.resolve([])
   ]);
   const unlinkedPayments = stripePaymentIntentIds.length
     ? await Payment.find({
@@ -301,21 +298,18 @@ async function getReservationsWorkspaceReadModel(query = {}) {
     const rebookStayChange = booking.settledByStayChangeId
       ? rebookStayChangeById.get(String(booking.settledByStayChangeId)) || null
       : null;
-    const paymentAssessment = assessReservationPaymentCoverage({
+    const paymentStatus = classifyReservationPaymentStatus({
       booking,
       linkedPaymentTrail: paymentTrail,
       hasUnlinkedStripePayment: pi ? unlinkedPaymentByPaymentIntent.has(pi) : false,
-      rebookStayChange,
-      ...nonCardEvidenceFor(booking)
+      rebookStayChange
     });
-    const { paymentStatus } = paymentAssessment;
     const reservationStatus = mapped.reservationStatus;
     const stayTiming = deriveStayTiming(booking, startOfToday);
     const paymentSignals = derivePaymentAttention({
       reservationStatus,
       paymentStatus,
-      cancellationSettlementOutcome: booking?.cancellationSettlement?.outcome || null,
-      outstandingBalance: hasOutstandingNonCardBalance(paymentAssessment)
+      cancellationSettlementOutcome: booking?.cancellationSettlement?.outcome || null
     });
     const opsBucket = deriveOpsBucket({
       reservationStatus,

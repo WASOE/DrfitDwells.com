@@ -68,7 +68,7 @@ const VALLEY_PAYOUT_RULES = [
     ruleKey: 'laundry',
     type: 'per_event_fixed',
     label: 'Laundry',
-    amountEUR: 4,
+    amountEUR: 2,
     amountType: 'cleaner_payout',
     selector: {},
     enabled: true

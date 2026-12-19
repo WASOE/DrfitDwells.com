@@ -11,11 +11,6 @@ import OpsButton from '../../../ops/primitives/OpsButton';
 import OpsCheckbox from '../../../ops/primitives/OpsCheckbox';
 import OpsInlineError from '../../../ops/primitives/OpsInlineError';
 import OpsLoadingState from '../../../ops/primitives/OpsLoadingState';
-import OpsSurface, {
-  OpsSurfaceDescription,
-  OpsSurfaceHeader,
-  OpsSurfaceTitle
-} from '../../../ops/primitives/OpsSurface';
 
 function toggleTag(currentTags, tag) {
   const set = new Set(currentTags || []);
@@ -133,17 +128,17 @@ export default function OpsCleaningInventoryTagsPanel({ canWrite }) {
   const filtered = (data?.inventory || []).filter((row) => row.propertyKind === filterKind);
 
   return (
-    <OpsSurface className="ops-cleaning-settings-surface" aria-labelledby="ops-cleaning-inventory-title">
-      <OpsSurfaceHeader className="ops-cleaning-settings-surface__head">
+    <section className="ops-cleaning-settings-surface" aria-labelledby="ops-cleaning-inventory-title">
+      <div className="ops-cleaning-settings-surface__head">
         <div>
-          <OpsSurfaceTitle id="ops-cleaning-inventory-title" className="ops-cleaning-settings-surface__title">
+          <h2 id="ops-cleaning-inventory-title" className="ops-cleaning-settings-surface__title">
             Inventory cleaning tags
-          </OpsSurfaceTitle>
-          <OpsSurfaceDescription className="ops-cleaning-settings-surface__desc">
+          </h2>
+          <p className="ops-cleaning-settings-surface__desc">
             Tag each bookable unit so checkout-driven rules can match. Only controlled tags are stored.
-          </OpsSurfaceDescription>
+          </p>
         </div>
-      </OpsSurfaceHeader>
+      </div>
 
       {data?.untaggedValleyCount > 0 ? (
         <div data-testid="untagged-valley-banner">
@@ -215,6 +210,6 @@ export default function OpsCleaningInventoryTagsPanel({ canWrite }) {
           )}
         </div>
       ) : null}
-    </OpsSurface>
+    </section>
   );
 }

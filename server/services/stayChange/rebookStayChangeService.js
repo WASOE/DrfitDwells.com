@@ -17,8 +17,6 @@ const CabinType = require('../../models/CabinType');
 const Unit = require('../../models/Unit');
 const Payment = require('../../models/Payment');
 const AvailabilityBlock = require('../../models/AvailabilityBlock');
-const CabinNightClaim = require('../../models/CabinNightClaim');
-const UnitNightClaim = require('../../models/UnitNightClaim');
 const {
   claimCabinNights,
   releaseCabinNights,
@@ -40,7 +38,6 @@ const { openManualReviewItem } = require('../ops/ingestion/manualReviewService')
 const { computeQuoteFromEntity } = require('../bookingQuoteService');
 const { formatSofiaDateOnly, normalizeDateToSofiaDayStart } = require('../../utils/dateTime');
 const { assertStayChangeIdempotencyIndex } = require('./stayChangeIndexes');
-const { loadRebookCoverageEvidence } = require('./loadRebookCoverageEvidence');
 const {
   commercialProductKeyFromBooking,
   validateCommercialShape,
@@ -64,7 +61,6 @@ const {
   detectPromotionalSourceEconomics,
   PROMO_REASON
 } = require('./rebookPromoEligibility');
-const { assertRebookEnabled } = require('./rebookWriteGate');
 const KIND = REBOOK_KIND;
 const ELIGIBLE_STATUSES = Object.freeze(['pending', 'confirmed']);
 const MRI_CATEGORY = 'stay_change_rebook_reconciliation';
@@ -187,23 +183,7 @@ async function loadPaymentTrail(sourceBookingId) {
   return Payment.find({ reservationId: sourceBookingId }).lean();
 }
 
-async function saveOperationState(sc, expectedStatus) {
-  // Same-operation executors share an owner, but may not overwrite a newer phase.
-  sc.$where = { status: expectedStatus };
-  try {
-    await sc.save();
-  } catch (error) {
-    if (error.name === 'DocumentNotFoundError') {
-      throw err('OPERATION_ADVANCED', 'REBOOK advanced concurrently; retry the same operation', 409);
-    }
-    throw error;
-  } finally {
-    sc.$where = undefined;
-  }
-}
-
 async function markFailed(sc, { code, message, phase, retryable = false }) {
-  const expectedStatus = sc.status;
   sc.status = retryable ? 'pending' : 'failed';
   sc.failure = {
     code: code || null,
@@ -211,7 +191,7 @@ async function markFailed(sc, { code, message, phase, retryable = false }) {
     phase: phase || null,
     at: new Date()
   };
-  await saveOperationState(sc, expectedStatus);
+  await sc.save();
   return sc;
 }
 
@@ -240,15 +220,6 @@ function mapClaimFailure(e) {
 }
 
 async function markNeedsReconciliation(sc, { category, detail, phase }) {
-  const expectedStatus = sc.status;
-  sc.status = 'needs_reconciliation';
-  sc.reconciliation = {
-    category: category || null,
-    detail: detail || null,
-    mriId: null,
-    at: new Date()
-  };
-  await saveOperationState(sc, expectedStatus);
   let mriId = null;
   try {
     const mri = await openManualReviewItem({
@@ -274,10 +245,14 @@ async function markNeedsReconciliation(sc, { category, detail, phase }) {
   } catch {
     /* ignore MRI failure */
   }
-  if (mriId) {
-    sc.reconciliation.mriId = mriId;
-    await saveOperationState(sc, 'needs_reconciliation');
-  }
+  sc.status = 'needs_reconciliation';
+  sc.reconciliation = {
+    category: category || null,
+    detail: detail || null,
+    mriId,
+    at: new Date()
+  };
+  await sc.save();
   return sc;
 }
 
@@ -584,7 +559,7 @@ async function createReplacementBooking(sc, source) {
     const created = await Booking.create(doc);
     return { ok: true, booking: created, adopted: false };
   } catch (e) {
-    try {
+    if (e?.code === 11000) {
       const existing = await Booking.findById(sc.targetBookingId);
       if (
         existing &&
@@ -593,11 +568,7 @@ async function createReplacementBooking(sc, source) {
       ) {
         return { ok: true, booking: existing, adopted: true };
       }
-      if (existing || e?.code === 11000) {
-        return { ok: false, code: 'REPLACEMENT_AMBIGUOUS', error: e };
-      }
-    } catch (readError) {
-      return { ok: false, code: 'REPLACEMENT_AMBIGUOUS', error: readError };
+      return { ok: false, code: 'REPLACEMENT_PERSISTENCE_FAILED', error: e };
     }
     return { ok: false, code: 'REPLACEMENT_PERSISTENCE_FAILED', error: e };
   }
@@ -632,7 +603,6 @@ async function casSourceToRebooked(sc, sourceBooking) {
 
   const and = [
     { _id: sc.bookingId },
-    { rebookSourceOwnerId: sc._id },
     { status: { $in: ELIGIBLE_STATUSES } },
     { checkIn: sc.checkIn },
     { checkOut: sc.checkOut },
@@ -710,17 +680,6 @@ async function casSourceToRebooked(sc, sourceBooking) {
       }
     }
   );
-  if (!(result.matchedCount ?? result.n)) {
-    // Another executor of this operation may already have projected the source.
-    const projected = await Booking.exists({
-      _id: sc.bookingId,
-      rebookSourceOwnerId: sc._id,
-      status: 'cancelled',
-      'cancellationSettlement.outcome': 'rebooked_or_moved',
-      'cancellationSettlement.replacementBookingId': sc.targetBookingId
-    });
-    if (projected) return { matched: true, modified: false };
-  }
   return {
     matched: (result.matchedCount ?? result.n) > 0,
     modified: (result.modifiedCount ?? result.nModified) > 0
@@ -802,9 +761,6 @@ async function verifyCompletionInvariant(sc) {
   if (!source || source.status !== 'cancelled') {
     return { ok: false, reason: 'source_not_cancelled' };
   }
-  if (String(source.rebookSourceOwnerId) !== String(sc._id)) {
-    return { ok: false, reason: 'source_owner_mismatch' };
-  }
   if (source.cancellationSettlement?.outcome !== 'rebooked_or_moved') {
     return { ok: false, reason: 'source_outcome_mismatch' };
   }
@@ -861,7 +817,7 @@ async function advanceToCompleted(sc, ctx) {
   }
   sc.status = 'completed';
   sc.completedAt = new Date();
-  await saveOperationState(sc, 'committed');
+  await sc.save();
   await projectAuditOnce(sc, ctx);
   return sc;
 }
@@ -894,66 +850,10 @@ async function createPendingStayChange(doc) {
   }
 }
 
-async function assertSourceOperationOwnership(sc) {
-  const source = await Booking.findById(sc.bookingId).lean();
-  if (!source) throw err('SOURCE_OWNERSHIP_CONFLICT', 'REBOOK source is missing', 409);
-  if (source.rebookSourceOwnerId) {
-    if (String(source.rebookSourceOwnerId) !== String(sc._id)) {
-      throw err('SOURCE_OWNERSHIP_CONFLICT', 'Source belongs to another REBOOK operation', 409);
-    }
-    return;
-  }
-
-  // Historical operations predate the fence. Never adopt across another
-  // operation's durable target/claims, even when its status looks retryable.
-  const otherOperations = await StayChange.find({
-    kind: KIND, bookingId: sc.bookingId, _id: { $ne: sc._id }
-  }).select('_id targetBookingId status').lean();
-  for (const other of otherOperations) {
-    const [target, cabinClaims, unitClaims] = await Promise.all([
-      other.targetBookingId ? Booking.exists({ _id: other.targetBookingId }) : null,
-      CabinNightClaim.exists({ stayChangeId: other._id }),
-      UnitNightClaim.exists({ stayChangeId: other._id })
-    ]);
-    if (target || cabinClaims || unitClaims ||
-        ['inventory_secured', 'awaiting_payment', 'ready_to_commit', 'committed',
-          'settling', 'completed', 'needs_reconciliation'].includes(other.status)) {
-      throw err('SOURCE_OWNERSHIP_CONFLICT', 'Historical source operations require reconciliation', 409);
-    }
-  }
-  const terminal = source.cancellationSettlement?.outcome === 'rebooked_or_moved';
-  if ((sc.status === 'completed' && !terminal) || (terminal && source.status !== 'cancelled')) {
-    throw err('SOURCE_OWNERSHIP_CONFLICT', 'Historical source state requires reconciliation', 409);
-  }
-  if (terminal && String(source.cancellationSettlement?.replacementBookingId) !== String(sc.targetBookingId)) {
-    throw err('SOURCE_OWNERSHIP_CONFLICT', 'Source already consumed by another replacement', 409);
-  }
-  if (!terminal && (!ELIGIBLE_STATUSES.includes(source.status) || source.isTest || source.archivedAt)) {
-    throw err('SOURCE_OWNERSHIP_CONFLICT', 'Source is not eligible for ownership acquisition', 409);
-  }
-  const acquired = await Booking.updateOne({
-    _id: sc.bookingId,
-    rebookSourceOwnerId: null,
-    status: source.status,
-    isTest: { $ne: true },
-    archivedAt: null,
-    ...(terminal
-      ? { 'cancellationSettlement.replacementBookingId': sc.targetBookingId }
-      : { 'cancellationSettlement.outcome': { $ne: 'rebooked_or_moved' } })
-  }, { $set: { rebookSourceOwnerId: sc._id } });
-  if (!(acquired.matchedCount ?? acquired.n)) {
-    const current = await Booking.findById(sc.bookingId).select('rebookSourceOwnerId').lean();
-    if (String(current?.rebookSourceOwnerId) !== String(sc._id)) {
-      throw err('SOURCE_OWNERSHIP_CONFLICT', 'Another REBOOK acquired the source', 409);
-    }
-  }
-}
-
 /**
  * Resume forward from durable StayChange facts.
  */
 async function reconcileRebookStayChange(stayChangeId, ctx = {}) {
-  assertRebookEnabled();
   const sc = await StayChange.findById(stayChangeId);
   if (!sc) {
     throw createDomainError('validation', 'StayChange not found', { stayChangeId }, 404);
@@ -961,7 +861,6 @@ async function reconcileRebookStayChange(stayChangeId, ctx = {}) {
   if (sc.kind !== KIND) {
     throw createDomainError('validation', 'StayChange is not a rebook operation', { kind: sc.kind });
   }
-  await assertSourceOperationOwnership(sc);
   if (sc.status === 'completed') {
     return toResult(sc, { changed: false, resumed: true });
   }
@@ -989,7 +888,7 @@ async function reconcileRebookStayChange(stayChangeId, ctx = {}) {
       });
     }
     sc.status = 'pending';
-    await saveOperationState(sc, 'failed');
+    await sc.save();
   }
   if (
     sc.status === 'awaiting_payment' ||
@@ -1055,7 +954,7 @@ async function runForwardFromPending(sc, source, ctx) {
     }
     sc.status = 'inventory_secured';
     sc.failure = undefined;
-    await saveOperationState(sc, 'pending');
+    await sc.save();
   } catch (e) {
     if (e?.details?.code === 'HARD_CONFLICTS' || e?.details?.code === 'NEEDS_RECONCILIATION') {
       throw e;
@@ -1079,24 +978,34 @@ async function runForwardFromPending(sc, source, ctx) {
     });
     throw mapClaimFailure(e);
   }
-  return runForwardFromInventorySecured(sc, source, ctx);
+  return runForwardFromInventorySecured(sc, source, ctx, claimAttempt);
 }
 
-async function runForwardFromInventorySecured(sc, source, ctx) {
-  const own = await verifyTargetOwnership(sc);
-  if (!own.ok) {
-    await markNeedsReconciliation(sc, {
-      category: 'TARGET_OWNERSHIP_LOST', detail: 'Target claims incomplete before replacement', phase: 'replacement'
-    });
-    throw err('NEEDS_RECONCILIATION', 'Target ownership requires reconciliation', 409);
-  }
+async function runForwardFromInventorySecured(sc, source, ctx, claimAttempt = null) {
+  const attempt = claimAttempt || {
+    insertedClaimIdsThisAttempt: [],
+    insertedNightsThisAttempt: []
+  };
   const created = await createReplacementBooking(sc, source);
   if (!created.ok) {
-    // An insert may have committed without its acknowledgement, or another
-    // executor may be creating this same target. Never compensate these claims.
-    if (created.code === 'REPLACEMENT_AMBIGUOUS') {
+    const hasInserted =
+      normalizeInsertedClaimIds(attempt).length > 0 ||
+      (Array.isArray(attempt.insertedNightsThisAttempt) &&
+        attempt.insertedNightsThisAttempt.length > 0);
+    try {
+      if (hasInserted) {
+        await compensateInsertedTargetClaims(sc, attempt);
+        await markFailed(sc, {
+          code: 'REPLACEMENT_PERSISTENCE_FAILED',
+          message: created.error?.message || 'Booking create failed',
+          phase: 'replacement',
+          retryable: true
+        });
+      }
+      // No inserted-this-attempt claims: leave inventory_secured + prior claims intact.
+    } catch {
       await markNeedsReconciliation(sc, {
-        category: 'REPLACEMENT_PERSISTENCE_AMBIGUOUS',
+        category: 'REPLACEMENT_FAIL_COMPENSATE_FAIL',
         detail: created.error?.message || 'Booking create failed',
         phase: 'replacement'
       });
@@ -1109,7 +1018,7 @@ async function runForwardFromInventorySecured(sc, source, ctx) {
   }
 
   sc.status = 'committed';
-  await saveOperationState(sc, 'inventory_secured');
+  await sc.save();
   return runForwardFromCommitted(sc, source, ctx);
 }
 
@@ -1165,9 +1074,6 @@ async function resolveTargetEntity({ targetCabinId, targetCabinTypeId, targetUni
     if (cabin.archivedAt) {
       throw err('INVALID_TARGET', 'Target cabin is archived', 409);
     }
-    if (cabin.inventoryType === 'multi') {
-      throw err('INVALID_TARGET', 'Multi-unit accommodation requires a physical target unit', 409);
-    }
     return {
       shape: 'single',
       entity: cabin,
@@ -1179,7 +1085,7 @@ async function resolveTargetEntity({ targetCabinId, targetCabinTypeId, targetUni
   }
   if (targetCabinTypeId && targetUnitId) {
     const cabinType = await CabinType.findById(targetCabinTypeId);
-    if (!cabinType || cabinType.isActive === false || cabinType.archivedAt) {
+    if (!cabinType || cabinType.isActive === false) {
       throw err('INVALID_TARGET', 'Target cabin type not found or inactive', 409);
     }
     const unit = await Unit.findById(targetUnitId);
@@ -1236,7 +1142,6 @@ async function rebookReservation({
   waiveUpgradeCents = 0,
   ctx = {}
 }) {
-  assertRebookEnabled();
   requireRebookPermission(ctx);
   await assertStayChangeIdempotencyIndex();
 
@@ -1319,15 +1224,117 @@ async function rebookReservation({
     return reconcileRebookStayChange(existing._id, ctx);
   }
 
-  const sourceShape = await assertRebookSourceEligible(booking);
-  const { contractual, coverage, transferred } = await loadRebookMoney(booking);
+  if (booking.isTest) {
+    throw err('UNSUPPORTED_SOURCE', 'Test bookings cannot REBOOK', 409);
+  }
+  if (booking.archivedAt) {
+    throw err('UNSUPPORTED_SOURCE', 'Archived bookings cannot REBOOK', 409);
+  }
+  if (booking.locationBookingId) {
+    throw err('UNSUPPORTED_SOURCE', 'LocationBooking cannot REBOOK in v1', 409);
+  }
+  if (!ELIGIBLE_STATUSES.includes(booking.status)) {
+    throw err('UNSUPPORTED_SOURCE', 'Source status is not eligible for REBOOK', 409, {
+      status: booking.status
+    });
+  }
+  if (booking.cancellationSettlement?.outcome === 'rebooked_or_moved') {
+    throw err('UNSUPPORTED_SOURCE', 'Source already rebooked or moved', 409);
+  }
+
+  const promo = detectPromotionalSourceEconomics(booking);
+  if (promo.promotional) {
+    throw err(
+      'UNSUPPORTED_SOURCE',
+      'Source promotional or voucher pricing is not supported for REBOOK v1',
+      409,
+      {
+        reason: PROMO_REASON,
+        evidenceKeys: promo.evidenceKeys
+      }
+    );
+  }
+
+  const sourceShape = validateCommercialShape({
+    cabinId: booking.cabinId,
+    cabinTypeId: booking.cabinTypeId,
+    unitId: booking.unitId,
+    locationBookingId: booking.locationBookingId,
+    allowUnallocatedMulti: false
+  });
+  if (!sourceShape.ok) {
+    throw err('UNSUPPORTED_SOURCE', sourceShape.message, 409, { codeDetail: sourceShape.code });
+  }
+
+  const sourceOwns = await assertSourceOwnsClaims(booking);
+  if (!sourceOwns.ok) {
+    throw err('UNSUPPORTED_SOURCE', 'Source does not own expected inventory claims', 409, {
+      ownership: sourceOwns
+    });
+  }
 
   const target = await resolveTargetEntity({
     targetCabinId,
     targetCabinTypeId,
     targetUnitId
   });
-  const canonicalTargetQuoteCents = await quoteRebookTarget(booking, target);
+
+  const route = classifyStayChangeRoute({
+    source: {
+      cabinId: booking.cabinId,
+      cabinTypeId: booking.cabinTypeId,
+      unitId: booking.unitId
+    },
+    target: {
+      cabinId: target.cabinId,
+      cabinTypeId: target.cabinTypeId,
+      unitId: target.unitId
+    }
+  });
+  if (route === 'reallocate') {
+    throw err('SAME_COMMERCIAL_PRODUCT', 'Same cabinType unit move belongs to REALLOCATE', 409);
+  }
+  if (route === 'noop' || route === 'amend') {
+    throw err('SAME_COMMERCIAL_PRODUCT', 'Same commercial product is not REBOOK', 409);
+  }
+  if (route !== 'rebook') {
+    throw err('SAME_COMMERCIAL_PRODUCT', 'Request is not a cross-product REBOOK', 409, { route });
+  }
+
+  const trail = await loadPaymentTrail(booking._id);
+  const contractual = resolveSourceContractualTotalCents(booking);
+  if (!contractual.ok) {
+    throw err('PAYMENT_EVIDENCE_AMBIGUOUS', 'Invalid source contractual total', 409, {
+      coverageCode: contractual.code
+    });
+  }
+  const coverage = resolveRecognizedNetSettledCoverageCents(booking, trail);
+  if (!coverage.ok) {
+    throw err('PAYMENT_EVIDENCE_AMBIGUOUS', 'Recognized source coverage cannot be determined', 409, {
+      coverageCode: coverage.code,
+      detail: coverage.detail || null
+    });
+  }
+  const transferred = computeTransferredValueCents(contractual.cents, coverage.cents);
+  if (!transferred.ok) {
+    throw err('PAYMENT_EVIDENCE_AMBIGUOUS', 'transferredValueCents invalid', 409);
+  }
+
+  const quote = await computeQuoteFromEntity(
+    target.entity,
+    booking.checkIn,
+    booking.checkOut,
+    booking.adults,
+    booking.children || 0,
+    experienceKeysFromBooking(booking),
+    booking.transportMethod,
+    booking.romanticSetup,
+    null
+  );
+  const canonicalTargetQuoteCents = Math.round(Number(quote.totalPrice) * 100);
+  if (!Number.isInteger(canonicalTargetQuoteCents) || canonicalTargetQuoteCents < 0) {
+    throw err('INVALID_TARGET', 'Target quote could not be computed', 409);
+  }
 
   let settlementType;
   let waivedUpgradeCents = 0;
@@ -1478,142 +1485,7 @@ async function rebookReservation({
   return reconcileRebookStayChange(sc._id, ctx);
 }
 
-async function assertRebookSourceEligible(booking) {
-  if (booking.rebookSourceOwnerId) {
-    throw err('SOURCE_OWNERSHIP_CONFLICT', 'Source already belongs to a REBOOK operation; reconcile that operation', 409);
-  }
-  if (booking.isTest) {
-    throw err('UNSUPPORTED_SOURCE', 'Test bookings cannot REBOOK', 409);
-  }
-  if (booking.archivedAt) {
-    throw err('UNSUPPORTED_SOURCE', 'Archived bookings cannot REBOOK', 409);
-  }
-  if (booking.locationBookingId) {
-    throw err('UNSUPPORTED_SOURCE', 'LocationBooking cannot REBOOK in v1', 409);
-  }
-  if (!ELIGIBLE_STATUSES.includes(booking.status)) {
-    throw err('UNSUPPORTED_SOURCE', 'Source status is not eligible for REBOOK', 409, {
-      status: booking.status
-    });
-  }
-  if (booking.cancellationSettlement?.outcome === 'rebooked_or_moved') {
-    throw err('UNSUPPORTED_SOURCE', 'Source already rebooked or moved', 409);
-  }
-
-  const promo = detectPromotionalSourceEconomics(booking);
-  if (promo.promotional) {
-    throw err(
-      'UNSUPPORTED_SOURCE',
-      'Source promotional or voucher pricing is not supported for REBOOK v1',
-      409,
-      {
-        reason: PROMO_REASON,
-        evidenceKeys: promo.evidenceKeys
-      }
-    );
-  }
-
-  const sourceShape = validateCommercialShape({
-    cabinId: booking.cabinId,
-    cabinTypeId: booking.cabinTypeId,
-    unitId: booking.unitId,
-    locationBookingId: booking.locationBookingId,
-    allowUnallocatedMulti: false
-  });
-  if (!sourceShape.ok) {
-    throw err('UNSUPPORTED_SOURCE', sourceShape.message, 409, { codeDetail: sourceShape.code });
-  }
-
-  const sourceOwns = await assertSourceOwnsClaims(booking);
-  if (!sourceOwns.ok) {
-    throw err('UNSUPPORTED_SOURCE', 'Source does not own expected inventory claims', 409, {
-      ownership: sourceOwns
-    });
-  }
-  return sourceShape;
-}
-
-function assertRebookTargetCapacity(booking, target) {
-  const guests = Number(booking.adults) + Number(booking.children || 0);
-  const capacity = Number(target.entity.capacity);
-  const minGuests = Number(target.entity.minGuests || 1);
-  if (!Number.isInteger(guests) || guests < minGuests ||
-      !Number.isFinite(capacity) || guests > capacity) {
-    throw err('TARGET_CAPACITY', 'Destination cannot accommodate this reservation\'s guests', 409);
-  }
-}
-
-async function quoteRebookTarget(booking, target) {
-  assertRebookTargetCapacity(booking, target);
-  const route = classifyStayChangeRoute({
-    source: {
-      cabinId: booking.cabinId,
-      cabinTypeId: booking.cabinTypeId,
-      unitId: booking.unitId
-    },
-    target: {
-      cabinId: target.cabinId,
-      cabinTypeId: target.cabinTypeId,
-      unitId: target.unitId
-    }
-  });
-  if (route === 'reallocate') {
-    throw err('SAME_COMMERCIAL_PRODUCT', 'Same cabinType unit move belongs to REALLOCATE', 409);
-  }
-  if (route === 'noop' || route === 'amend') {
-    throw err('SAME_COMMERCIAL_PRODUCT', 'Same commercial product is not REBOOK', 409);
-  }
-  if (route !== 'rebook') {
-    throw err('SAME_COMMERCIAL_PRODUCT', 'Request is not a cross-product REBOOK', 409, { route });
-  }
-
-  const quote = await computeQuoteFromEntity(
-    target.entity,
-    booking.checkIn,
-    booking.checkOut,
-    booking.adults,
-    booking.children || 0,
-    experienceKeysFromBooking(booking),
-    booking.transportMethod,
-    booking.romanticSetup,
-    null
-  );
-  const canonicalTargetQuoteCents = Math.round(Number(quote.totalPrice) * 100);
-  if (!Number.isInteger(canonicalTargetQuoteCents) || canonicalTargetQuoteCents < 0) {
-    throw err('INVALID_TARGET', 'Target quote could not be computed', 409);
-  }
-  return canonicalTargetQuoteCents;
-}
-
-async function loadRebookMoney(booking) {
-  const trail = await loadPaymentTrail(booking._id);
-  const contractual = resolveSourceContractualTotalCents(booking);
-  if (!contractual.ok) {
-    throw err('PAYMENT_EVIDENCE_AMBIGUOUS', 'Invalid source contractual total', 409, {
-      coverageCode: contractual.code
-    });
-  }
-  const coverageEvidence = await loadRebookCoverageEvidence(booking, trail);
-  const coverage = resolveRecognizedNetSettledCoverageCents(booking, trail, coverageEvidence);
-  if (!coverage.ok) {
-    throw err('PAYMENT_EVIDENCE_AMBIGUOUS', 'Recognized source coverage cannot be determined', 409, {
-      coverageCode: coverage.code, detail: coverage.detail || null
-    });
-  }
-  const transferred = computeTransferredValueCents(contractual.cents, coverage.cents);
-  if (!transferred.ok) {
-    throw err('PAYMENT_EVIDENCE_AMBIGUOUS', 'transferredValueCents invalid', 409);
-  }
-  return { contractual, coverage, transferred };
-}
-
 module.exports = {
-  assertRebookSourceEligible,
-  assertRebookTargetCapacity,
-  loadRebookMoney,
-  resolveTargetEntity,
-  quoteRebookTarget,
-  evaluateExternalAndHardConflicts,
   rebookReservation,
   reconcileRebookStayChange,
   buildPayloadFingerprint,

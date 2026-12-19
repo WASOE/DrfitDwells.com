@@ -1,0 +1,186 @@
+{
+  "captured": [
+    {
+      "url": "http://127.0.0.1:3000/api/client-errors",
+      "headers": {
+        "accept": "*/*",
+        "content-type": "application/json",
+        "origin": "http://127.0.0.1:3000",
+        "referer": "http://127.0.0.1:3000/cabin/6a59f8a626f4caa5aadcf5b1/confirm?checkIn=2026-08-20&checkOut=2026-08-22&adults=2&children=0",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+        "sec-ch-ua": "\"Not:A-Brand\";v=\"99\", \"HeadlessChrome\";v=\"145\", \"Chromium\";v=\"145\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Linux\""
+      },
+      "postData": {
+        "eventType": "payment_element_slow",
+        "checkoutId": "c627d318-2a34-4bc5-bf49-4c21be71e4d0",
+        "stripeAmountCents": 17000,
+        "uaClass": "other",
+        "propertyKind": "cabin"
+      },
+      "hasCookieHeader": false
+    },
+    {
+      "url": "http://127.0.0.1:3000/api/client-errors",
+      "headers": {
+        "accept": "*/*",
+        "content-type": "application/json",
+        "origin": "http://127.0.0.1:3000",
+        "referer": "http://127.0.0.1:3000/cabin/6a59f8a626f4caa5aadcf5b1/confirm?checkIn=2026-08-20&checkOut=2026-08-22&adults=2&children=0",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+        "sec-ch-ua": "\"Not:A-Brand\";v=\"99\", \"HeadlessChrome\";v=\"145\", \"Chromium\";v=\"145\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Linux\""
+      },
+      "postData": {
+        "eventType": "payment_element_escalated",
+        "checkoutId": "c627d318-2a34-4bc5-bf49-4c21be71e4d0",
+        "stripeAmountCents": 17000,
+        "uaClass": "other",
+        "propertyKind": "cabin"
+      },
+      "hasCookieHeader": false
+    },
+    {
+      "url": "http://127.0.0.1:3000/api/client-errors",
+      "headers": {
+        "accept": "*/*",
+        "content-type": "application/json",
+        "origin": "http://127.0.0.1:3000",
+        "referer": "http://127.0.0.1:3000/cabin/6a59f8a626f4caa5aadcf5b1/confirm?checkIn=2026-08-20&checkOut=2026-08-22&adults=2&children=0",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+        "sec-ch-ua": "\"Not:A-Brand\";v=\"99\", \"HeadlessChrome\";v=\"145\", \"Chromium\";v=\"145\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Linux\""
+      },
+      "postData": {
+        "eventType": "payment_element_slow",
+        "checkoutId": "22e10efd-ad31-45f9-86f5-45159698c6ac",
+        "stripeAmountCents": 17000,
+        "uaClass": "other",
+        "propertyKind": "cabin"
+      },
+      "hasCookieHeader": false
+    },
+    {
+      "url": "http://127.0.0.1:3000/api/client-errors",
+      "headers": {
+        "accept": "*/*",
+        "content-type": "application/json",
+        "origin": "http://127.0.0.1:3000",
+        "referer": "http://127.0.0.1:3000/cabin/6a59f8a626f4caa5aadcf5b1/confirm?checkIn=2026-08-20&checkOut=2026-08-22&adults=2&children=0",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+        "sec-ch-ua": "\"Not:A-Brand\";v=\"99\", \"HeadlessChrome\";v=\"145\", \"Chromium\";v=\"145\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Linux\""
+      },
+      "postData": {
+        "eventType": "stripe_js_load_failed",
+        "checkoutId": "22e10efd-ad31-45f9-86f5-45159698c6ac",
+        "stripeAmountCents": 17000,
+        "uaClass": "other",
+        "propertyKind": "cabin"
+      },
+      "hasCookieHeader": false
+    },
+    {
+      "url": "http://127.0.0.1:3000/api/client-errors",
+      "headers": {
+        "sec-ch-ua-platform": "\"Linux\"",
+        "referer": "http://127.0.0.1:3000/cabin/6a59f8a626f4caa5aadcf5b1/confirm?checkIn=2026-08-20&checkOut=2026-08-22&adults=2&children=0",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+        "sec-ch-ua": "\"Not:A-Brand\";v=\"99\", \"HeadlessChrome\";v=\"145\", \"Chromium\";v=\"145\"",
+        "content-type": "application/json",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "postData": {
+        "eventType": "payment_element_load_error",
+        "checkoutId": "384122ea-19c5-4be0-bee1-a5f2466a60c8",
+        "stripeAmountCents": 17000,
+        "uaClass": "other",
+        "propertyKind": "cabin"
+      },
+      "hasCookieHeader": false
+    }
+  ],
+  "apiProof": {
+    "payment_element_slow": {
+      "firstStatus": 202,
+      "firstBody": {
+        "success": true
+      },
+      "secondStatus": 202,
+      "secondBody": {
+        "success": true,
+        "duplicate": true
+      },
+      "duplicate": true
+    },
+    "payment_element_escalated": {
+      "firstStatus": 202,
+      "firstBody": {
+        "success": true
+      },
+      "secondStatus": 202,
+      "secondBody": {
+        "success": true,
+        "duplicate": true
+      },
+      "duplicate": true
+    },
+    "stripe_js_load_failed": {
+      "firstStatus": 202,
+      "firstBody": {
+        "success": true
+      },
+      "secondStatus": 202,
+      "secondBody": {
+        "success": true,
+        "duplicate": true
+      },
+      "duplicate": true
+    },
+    "payment_element_load_error": {
+      "firstStatus": 202,
+      "firstBody": {
+        "success": true
+      },
+      "secondStatus": 202,
+      "secondBody": {
+        "success": true,
+        "duplicate": true
+      },
+      "duplicate": true
+    },
+    "piiRejected": {
+      "status": 400,
+      "body": {
+        "success": false,
+        "message": "Invalid client error payload"
+      }
+    }
+  },
+  "mongoCounts": [
+    {
+      "_id": "payment_element_load_error:c627d318-2a34-4bc5-bf49-4c21be71e4d0-payment_element_load_error",
+      "n": 1,
+      "eventType": "payment_element_load_error"
+    },
+    {
+      "_id": "payment_element_slow:c627d318-2a34-4bc5-bf49-4c21be71e4d0-payment_element_slow",
+      "n": 1,
+      "eventType": "payment_element_slow"
+    },
+    {
+      "_id": "payment_element_escalated:c627d318-2a34-4bc5-bf49-4c21be71e4d0-payment_element_escalated",
+      "n": 1,
+      "eventType": "payment_element_escalated"
+    },
+    {
+      "_id": "stripe_js_load_failed:c627d318-2a34-4bc5-bf49-4c21be71e4d0-stripe_js_load_failed",
+      "n": 1,
+      "eventType": "stripe_js_load_failed"
+    }
+  ]
+}

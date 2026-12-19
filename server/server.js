@@ -101,10 +101,49 @@ const {
 const { startApiProcess } = require('./bootstrap/startApiProcess');
 
 /**
- * Post-connect runtime starts only after Mongo and authority gates pass.
- * Keep INVENTORY-MUTATING workers behind this startup gate.
+ * Post-connect runtime started only after Mongo is up AND (when authoritative)
+ * the CabinNightClaim authority boot gate has passed. Includes the
+ * inventory-mutating in-process checkout-finalization worker.
  */
 function startPostConnectRuntime() {
+  const Review = require('./models/Review');
+  Review.syncIndexes().then(() => {
+    console.log('Review indexes synced');
+  }).catch((err) => {
+    if (err.message && err.message.includes('externalId')) {
+      console.warn('Review index sync warning:', err.message);
+    } else {
+      console.error('Review index sync error:', err);
+    }
+  });
+
+  // CleaningRecord: replace legacy unique(bookingId, cleaningDate) that blocked
+  // multiple external_hold rows (bookingId null) on the same day.
+  (async () => {
+    const CleaningRecord = require('./models/CleaningRecord');
+    try {
+      const indexes = await CleaningRecord.collection.indexes();
+      for (const idx of indexes) {
+        if (
+          idx.name === 'bookingId_1_cleaningDate_1' &&
+          idx.unique &&
+          !idx.partialFilterExpression
+        ) {
+          await CleaningRecord.collection.dropIndex(idx.name);
+          console.log('Dropped legacy CleaningRecord bookingId+cleaningDate unique index');
+        }
+      }
+    } catch (err) {
+      console.warn('CleaningRecord index prep warning:', err?.message || err);
+    }
+    try {
+      await CleaningRecord.syncIndexes();
+      console.log('CleaningRecord indexes synced');
+    } catch (err) {
+      console.error('CleaningRecord index sync error:', err);
+    }
+  })();
+
   // Automatic iCal sync scheduling (prod-safe, env-controlled).
   try {
     const { startIcalSyncSchedulerIfEnabled } = require('./services/ops/ingestion/icalSyncScheduler');
@@ -130,6 +169,17 @@ function startPostConnectRuntime() {
     console.error('[ops-push-worker] Startup failed:', e?.message || e);
   }
 
+  // Paid checkout finalization worker (Batch 5: finalize only; no email). Default OFF.
+  // INVENTORY-MUTATING: must not start before authoritative boot gate.
+  try {
+    const {
+      startCheckoutFinalizationWorkerIfEnabled
+    } = require('./services/checkout/checkoutFinalizationWorker');
+    startCheckoutFinalizationWorkerIfEnabled();
+  } catch (e) {
+    console.error('[checkout-finalization-worker] Startup failed:', e?.message || e);
+  }
+
   try {
     const { startSmtpHealthSchedulerIfEnabled } = require('./services/email/smtpHealthScheduler');
     startSmtpHealthSchedulerIfEnabled();
@@ -139,10 +189,35 @@ function startPostConnectRuntime() {
 }
 
 // --- Directories ---
-const { resolveUploadsDir } = require('./lib/resolveUploadsDir');
-const uploadsDir = resolveUploadsDir({
-  localDir: path.join(__dirname, '..', 'uploads')
-});
+// Releases must share one uploads directory that lives outside the release tree.
+// A missing local path becomes a symlink to that store. An empty directory is
+// created only when no shared store exists (local development).
+const uploadsDir = path.join(__dirname, '..', 'uploads');
+const sharedUploadsDir = process.env.UPLOADS_DIR || '/home/illoc/shared/driftdwells-uploads';
+
+function uploadsPathMissing(target) {
+  try {
+    fs.lstatSync(target);
+    return false;
+  } catch (error) {
+    if (error.code === 'ENOENT') return true;
+    throw error;
+  }
+}
+
+if (uploadsPathMissing(uploadsDir)) {
+  let linked = false;
+  try {
+    const sharedStat = fs.lstatSync(sharedUploadsDir);
+    if (sharedStat.isDirectory() && !sharedStat.isSymbolicLink()) {
+      fs.symlinkSync(sharedUploadsDir, uploadsDir);
+      linked = true;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (!linked) fs.mkdirSync(uploadsDir, { recursive: true });
+}
 const cabinsUploadsDir = path.join(uploadsDir, 'cabins');
 if (!fs.existsSync(cabinsUploadsDir)) fs.mkdirSync(cabinsUploadsDir, { recursive: true });
 
@@ -248,9 +323,6 @@ const staticOptions = {
       } else {
         res.setHeader('Cache-Control', 'public, max-age=604800');
       }
-      if (ext === '.avif') {
-        res.setHeader('Content-Type', 'image/avif');
-      }
     } catch {
       res.setHeader('Cache-Control', 'public, max-age=604800');
     }
@@ -330,16 +402,13 @@ app.use('*', (req, res) => {
 let server = null;
 
 function startHttpListener() {
-  const onListening = () => {
+  server = app.listen(PORT, () => {
     console.log(`Drift & Dwells Booking Server running on port ${PORT}`);
     console.log(`Health check: http://localhost:${PORT}/api/health`);
     // Precompute chat FAQ embeddings (non-blocking)
     const chatService = require('./services/chatService');
     chatService.warmEmbeddings().catch((err) => console.warn('[chat] Warm failed:', err?.message));
-  };
-  server = process.env.API_HOST
-    ? app.listen(PORT, process.env.API_HOST, onListening)
-    : app.listen(PORT, onListening);
+  });
   return server;
 }
 

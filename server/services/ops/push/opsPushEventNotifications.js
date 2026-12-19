@@ -156,13 +156,13 @@ async function notifyOpsPushBookingCreated({ bookingId, source = 'booking_create
   }
 }
 
-async function notifyOpsPushManualReservationCreated({ bookingId, throwOnFailure = false }) {
+async function notifyOpsPushManualReservationCreated({ bookingId }) {
   if (!bookingId || !mongoose.Types.ObjectId.isValid(String(bookingId))) {
     return;
   }
   try {
     const ctx = await loadBookingContext(bookingId);
-    return await safePush({
+    await safePush({
       role: 'admin',
       title: 'Manual reservation',
       body: buildBookingBody(ctx),
@@ -180,7 +180,6 @@ async function notifyOpsPushManualReservationCreated({ bookingId, throwOnFailure
         error: err?.message || String(err)
       })
     );
-    if (throwOnFailure) throw err;
   }
 }
 

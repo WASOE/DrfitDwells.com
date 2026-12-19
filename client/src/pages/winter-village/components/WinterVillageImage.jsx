@@ -37,6 +37,8 @@ export default function WinterVillageImage({
         className="wv-plate-img"
         style={{ objectPosition }}
         loading={priority ? 'eager' : 'lazy'}
+        // HTML attribute is lowercase; React 18 warns if camelCase is used here.
+        // eslint-disable-next-line react/no-unknown-property
         fetchpriority={priority ? 'high' : undefined}
         decoding="async"
       />

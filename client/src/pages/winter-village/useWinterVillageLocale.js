@@ -3,35 +3,37 @@ import { useLanguage } from '../../context/LanguageContext';
 import {
   WINTER_VILLAGE_ACCOMMODATIONS,
   WINTER_VILLAGE_CALCULATOR,
+  WINTER_VILLAGE_CHECKOUT_MODAL,
   WINTER_VILLAGE_CHRISTMAS_FEATURE,
   WINTER_VILLAGE_CLOSE,
   WINTER_VILLAGE_DATES,
-  WINTER_VILLAGE_DEPOSIT,
+  WINTER_VILLAGE_FACILITIES,
   WINTER_VILLAGE_FAQ,
   WINTER_VILLAGE_HERO,
   WINTER_VILLAGE_PARENT_FEATURE,
-  WINTER_VILLAGE_PREPARE,
-  WINTER_VILLAGE_PREVIEW_MODAL,
+  WINTER_VILLAGE_PAYMENT,
   WINTER_VILLAGE_PRODUCT_ORDER,
   WINTER_VILLAGE_PRODUCTS,
   WINTER_VILLAGE_SEO,
-  WINTER_VILLAGE_WAYS
+  WINTER_VILLAGE_WAYS,
+  WINTER_VILLAGE_WHY
 } from './winterVillageConfig';
 import {
   WINTER_VILLAGE_ACCOMMODATION_COPY_BG,
   WINTER_VILLAGE_CALCULATOR_BG,
+  WINTER_VILLAGE_CHECKOUT_MODAL_BG,
   WINTER_VILLAGE_CHRISTMAS_FEATURE_BG,
   WINTER_VILLAGE_CLOSE_BG,
   WINTER_VILLAGE_DATES_BG,
-  WINTER_VILLAGE_DEPOSIT_BG,
+  WINTER_VILLAGE_FACILITIES_BG,
   WINTER_VILLAGE_FAQ_BG,
   WINTER_VILLAGE_HERO_BG,
   WINTER_VILLAGE_PARENT_FEATURE_BG,
-  WINTER_VILLAGE_PREPARE_BG,
-  WINTER_VILLAGE_PREVIEW_MODAL_BG,
+  WINTER_VILLAGE_PAYMENT_BG,
   WINTER_VILLAGE_PRODUCT_COPY_BG,
   WINTER_VILLAGE_SEO_BG,
-  WINTER_VILLAGE_WAYS_BG
+  WINTER_VILLAGE_WAYS_BG,
+  WINTER_VILLAGE_WHY_BG
 } from './winterVillageCopy.bg';
 
 function localizeProduct(productId) {
@@ -75,18 +77,31 @@ function localizeDates() {
   };
 }
 
+function localizeFaq() {
+  return {
+    ...WINTER_VILLAGE_FAQ,
+    ...WINTER_VILLAGE_FAQ_BG,
+    items: WINTER_VILLAGE_FAQ.items.map((item) => {
+      const copy = WINTER_VILLAGE_FAQ_BG.items?.find?.((entry) => entry.id === item.id);
+      return copy ? { ...item, ...copy } : item;
+    })
+  };
+}
+
 function buildEnglishBundle() {
   return {
     language: 'en',
     seo: WINTER_VILLAGE_SEO,
     hero: WINTER_VILLAGE_HERO,
-    deposit: WINTER_VILLAGE_DEPOSIT,
-    previewModal: WINTER_VILLAGE_PREVIEW_MODAL,
+    payment: WINTER_VILLAGE_PAYMENT,
+    previewModal: WINTER_VILLAGE_CHECKOUT_MODAL,
     accommodations: WINTER_VILLAGE_ACCOMMODATIONS,
     products: WINTER_VILLAGE_PRODUCTS,
     productOrder: WINTER_VILLAGE_PRODUCT_ORDER,
     ways: WINTER_VILLAGE_WAYS,
-    prepare: WINTER_VILLAGE_PREPARE,
+    facilities: WINTER_VILLAGE_FACILITIES,
+    prepare: WINTER_VILLAGE_FACILITIES,
+    why: WINTER_VILLAGE_WHY,
     calculator: WINTER_VILLAGE_CALCULATOR,
     christmasFeature: WINTER_VILLAGE_CHRISTMAS_FEATURE,
     parentFeature: WINTER_VILLAGE_PARENT_FEATURE,
@@ -131,22 +146,33 @@ function buildBulgarianBundle() {
     language: 'bg',
     seo: WINTER_VILLAGE_SEO_BG,
     hero: WINTER_VILLAGE_HERO_BG,
-    deposit: {
-      ...WINTER_VILLAGE_DEPOSIT,
-      ...WINTER_VILLAGE_DEPOSIT_BG
+    payment: {
+      ...WINTER_VILLAGE_PAYMENT,
+      ...WINTER_VILLAGE_PAYMENT_BG
     },
-    previewModal: WINTER_VILLAGE_PREVIEW_MODAL_BG,
+    previewModal: {
+      ...WINTER_VILLAGE_CHECKOUT_MODAL,
+      ...WINTER_VILLAGE_CHECKOUT_MODAL_BG
+    },
     accommodations: localizeAccommodations(),
     products,
     productOrder: WINTER_VILLAGE_PRODUCT_ORDER,
     ways: WINTER_VILLAGE_WAYS_BG,
-    prepare: WINTER_VILLAGE_PREPARE_BG,
-    calculator: WINTER_VILLAGE_CALCULATOR_BG,
+    facilities: WINTER_VILLAGE_FACILITIES_BG,
+    prepare: WINTER_VILLAGE_FACILITIES_BG,
+    why: WINTER_VILLAGE_WHY_BG,
+    calculator: {
+      ...WINTER_VILLAGE_CALCULATOR,
+      ...WINTER_VILLAGE_CALCULATOR_BG
+    },
     christmasFeature: WINTER_VILLAGE_CHRISTMAS_FEATURE_BG,
     parentFeature: WINTER_VILLAGE_PARENT_FEATURE_BG,
-    close: WINTER_VILLAGE_CLOSE_BG,
+    close: {
+      ...WINTER_VILLAGE_CLOSE,
+      ...WINTER_VILLAGE_CLOSE_BG
+    },
     dates: localizeDates(),
-    faq: WINTER_VILLAGE_FAQ_BG,
+    faq: localizeFaq(),
     ui: {
       productsAria: 'Пакети на Зимното селище',
       accommodation: 'Настаняване',

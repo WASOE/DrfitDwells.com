@@ -1,0 +1,270 @@
+{
+  "startedAt": "2026-07-18T08:00:38.864Z",
+  "base": "http://127.0.0.1:3000",
+  "items": {
+    "1": {
+      "id": 1,
+      "title": "Script timeout/retry",
+      "ok": true,
+      "notes": [],
+      "hasTerminalTitle": 1,
+      "hasTryAgain": 1,
+      "hasWhatsapp": 1,
+      "hasCopy": 1,
+      "stripeRequestCount": 4,
+      "stripeFailedCount": 4,
+      "stripeAttemptTimestampsMs": [
+        767,
+        2060,
+        5064,
+        13069
+      ],
+      "stripeAttemptDeltasMs": [
+        1293,
+        3004,
+        8005
+      ],
+      "clientSecretBeforeRetry": "pi_3TuTB6ITK7w1tlgb1YZfGkqF_secret_UBs6TCvvjKXODvL2IgKsvS0Uq",
+      "paymentIntentIdBefore": "pi_3TuTB6ITK7w1tlgb1YZfGkqF",
+      "stripeIframeAfterRetry": 6,
+      "createPaymentIntentAfterRetry": 0,
+      "sameClientSecretRetained": true,
+      "backoffLooksCorrect": true
+    },
+    "2": {
+      "id": 2,
+      "title": "Elements onLoadError remount",
+      "ok": true,
+      "piCreateCount": 1,
+      "piCreateCountEnd": 1,
+      "sameSecret": true,
+      "hadRecoveryUi": true
+    },
+    "3": {
+      "id": 3,
+      "title": "Slow 9s / escalate 15s",
+      "ok": true,
+      "hasSlowAt9s": true,
+      "hasEscalateAt15s": true,
+      "hasTryAgain": true
+    },
+    "4": {
+      "id": 4,
+      "title": "Webview detect",
+      "ok": true,
+      "instagramNotice": true,
+      "safariNotice": false
+    },
+    "5": {
+      "id": 5,
+      "title": "Happy path unchanged",
+      "ok": true,
+      "recoveryUiCount": 0,
+      "stripeIframes": 6,
+      "payEnabled": true
+    },
+    "6": {
+      "id": 6,
+      "title": "Telemetry client-errors",
+      "bodies": [
+        {
+          "eventType": "payment_element_slow",
+          "checkoutId": "c627d318-2a34-4bc5-bf49-4c21be71e4d0",
+          "stripeAmountCents": 17000,
+          "uaClass": "other",
+          "propertyKind": "cabin"
+        },
+        {
+          "eventType": "payment_element_escalated",
+          "checkoutId": "c627d318-2a34-4bc5-bf49-4c21be71e4d0",
+          "stripeAmountCents": 17000,
+          "uaClass": "other",
+          "propertyKind": "cabin"
+        },
+        {
+          "eventType": "payment_element_slow",
+          "checkoutId": "22e10efd-ad31-45f9-86f5-45159698c6ac",
+          "stripeAmountCents": 17000,
+          "uaClass": "other",
+          "propertyKind": "cabin"
+        },
+        {
+          "eventType": "stripe_js_load_failed",
+          "checkoutId": "22e10efd-ad31-45f9-86f5-45159698c6ac",
+          "stripeAmountCents": 17000,
+          "uaClass": "other",
+          "propertyKind": "cabin"
+        },
+        {
+          "eventType": "payment_element_load_error",
+          "checkoutId": "384122ea-19c5-4be0-bee1-a5f2466a60c8",
+          "stripeAmountCents": 17000,
+          "uaClass": "other",
+          "propertyKind": "cabin"
+        }
+      ],
+      "cookieOnAny": false,
+      "onlyAllowlisted": true,
+      "noPiiKeys": true,
+      "eventTypesSeen": [
+        "payment_element_slow",
+        "payment_element_escalated",
+        "stripe_js_load_failed",
+        "payment_element_load_error"
+      ],
+      "requestCount": 5,
+      "apiProof": {
+        "payment_element_slow": {
+          "firstStatus": 202,
+          "firstBody": {
+            "success": true
+          },
+          "secondStatus": 202,
+          "secondBody": {
+            "success": true,
+            "duplicate": true
+          },
+          "duplicate": true
+        },
+        "payment_element_escalated": {
+          "firstStatus": 202,
+          "firstBody": {
+            "success": true
+          },
+          "secondStatus": 202,
+          "secondBody": {
+            "success": true,
+            "duplicate": true
+          },
+          "duplicate": true
+        },
+        "stripe_js_load_failed": {
+          "firstStatus": 202,
+          "firstBody": {
+            "success": true
+          },
+          "secondStatus": 202,
+          "secondBody": {
+            "success": true,
+            "duplicate": true
+          },
+          "duplicate": true
+        },
+        "payment_element_load_error": {
+          "firstStatus": 202,
+          "firstBody": {
+            "success": true
+          },
+          "secondStatus": 202,
+          "secondBody": {
+            "success": true,
+            "duplicate": true
+          },
+          "duplicate": true
+        },
+        "piiRejected": {
+          "status": 400,
+          "body": {
+            "success": false,
+            "message": "Invalid client error payload"
+          }
+        }
+      },
+      "mongoCounts": [
+        {
+          "_id": "payment_element_load_error:c627d318-2a34-4bc5-bf49-4c21be71e4d0-payment_element_load_error",
+          "n": 1,
+          "eventType": "payment_element_load_error"
+        },
+        {
+          "_id": "payment_element_slow:c627d318-2a34-4bc5-bf49-4c21be71e4d0-payment_element_slow",
+          "n": 1,
+          "eventType": "payment_element_slow"
+        },
+        {
+          "_id": "payment_element_escalated:c627d318-2a34-4bc5-bf49-4c21be71e4d0-payment_element_escalated",
+          "n": 1,
+          "eventType": "payment_element_escalated"
+        },
+        {
+          "_id": "stripe_js_load_failed:c627d318-2a34-4bc5-bf49-4c21be71e4d0-stripe_js_load_failed",
+          "n": 1,
+          "eventType": "stripe_js_load_failed"
+        }
+      ],
+      "allFourApiDeduped": true,
+      "piiRejectedOk": true,
+      "hasAllFourBrowserEvents": true,
+      "ok": true
+    },
+    "7": {
+      "id": 7,
+      "title": "OPS abandoned-checkouts",
+      "ok": true,
+      "createStatus": 200,
+      "createSuccess": true,
+      "checkoutId": "4f59a442-1961-4ae5-bd0b-d98747f83e3c",
+      "piId": "pi_3TuTE2ITK7w1tlgb2MTGcHD8",
+      "clientSecret": "pi_3TuTE2ITK7w1tlgb2MTGcHD8_secret_T2er90D0MQiD1hBCxh1UO50Xq",
+      "mongoStdout": "[{\"checkoutId\":\"4f59a442-1961-4ae5-bd0b-d98747f83e3c\",\"guestEmail\":\"ops.abandoned.proof@example.com\",\"status\":\"pi_active\",\"paymentStatus\":\"unpaid\",\"pi\":\"pi_3TuTE2ITK7w1tlgb2MTGcHD8\",\"amount\":17000},{\"checkoutId\":\"9025457b-3ee6-481a-b3b4-ae47bb30747f\",\"guestEmail\":\"ops.abandoned.proof@example.com\",\"status\":\"paid\",\"paymentStatus\":\"paid\",\"pi\":\"pi_3TuT80ITK7w1tlgb0F0uDpAW\",\"amount\":17000},{\"checkoutId\":\"37995028-0e8b-4538-99fe-fc7e2607870c\",\"guestEmail\":\"ops.abandoned.proof@example.com\",\"status\":\"paid\",\"paymentStatus\":\"paid\",\"pi\":\"pi_3Tu8Q6ITK7w1tlgb1VjPEQrd\",\"amount\":17000}]",
+      "mongoStderr": "",
+      "sessionWithEmail": {
+        "checkoutId": "4f59a442-1961-4ae5-bd0b-d98747f83e3c",
+        "guestEmail": "ops.abandoned.proof@example.com",
+        "status": "pi_active",
+        "paymentStatus": "unpaid",
+        "pi": "pi_3TuTE2ITK7w1tlgb2MTGcHD8",
+        "amount": 17000
+      },
+      "abandonedListStdout": "{\n  \"total\": 11,\n  \"hits\": [\n    {\n      \"checkoutId\": \"4f59a442-1961-4ae5-bd0b-d98747f83e3c\",\n      \"status\": \"pi_active\",\n      \"paymentStatus\": \"unpaid\",\n      \"guestEmail\": \"ops.abandoned.proof@example.com\",\n      \"stripeAmountCents\": 17000,\n      \"canonicalPaymentIntentId\": \"pi_3TuTE2ITK7w1tlgb2MTGcHD8\",\n      \"paymentIntentStatus\": \"requires_payment_method\",\n      \"entityType\": \"cabin\",\n      \"cabinId\": \"6a59f8a626f4caa5aadcf5b1\",\n      \"cabinTypeId\": null,\n      \"checkInISO\": \"2026-09-09T21:00:00.000Z\",\n      \"checkOutISO\": \"2026-09-11T21:00:00.000Z\",\n      \"createdAt\": \"2026-07-18T08:03:59.951Z\",\n      \"updatedAt\": \"2026-07-18T08:04:00.320Z\",\n      \"expiresAt\": \"2026-07-20T08:03:59.950Z\"\n    }\n  ]\n}",
+      "abandonedListStderr": "",
+      "abandonedHits": [
+        {
+          "checkoutId": "4f59a442-1961-4ae5-bd0b-d98747f83e3c",
+          "status": "pi_active",
+          "paymentStatus": "unpaid",
+          "guestEmail": "ops.abandoned.proof@example.com",
+          "stripeAmountCents": 17000,
+          "canonicalPaymentIntentId": "pi_3TuTE2ITK7w1tlgb2MTGcHD8",
+          "paymentIntentStatus": "requires_payment_method",
+          "entityType": "cabin",
+          "cabinId": "6a59f8a626f4caa5aadcf5b1",
+          "cabinTypeId": null,
+          "checkInISO": "2026-09-09T21:00:00.000Z",
+          "checkOutISO": "2026-09-11T21:00:00.000Z",
+          "createdAt": "2026-07-18T08:03:59.951Z",
+          "updatedAt": "2026-07-18T08:04:00.320Z",
+          "expiresAt": "2026-07-20T08:03:59.950Z"
+        }
+      ],
+      "appearedWithEmail": true,
+      "afterPaidStdout": "{\"remainingHits\":0}",
+      "remainingAfterPaid": 0
+    },
+    "8": {
+      "id": 8,
+      "title": "Valley parity",
+      "ok": true,
+      "dayButtons": 14,
+      "terminalVisible": true,
+      "hasTryAgain": true,
+      "hasWhatsapp": true,
+      "hasCopy": true,
+      "importsSharedShell": true,
+      "importsRecoveryNotice": true,
+      "partial": false,
+      "note": "Runtime recovery UI via shared shell (inventory/checkout APIs mocked; local Mongo has no Valley inventory)."
+    },
+    "9": {
+      "id": 9,
+      "title": "BG locale items 1+4",
+      "ok": true,
+      "bgWebviewTitle": true,
+      "bgTerminalTitle": true,
+      "bgTryAgain": true,
+      "bgWhatsapp": true,
+      "enFallbackTerminal": false
+    }
+  },
+  "finishedAt": "2026-07-18T08:07:10.266Z"
+}

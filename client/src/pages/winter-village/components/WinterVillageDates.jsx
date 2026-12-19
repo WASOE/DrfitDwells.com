@@ -39,7 +39,7 @@ export default function WinterVillageDates({ onSelectDate }) {
               <button
                 type="button"
                 className="wv-btn wv-btn--ghost wv-date-action"
-                onClick={() => onSelectDate(item.productId)}
+                onClick={() => onSelectDate(item.productId, item.id)}
               >
                 {item.selectLabel}
               </button>

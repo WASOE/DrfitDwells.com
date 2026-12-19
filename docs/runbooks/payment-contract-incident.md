@@ -54,12 +54,10 @@ Restart only the API process after the env file is saved. Then:
 ```bash
 node ops/driftdwells-production/payment-contract-monitor.mjs \
   --base-url http://127.0.0.1:5000 \
-  --timeout-ms 5000 \
-  --require-role "driftdwells-production-SHORTSHA" \
-  --require-role driftdwells-confirmation-worker
+  --timeout-ms 5000
 ```
 
-Replace `SHORTSHA` with the live API process name before trusting the result. The script default role `driftdwells` is not the production API name and must not be used for this check. `PROCESS_ROLE_MISSING`, `API_HEALTH_FAILED`, and `PAYMENT_CONTRACT_MISMATCH` are separate codes. Installation notes: `ops/driftdwells-production/PAYMENT_CONTRACT_MONITOR.md`. Do not install systemd units from the application change itself.
+Required role names are `driftdwells` and `driftdwells-confirmation-worker`. Extra workers are allowed. `PROCESS_ROLE_MISSING`, `API_HEALTH_FAILED`, and `PAYMENT_CONTRACT_MISMATCH` are separate codes. Installation notes: `ops/driftdwells-production/PAYMENT_CONTRACT_MONITOR.md`. Do not install systemd units from the application change itself.
 
 Place one low-value test booking only after steps 1–4 pass, on a normal checkout, and confirm finalize-intent is not `403 FINALIZE_INTENT_PERSIST_DISABLED`.
 
@@ -73,7 +71,7 @@ node server/scripts/reportUnfinalizedCheckoutPayments.js \
   --until=2026-10-27T23:59:59.000Z
 ```
 
-Classify rows as `succeeded`, `processing`, `requires_action`, `requires_payment_method`, `cancelled`, or `unknown`. Rows are checkout sessions or PaymentIntents in the window that lack a booking in `confirmed`, `in_house`, or `completed`. Treat the report as complete only when `complete` is true. A missing Stripe key, a failed Stripe list, or a safety cap sets `complete` to false and names the incomplete source. Do not treat a partial report as a finished reconciliation.
+Classify rows as `succeeded`, `processing`, `requires_action`, `requires_payment_method`, `cancelled`, or `unknown`. Rows are checkout sessions or PaymentIntents in the window that lack a booking in `confirmed`, `in_house`, or `completed`.
 
 `--execute` and other mutation flags exit 2 with `MUTATION_NOT_PERMITTED`. Turning on writes later requires a new explicit flag and a separately reviewed task. Use the JSON to decide guest follow-up outside this command. Do not paste guest emails or `client_secret` values into tickets; the report omits them.
 

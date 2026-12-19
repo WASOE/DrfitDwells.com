@@ -43,7 +43,6 @@ const {
   LEGAL_ACCEPTANCE_CANCELLATION_URL
 } = require('../config/legalAcceptance');
 const Stripe = require('stripe');
-const { STRIPE_API_VERSION } = require('../config/stripeApiVersion');
 
 const { validateId } = require('../middleware/validateId');
 const { sanitizeMetaClientContext } = require('../utils/sanitizeMetaClientContext');
@@ -74,13 +73,11 @@ const {
 const { isCheckoutSessionError } = require('../services/checkout/checkoutSessionErrors');
 const {
   shouldUseCheckoutSessionV2,
-  shouldUseCheckoutSessionV2ForPaymentPreparation,
   handleGetCheckoutSession,
   getCheckoutPaymentCapabilities,
   handleCreatePaymentIntentV2,
   handlePersistFinalizeIntent,
   formatPublicCheckoutSessionState,
-  resolvePublicSplitPaymentPreview,
   sendCheckoutSessionError,
   assertV2CheckoutSessionCanFinalize
 } = require('./checkoutSessionRouteAdapter');
@@ -175,7 +172,8 @@ function buildBookingPaymentIntentMetadata({
   redemptionId,
   giftVoucherId,
   reservationKey,
-  attribution
+  attribution,
+  winterVillage = null
 }) {
   return {
     entityType,
@@ -196,6 +194,14 @@ function buildBookingPaymentIntentMetadata({
     redemptionId: redemptionId || '',
     giftVoucherId: giftVoucherId || '',
     reservationKey: reservationKey || '',
+    ...(winterVillage?.productId
+      ? {
+          winterVillageProductId: String(winterVillage.productId),
+          winterVillageAccommodationId: String(winterVillage.accommodationId || ''),
+          winterVillageWellness: String(!!winterVillage.wellnessSelected),
+          winterVillageTotalCents: String(winterVillage.totalCents || amountCents)
+        }
+      : {}),
     ...(attribution?.referralCode ? { referralCode: attribution.referralCode } : {}),
     ...(attribution?.attributionSource ? { attrSource: attribution.attributionSource } : {}),
     ...(attribution?.utmSource ? { utmSource: attribution.utmSource } : {}),
@@ -523,7 +529,7 @@ function mapV2FinalizeErrorToStage(err) {
 
 const ACCEPTANCE_EMAIL_RETRY_DELAY_MS = 5000;
 
-let stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION }) : null;
+let stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 
 const validateTransportMethod = (value, transportOptions) => {
   if (!value || value === 'Not selected') return null;
@@ -561,9 +567,7 @@ function buildLegalAcceptanceConfirmationEmailPayload(booking) {
   const legalSubject = `Legal acceptance confirmation — booking ${String(booking._id)}`;
   const baseSite = (process.env.APP_URL || 'https://driftdwells.com').replace(/\/$/, '');
   const termsLink = `${baseSite}${LEGAL_ACCEPTANCE_TERMS_URL}`;
-  const cancellationLink = `${baseSite}${
-    acceptance.cancellationPolicyUrl || LEGAL_ACCEPTANCE_CANCELLATION_URL
-  }`;
+  const cancellationLink = `${baseSite}${LEGAL_ACCEPTANCE_CANCELLATION_URL}`;
   const legalAcceptedAtIso = acceptance.acceptedAt ? new Date(acceptance.acceptedAt).toISOString() : new Date().toISOString();
 
   return {
@@ -576,7 +580,6 @@ function buildLegalAcceptanceConfirmationEmailPayload(booking) {
         <li><strong>Booking ID:</strong> ${String(booking._id)}</li>
         <li><strong>Accepted at:</strong> ${legalAcceptedAtIso}</li>
         <li><strong>Terms version:</strong> ${acceptance.termsVersion || ''}</li>
-        <li><strong>Cancellation policy:</strong> ${acceptance.cancellationPolicyCode || 'normal-stay-standard'}@v${acceptance.cancellationPolicyVersion || 1}</li>
         <li><strong>Activity risk version:</strong> ${acceptance.activityRiskVersion || ''}</li>
       </ul>
       <p><strong>Accepted statements:</strong></p>
@@ -594,7 +597,6 @@ This email confirms legal acceptance captured for your booking.
 Booking ID: ${String(booking._id)}
 Accepted at: ${legalAcceptedAtIso}
 Terms version: ${acceptance.termsVersion || ''}
-Cancellation policy: ${acceptance.cancellationPolicyCode || 'normal-stay-standard'}@v${acceptance.cancellationPolicyVersion || 1}
 Activity risk version: ${acceptance.activityRiskVersion || ''}
 
 Accepted statements:
@@ -662,8 +664,6 @@ const bookingQuoteBodyValidators = [
   body('experienceKeys').optional().isArray().withMessage('experienceKeys must be an array'),
   body('promoCode').optional().isString().isLength({ max: 40 }).withMessage('promoCode is too long'),
   body('voucherCode').optional().isString().isLength({ max: 64 }).withMessage('voucherCode is too long'),
-  body('stayCreditCode').optional().isString().isLength({ max: 64 }).withMessage('stayCreditCode is too long'),
-  body('guestEmail').optional().isEmail().withMessage('guestEmail must be a valid email'),
   body('funnelSessionKey').optional().isString().isLength({ max: 120 }),
   body('funnelVisitorKey').optional().isString().isLength({ max: 120 })
 ];
@@ -747,7 +747,6 @@ router.post('/quote', bookingQuoteLimiter, bookingQuoteBodyValidators, async (re
 
     funnelOutcome = { kind: 'received', httpStatus: 200, result };
 
-    const splitPaymentPreview = await resolvePublicSplitPaymentPreview(result);
     const {
       subtotalPrice,
       discountAmount,
@@ -757,9 +756,7 @@ router.post('/quote', bookingQuoteLimiter, bookingQuoteBodyValidators, async (re
       remainingDueCents = Math.round(totalPrice * 100),
       fullVoucherCoverage = false,
       voucherPreviewError = null,
-      stayCreditAppliedCents = 0,
-      stayCreditCode = null,
-      stayCreditPreviewError = null
+      winterVillage = null
     } = result;
     return res.json({
       success: true,
@@ -771,11 +768,8 @@ router.post('/quote', bookingQuoteLimiter, bookingQuoteBodyValidators, async (re
         voucherAppliedCents,
         remainingDueCents,
         fullVoucherCoverage,
-        stayCreditAppliedCents,
-        stayCreditCode,
-        splitPaymentPreview,
         ...(voucherPreviewError ? { voucherMessage: voucherPreviewError } : {}),
-        ...(stayCreditPreviewError ? { stayCreditMessage: stayCreditPreviewError } : {})
+        ...(winterVillage ? { winterVillage } : {})
       }
     });
   } catch (err) {
@@ -836,65 +830,6 @@ router.get('/checkout-sessions/:checkoutId', async (req, res) => {
     return res.status(500).json({
       success: false,
       message: process.env.NODE_ENV === 'development' ? err.message : 'Checkout session lookup failed'
-    });
-  }
-});
-
-// PUT /api/bookings/checkout-sessions/:checkoutId/payment-choice — SP5 explicit full|split choice + consent
-router.put('/checkout-sessions/:checkoutId/payment-choice', paymentIntentLimiter, async (req, res) => {
-  try {
-    const checkoutId = normalizeCheckoutId(req.params.checkoutId);
-    if (!checkoutId || !isValidCheckoutId(checkoutId)) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_CHECKOUT_ID',
-        message: 'Invalid checkout session id'
-      });
-    }
-    const {
-      loadSessionOrThrow,
-      assertSessionUsable
-    } = require('../services/checkout/checkoutSessionService');
-    const {
-      setCheckoutPaymentChoice,
-      toCheckoutSessionError,
-      resolveExpectedChargeCents,
-      getPaymentChoice,
-      formatPublicSplitOffer
-    } = require('../services/splitPaymentChoiceService');
-
-    const session = await loadSessionOrThrow(checkoutId);
-    assertSessionUsable(session);
-    try {
-      await setCheckoutPaymentChoice({
-        session,
-        choice: req.body?.paymentChoice ?? req.body?.choice ?? 'full',
-        splitOfferSnapshotHash: req.body?.splitOfferSnapshotHash || null,
-        consent: req.body?.futureChargeConsent || null,
-        expectedSessionVersion: req.body?.expectedSessionVersion ?? req.body?.sessionVersion ?? null,
-        save: true
-      });
-    } catch (err) {
-      throw toCheckoutSessionError(err);
-    }
-    const refreshed = await loadSessionOrThrow(checkoutId);
-    return res.json({
-      success: true,
-      checkoutId,
-      paymentChoice: getPaymentChoice(refreshed),
-      chargeAmountCents: resolveExpectedChargeCents(refreshed),
-      fullCardObligationCents: Number(refreshed.stripeAmountCents) || 0,
-      sessionVersion: refreshed.sessionVersion,
-      splitPaymentOffer: formatPublicSplitOffer(refreshed)
-    });
-  } catch (err) {
-    if (isCheckoutSessionError(err)) {
-      return sendCheckoutSessionError(res, err);
-    }
-    console.error('Set payment choice error:', err);
-    return res.status(500).json({
-      success: false,
-      message: process.env.NODE_ENV === 'development' ? err.message : 'Payment choice update failed'
     });
   }
 });
@@ -1015,17 +950,7 @@ router.post('/create-payment-intent', paymentIntentLimiter, bookingQuoteBodyVali
       });
     }
 
-    const useV2PaymentPreparation =
-      await shouldUseCheckoutSessionV2ForPaymentPreparation(checkoutId);
-    if (!useV2PaymentPreparation) {
-      return res.status(503).json({
-        success: false,
-        code: 'CHECKOUT_SESSION_V2_REQUIRED',
-        message: 'Secure checkout payment preparation is temporarily unavailable.'
-      });
-    }
-
-    if (useV2PaymentPreparation) {
+    if (await shouldUseCheckoutSessionV2(checkoutId)) {
       try {
         const outcome = await handleCreatePaymentIntentV2(req, stripe);
         if (!outcome.ok) {
@@ -1183,7 +1108,8 @@ router.post('/create-payment-intent', paymentIntentLimiter, bookingQuoteBodyVali
           redemptionId,
           giftVoucherId,
           reservationKey,
-          attribution
+          attribution,
+          winterVillage: result.winterVillage
         })
       });
       if (replacedStalePaymentIntent) {
@@ -1242,7 +1168,7 @@ router.post('/create-payment-intent', paymentIntentLimiter, bookingQuoteBodyVali
     if (isGuestSafeVoucherFailureCode(err?.code)) {
       console.warn('[booking-voucher] create-payment-intent voucher validation failed', {
         internalCode: err.code,
-        checkoutId: normalizeCheckoutId(req.body?.checkoutId)
+        checkoutId
       });
       return res.status(400).json({ success: false, message: PUBLIC_VOUCHER_ERROR_MESSAGE });
     }
@@ -1633,23 +1559,56 @@ router.post('/', bookingCreateLimiter, [
     let totalPrice;
     let promoSnapshot;
     let appliedPromoCode;
+    let winterVillageQuote = null;
 
-    quote = await bookingQuoteService.computeQuoteFromEntity(
-      entity,
-      checkInDate,
-      checkOutDate,
-      parseInt(adults, 10),
-      parseInt(children, 10),
-      experienceKeys,
-      req.body.transportMethod,
-      req.body.romanticSetup,
-      req.body.promoCode
-    );
-    subtotalPrice = quote.subtotalPrice;
-    discountAmount = quote.discountAmount;
-    totalPrice = quote.totalPrice;
-    promoSnapshot = quote.promoSnapshot;
-    appliedPromoCode = quote.appliedPromoCode;
+    if (req.body.winterVillage && typeof req.body.winterVillage === 'object') {
+      const quoteResult = await bookingQuoteService.buildPublicBookingQuote({
+        ...req.body,
+        cabinId: cabinId || undefined,
+        cabinTypeId: cabinTypeId || undefined,
+        checkIn,
+        checkOut,
+        adults,
+        children,
+        experienceKeys
+      });
+      if (!quoteResult.ok) {
+        return res.status(quoteResult.status).json({
+          success: false,
+          message: quoteResult.message,
+          errors: quoteResult.errors
+        });
+      }
+      // Same authoritative public quote used for pricing — not rebuilt for PI checks.
+      quote = quoteResult;
+      subtotalPrice = quoteResult.subtotalPrice;
+      discountAmount = quoteResult.discountAmount;
+      totalPrice = quoteResult.totalPrice;
+      promoSnapshot = quoteResult.promoSnapshot;
+      appliedPromoCode = quoteResult.appliedPromoCode;
+      winterVillageQuote = quoteResult.winterVillage;
+      if (winterVillageQuote) {
+        adults = winterVillageQuote.adults;
+        children = winterVillageQuote.children;
+      }
+    } else {
+      quote = await bookingQuoteService.computeQuoteFromEntity(
+        entity,
+        checkInDate,
+        checkOutDate,
+        parseInt(adults, 10),
+        parseInt(children, 10),
+        experienceKeys,
+        req.body.transportMethod,
+        req.body.romanticSetup,
+        req.body.promoCode
+      );
+      subtotalPrice = quote.subtotalPrice;
+      discountAmount = quote.discountAmount;
+      totalPrice = quote.totalPrice;
+      promoSnapshot = quote.promoSnapshot;
+      appliedPromoCode = quote.appliedPromoCode;
+    }
 
     if (appliedPromoCode) {
       const pv = await promoService.resolvePromoDocument(appliedPromoCode);
@@ -2432,7 +2391,24 @@ router.post('/', bookingCreateLimiter, [
         extras: {
           romanticSetup: !!req.body.romanticSetup,
           customTripType: typeof req.body.customTripType === 'string' ? req.body.customTripType.trim().slice(0, 100) : '',
-          specialRequests: typeof req.body.specialRequests === 'string' ? req.body.specialRequests.trim().slice(0, 500) : ''
+          specialRequests: typeof req.body.specialRequests === 'string' ? req.body.specialRequests.trim().slice(0, 500) : '',
+          ...(winterVillageQuote
+            ? {
+                winterVillage: {
+                  productId: winterVillageQuote.productId,
+                  productName: winterVillageQuote.productName,
+                  accommodationId: winterVillageQuote.accommodationId,
+                  dateId: winterVillageQuote.dateId,
+                  adults: winterVillageQuote.adults,
+                  children4to12: winterVillageQuote.children4to12,
+                  under4: winterVillageQuote.under4,
+                  wellnessSelected: winterVillageQuote.wellnessSelected,
+                  wellnessIncluded: winterVillageQuote.wellnessIncluded,
+                  inclusions: winterVillageQuote.inclusions,
+                  totalCents: winterVillageQuote.totalCents
+                }
+              }
+            : {})
         }
       },
       status: initialStatus,
@@ -2441,16 +2417,13 @@ router.post('/', bookingCreateLimiter, [
       stripePaymentIntentId: stripePaymentVerified ? String(paymentIntentId).trim() : null,
       checkoutId: checkoutId || null,
       provenance: {
-        source: 'guest_portal',
+        source: winterVillageQuote ? 'winter_village' : 'guest_portal',
         intakeRevision: 1,
         createdByRoute: 'POST /api/bookings'
       },
       legalAcceptance: {
         termsVersion: legalAcceptance.termsVersion,
         activityRiskVersion: legalAcceptance.activityRiskVersion,
-        cancellationPolicyCode: legalAcceptance.cancellationPolicyCode,
-        cancellationPolicyVersion: legalAcceptance.cancellationPolicyVersion,
-        cancellationPolicyUrl: legalAcceptance.cancellationPolicyUrl,
         acceptedAt: new Date(),
         firstName: String(guestInfo.firstName || '').trim(),
         lastName: String(guestInfo.lastName || '').trim(),
@@ -3370,7 +3343,7 @@ module.exports.__setStripeClientForTesting = (client) => {
   stripe = client;
 };
 module.exports.__resetStripeClientForTesting = () => {
-  stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION }) : null;
+  stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 };
 module.exports.__setClaimBookingConfirmationSideEffectsForTesting = (fn) => {
   claimBookingConfirmationSideEffectsOnceImpl =
@@ -3379,3 +3352,4 @@ module.exports.__setClaimBookingConfirmationSideEffectsForTesting = (fn) => {
 module.exports.__resetClaimBookingConfirmationSideEffectsForTesting = () => {
   claimBookingConfirmationSideEffectsOnceImpl = claimBookingConfirmationSideEffectsOnce;
 };
+

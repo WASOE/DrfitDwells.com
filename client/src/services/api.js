@@ -95,11 +95,6 @@ export const bookingAPI = {
       `/bookings/checkout-sessions/${encodeURIComponent(String(checkoutId ?? '').trim())}/finalize-intent`,
       data
     ),
-  setPaymentChoice: (checkoutId, data) =>
-    api.put(
-      `/bookings/checkout-sessions/${encodeURIComponent(String(checkoutId ?? '').trim())}/payment-choice`,
-      data
-    ),
   getCheckoutSession: async (checkoutId) => {
     const id = String(checkoutId ?? '').trim();
     const res = await api.get(`/bookings/checkout-sessions/${encodeURIComponent(id)}`);
@@ -153,33 +148,6 @@ export const promoAdminAPI = {
   list: () => api.get('/admin/promo-codes'),
   create: (data) => api.post('/admin/promo-codes', data),
   update: (id, data) => api.patch(`/admin/promo-codes/${id}`, data)
-};
-
-/** RP2 RatePlan management API (ops UI). Uses admin JWT via interceptor. */
-export const ratePlanAdminAPI = {
-  list: (params = {}) => api.get('/admin/rate-plans', { params }),
-  create: (data) => api.post('/admin/rate-plans', data),
-  update: (id, data) => api.patch(`/admin/rate-plans/${id}`, data),
-  clone: (id) => api.post(`/admin/rate-plans/${id}/clone`, {}),
-  activate: (id, data) => api.post(`/admin/rate-plans/${id}/activate`, data),
-  retire: (id, data) => api.post(`/admin/rate-plans/${id}/retire`, data)
-};
-
-export const pricingOverridesAPI = {
-  calendar: (params) => api.get('/ops/pricing-overrides', { params }),
-  saveRange: (data) => api.put('/ops/pricing-overrides/range', data),
-  clearRange: (data) => api.delete('/ops/pricing-overrides/range', { data })
-};
-
-/** SP7 PaymentTermTemplate management API. */
-export const paymentTermAdminAPI = {
-  list: (params = {}) => api.get('/admin/payment-terms', { params }),
-  get: (id) => api.get(`/admin/payment-terms/${id}`),
-  create: (data) => api.post('/admin/payment-terms', data),
-  update: (id, data) => api.patch(`/admin/payment-terms/${id}`, data),
-  clone: (id) => api.post(`/admin/payment-terms/${id}/clone`, {}),
-  activate: (id, data = {}) => api.post(`/admin/payment-terms/${id}/activate`, data),
-  retire: (id, data = {}) => api.post(`/admin/payment-terms/${id}/retire`, data)
 };
 
 export const reviewAPI = {

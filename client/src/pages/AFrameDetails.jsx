@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import '../i18n/ns/booking';
 import { useSiteLanguage } from '../hooks/useSiteLanguage';
-import { cabinTypeAPI, availabilityAPI, unitAPI, bookingAPI } from '../services/api';
+import { cabinTypeAPI, availabilityAPI, unitAPI } from '../services/api';
 import { useBookingSearch } from '../context/BookingSearchContext';
 import { useBookingNavigation } from '../hooks/useBookingNavigation';
 import MosaicGallery from '../components/MosaicGallery';
@@ -11,7 +11,6 @@ import ReviewsSection from '../components/reviews/ReviewsSection';
 import MapArrival from '../components/MapArrival';
 import StickyBookingBar from '../components/StickyBookingBar';
 import { StayLodgingPriceBlock } from '../components/booking/StayLodgingPriceBlock';
-import { effectiveDisplayNightlyFromStayTotal } from '../utils/lodgingPrice';
 import Seo from '../components/Seo';
 import { daysBetweenDateOnly, parseDateOnlyLocal } from '../utils/dateOnly';
 import { trackFunnelEvent } from '../tracking/funnel';
@@ -22,8 +21,8 @@ import {
   buildStayLodgingJsonLd
 } from '../utils/staySeo';
 import { resolveStayAmenities, resolveStayHighlights } from '../utils/stayPageContent';
+import { calculateBaseLodgingPrice } from '../utils/lodgingPrice';
 import { isStayBookingHash, scrollToVisibleBookingAnchor } from '../utils/stayBookingHashScroll';
-import { resolvePublicPricingErrorMessage } from '../utils/searchCardStatus';
 import './CabinDetails.css';
 import '../components/gallery/lightbox.css';
 
@@ -36,31 +35,7 @@ const DEFAULT_EXPERIENCES = [
 
 const MULTI_UNIT_SLUG = 'a-frame';
 
-export function AFrameSplitPaymentPreviewNote({ preview, className = '' }) {
-  if (!preview || !Number.isInteger(preview.initialAmountCents) || preview.initialAmountCents < 1) {
-    return null;
-  }
-  const formatEuros = (cents) =>
-    `€${(Number(cents) / 100).toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
-    })}`;
-  const balance = Number.isInteger(preview.balanceAmountCents)
-    ? preview.balanceAmountCents
-    : null;
-  return (
-    <div className={`mt-2 text-xs leading-relaxed text-sage-dark ${className}`} data-testid="a-frame-split-payment-preview">
-      <p className="font-medium">Reserve with {formatEuros(preview.initialAmountCents)} today</p>
-      {balance != null && preview.balanceDueAtDateOnly ? (
-        <p className="text-gray-500">
-          Pay {formatEuros(balance)} on {preview.balanceDueAtDateOnly}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
+const AFrameDetails = ({ staySlug: staySlugProp }) => {
   const staySlug = staySlugProp || MULTI_UNIT_SLUG;
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -77,7 +52,6 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
   const [selectedExpKeys, setSelectedExpKeys] = useState(new Set());
   const [isMultiUnitEnabled, setIsMultiUnitEnabled] = useState(false);
   const [unitStats, setUnitStats] = useState(null); // { total, active }
-  const [splitPaymentPreview, setSplitPaymentPreview] = useState(null);
 
   // Search criteria
   const searchCriteria = useMemo(() => ({
@@ -207,66 +181,49 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
     }, 0);
   }, [experiences, selectedExpKeys, searchCriteria.adults, searchCriteria.children]);
 
-  // Client-side starting estimate only when the stay is incomplete.
-  // Complete dates+guests must use server availability totals (RatePlan-aligned).
-  const hasCompleteStaySearch = Boolean(
-    searchCriteria.checkIn &&
-      searchCriteria.checkOut &&
-      Number(searchCriteria.adults || 0) >= 1
-  );
+  // Pricing
+  const pricing = useMemo(() => {
+    if (!cabinType || !searchCriteria.checkIn || !searchCriteria.checkOut || !cabinType.pricePerNight) {
+      return null;
+    }
+    
+    try {
+      const checkIn = parseDateOnlyLocal(searchCriteria.checkIn);
+      const checkOut = parseDateOnlyLocal(searchCriteria.checkOut);
+      
+      if (!checkIn || !checkOut || isNaN(checkIn.getTime()) || isNaN(checkOut.getTime()) || checkOut <= checkIn) {
+        return null;
+      }
+      
+      const totalNights = daysBetweenDateOnly(checkIn, checkOut);
+      const totalPrice = calculateBaseLodgingPrice(
+        cabinType,
+        totalNights,
+        searchCriteria.adults || 0,
+        searchCriteria.children || 0
+      );
+      
+      return { totalNights, totalPrice };
+    } catch {
+      return null;
+    }
+  }, [cabinType, searchCriteria.checkIn, searchCriteria.checkOut, searchCriteria.adults, searchCriteria.children]);
 
-  const pricingError = availability?.cabinType?.pricingError || null;
-  const pricingErrorMessage = resolvePublicPricingErrorMessage(pricingError?.code);
-  const serverLodgingTotal =
-    availability?.cabinType?.totalPrice != null ? Number(availability.cabinType.totalPrice) : null;
-  const serverPricingMode = availability?.cabinType?.pricingMode || null;
-  const serverPricingSource = availability?.cabinType?.pricingSource || null;
-  const isExactStayPrice =
-    hasCompleteStaySearch && serverPricingMode === 'exact_stay' && serverLodgingTotal != null;
-  const isRatePlanPrice = serverPricingSource === 'rate_plan';
-
+  const serverLodgingTotal = availability?.cabinType?.totalPrice;
   const displayNights =
-    availability?.cabinType?.totalNights != null
-      ? availability.cabinType.totalNights
-      : hasCompleteStaySearch && searchCriteria.checkIn && searchCriteria.checkOut
-        ? (() => {
-            try {
-              const checkIn = parseDateOnlyLocal(searchCriteria.checkIn);
-              const checkOut = parseDateOnlyLocal(searchCriteria.checkOut);
-              if (!checkIn || !checkOut || checkOut <= checkIn) return null;
-              return daysBetweenDateOnly(checkIn, checkOut);
-            } catch {
-              return null;
-            }
-          })()
-        : null;
-
-  const ratePlanDisplayNightly =
-    isRatePlanPrice && serverLodgingTotal != null && displayNights != null
-      ? effectiveDisplayNightlyFromStayTotal(serverLodgingTotal, displayNights)
-      : null;
-
-  const displayLodgingNightly =
-    isExactStayPrice && !isRatePlanPrice && cabinType?.pricePerNight != null
-      ? Number(cabinType.pricePerNight)
-      : ratePlanDisplayNightly;
-
+    availability?.cabinType?.totalNights != null ? availability.cabinType.totalNights : pricing?.totalNights;
   const displayGrandTotal =
-    pricingError || serverLodgingTotal == null
-      ? null
-      : serverLodgingTotal + (experienceTotal || 0);
+    serverLodgingTotal != null
+      ? serverLodgingTotal + (experienceTotal || 0)
+      : pricing
+        ? pricing.totalPrice + (experienceTotal || 0)
+        : null;
 
   const lodgingSubtotalBeforePromo = availability?.cabinType?.lodgingSubtotalBeforePromo;
   const aFrameGrandBeforePromo =
     lodgingSubtotalBeforePromo != null && displayGrandTotal != null
       ? lodgingSubtotalBeforePromo + (experienceTotal || 0)
       : null;
-
-  const showStartingFromPrice =
-    !hasCompleteStaySearch && cabinType?.pricePerNight != null && !loading;
-  const showPricingLoading = hasCompleteStaySearch && loading;
-  const showPricingUnavailable =
-    hasCompleteStaySearch && !loading && (Boolean(pricingError) || serverLodgingTotal == null);
 
   useEffect(() => {
     setGuestPromoCode(searchCriteria.promoCode || '');
@@ -354,7 +311,6 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
         }
 
         let nextAvailability = null;
-        let nextSplitPaymentPreview = null;
         let availabilityError = null;
         if (searchCriteria.checkIn && searchCriteria.checkOut) {
           try {
@@ -377,31 +333,12 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
           }
         }
 
-        if (searchCriteria.checkIn && searchCriteria.checkOut) {
-          try {
-            const quoteResponse = await bookingAPI.quote({
-              cabinTypeId: type._id,
-              checkIn: searchCriteria.checkIn,
-              checkOut: searchCriteria.checkOut,
-              adults: searchCriteria.adults,
-              children: searchCriteria.children
-            });
-            if (quoteResponse.data?.success) {
-              nextSplitPaymentPreview =
-                quoteResponse.data.data?.splitPaymentPreview || null;
-            }
-          } catch {
-            nextSplitPaymentPreview = null;
-          }
-        }
-
         if (cancelled) return;
 
         setCabinType(type);
         setIsMultiUnitEnabled(true);
         setUnitStats(nextUnitStats);
         setAvailability(nextAvailability);
-        setSplitPaymentPreview(nextSplitPaymentPreview);
         if (availabilityError) setError(availabilityError);
       } catch (err) {
         if (cancelled) return;
@@ -511,8 +448,11 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
       name: cabinType?.name || 'A-Frame',
       description: cabinType?.description || '',
       location: cabinType?.location || '',
+      pricePerNight: cabinType?.pricePerNight,
       images: cabinType?.images,
       imageUrl: cabinType?.imageUrl,
+      averageRating: cabinType?.averageRating,
+      reviewsCount: cabinType?.reviewsCount,
       slug: staySlug,
       language: siteLanguage
     });
@@ -526,7 +466,6 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
 
   // Early returns
   if (loading) {
-    if (loadingFallback) return loadingFallback;
     return (
       <div className="min-h-screen bg-white">
         <div className="cabin-container py-20">
@@ -684,16 +623,8 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-6">
             <div>
               <span className="text-[10px] uppercase tracking-[0.2em] text-gray-500 font-medium">Price</span>
-              {showPricingLoading ? (
-                <p className="text-sm text-gray-500 mt-1" data-testid="aframe-pricing-loading">
-                  {t('details.updatingPrice', { defaultValue: 'Updating price…' })}
-                </p>
-              ) : showPricingUnavailable ? (
-                <p className="text-sm text-stone-600 mt-1 max-w-xs" data-testid="aframe-pricing-unavailable">
-                  {pricingErrorMessage}
-                </p>
-              ) : displayGrandTotal != null ? (
-                <div className="mt-0.5" data-pricing-mode={serverPricingMode || ''} data-pricing-source={serverPricingSource || ''}>
+              {displayGrandTotal != null ? (
+                <div className="mt-0.5">
                   <StayLodgingPriceBlock
                     wrapperClassName="text-left"
                     originalAmount={aFrameGrandBeforePromo}
@@ -716,20 +647,15 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
                       displayNights != null ? (
                         <p className="text-sm text-gray-500 mt-0.5">
                           {t('modal.nights', { count: displayNights })}
-                          {displayLodgingNightly != null
-                            ? ` · ${t('search.pricePerNight', { price: Number(displayLodgingNightly).toLocaleString() })}`
-                            : ''}
+                          {cabinType?.pricePerNight &&
+                            ` · ${t('search.pricePerNight', { price: cabinType.pricePerNight.toLocaleString() })}`}
                         </p>
                       ) : null
                     }
                   />
                 </div>
-              ) : showStartingFromPrice ? (
-                <p
-                  className="text-xl md:text-2xl font-semibold text-gray-900 tabular-nums mt-0.5"
-                  data-pricing-mode="starting"
-                  data-testid="aframe-starting-price"
-                >
+              ) : cabinType?.pricePerNight ? (
+                <p className="text-xl md:text-2xl font-semibold text-gray-900 tabular-nums mt-0.5">
                   {t('search.priceFromPerNight', { price: cabinType.pricePerNight.toLocaleString() })}
                 </p>
               ) : (
@@ -737,7 +663,6 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
                   {t('details.selectDatesForPricing')}
                 </p>
               )}
-              <AFrameSplitPaymentPreviewNote preview={splitPaymentPreview} />
             </div>
           </div>
           <div className="flex-shrink-0">
@@ -829,48 +754,34 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
           aria-label="Reservation"
         >
           <div className="booking-card-compact rounded-2xl border border-gray-200/80 shadow-sm bg-white p-5">
-            {hasCompleteStaySearch ? (
+            {pricing ? (
               <>
                 <div className="mb-4">
-                  {showPricingLoading ? (
-                    <p className="text-sm text-gray-500" data-testid="aframe-pricing-loading-desktop">
-                      {t('details.updatingPrice', { defaultValue: 'Updating price…' })}
-                    </p>
-                  ) : showPricingUnavailable ? (
-                    <p className="text-sm text-stone-600" data-testid="aframe-pricing-unavailable-desktop">
-                      {pricingErrorMessage}
-                    </p>
-                  ) : displayGrandTotal != null ? (
-                    <>
-                      <StayLodgingPriceBlock
-                        originalAmount={aFrameGrandBeforePromo}
-                        finalAmount={displayGrandTotal}
-                        showPromoMicrocopy={
-                          !!availability?.promo?.applied && !availability?.promo?.invalidReason
-                        }
-                        promoMicrocopyText={availability?.promo?.label || undefined}
-                        invalidReason={
-                          searchCriteria.promoCode && availability?.promo?.invalidReason
-                            ? availability.promo.invalidReason
-                            : null
-                        }
-                        priceClassName="text-2xl font-semibold text-gray-900"
-                        strikeClassName="font-serif text-lg text-gray-400 line-through decoration-gray-400/70 tabular-nums"
-                        priceSuffix={
-                          <span className="text-base font-normal text-gray-500 ml-1">{t('details.priceTotalSuffix')}</span>
-                        }
-                        footnote={
-                          <p className="text-sm text-gray-500 mt-0.5">
-                            {t('modal.nights', { count: displayNights })}
-                            {displayLodgingNightly != null
-                              ? ` · ${t('search.pricePerNight', { price: Number(displayLodgingNightly).toLocaleString() })}`
-                              : ''}
-                          </p>
-                        }
-                      />
-                      <AFrameSplitPaymentPreviewNote preview={splitPaymentPreview} />
-                    </>
-                  ) : null}
+                  <StayLodgingPriceBlock
+                    originalAmount={aFrameGrandBeforePromo}
+                    finalAmount={displayGrandTotal}
+                    showPromoMicrocopy={
+                      !!availability?.promo?.applied && !availability?.promo?.invalidReason
+                    }
+                    promoMicrocopyText={availability?.promo?.label || undefined}
+                    invalidReason={
+                      searchCriteria.promoCode && availability?.promo?.invalidReason
+                        ? availability.promo.invalidReason
+                        : null
+                    }
+                    priceClassName="text-2xl font-semibold text-gray-900"
+                    strikeClassName="font-serif text-lg text-gray-400 line-through decoration-gray-400/70 tabular-nums"
+                    priceSuffix={
+                      <span className="text-base font-normal text-gray-500 ml-1">{t('details.priceTotalSuffix')}</span>
+                    }
+                    footnote={
+                      <p className="text-sm text-gray-500 mt-0.5">
+                        {t('modal.nights', { count: displayNights })}
+                        {cabinType?.pricePerNight &&
+                          ` · ${t('search.pricePerNight', { price: cabinType.pricePerNight.toLocaleString() })}`}
+                      </p>
+                    }
+                  />
                 </div>
 
                 <div className="space-y-2 text-sm border-t border-gray-100 pt-4">
@@ -975,17 +886,6 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
               </>
             ) : (
               <>
-                {showStartingFromPrice ? (
-                  <p
-                    className="text-2xl font-semibold text-gray-900 tabular-nums mb-2"
-                    data-pricing-mode="starting"
-                    data-testid="aframe-starting-price-desktop"
-                  >
-                    {t('search.priceFromPerNight', {
-                      price: cabinType.pricePerNight.toLocaleString()
-                    })}
-                  </p>
-                ) : null}
                 <p className="text-sm text-gray-500 mb-4">
                   {t('details.addDatesSeePrice')}
                 </p>
@@ -1005,31 +905,20 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
       <StickyBookingBar
         className="lg:hidden"
         label={
-          showPricingLoading
-            ? t('details.updatingPrice', { defaultValue: 'Updating price…' })
-            : showPricingUnavailable
-              ? t('search.pricingUnavailable', {
-                  defaultValue:
-                    'Price unavailable for these dates. Try different dates or contact us.'
-                })
-              : displayGrandTotal != null
-                ? t('details.stickyGrandTotal', { amount: displayGrandTotal.toLocaleString() })
-                : showStartingFromPrice
-                  ? t('search.priceFromPerNight', { price: cabinType.pricePerNight.toLocaleString() })
-                  : t('details.selectDatesForPricing')
+          displayGrandTotal != null
+            ? t('details.stickyGrandTotal', { amount: displayGrandTotal.toLocaleString() })
+            : cabinType?.pricePerNight
+              ? t('search.priceFromPerNight', { price: cabinType.pricePerNight.toLocaleString() })
+              : t('details.selectDatesForPricing')
         }
         subLabel={
-          displayGrandTotal != null && displayNights != null
+          displayNights != null
             ? `${t('modal.nights', { count: displayNights })}${
-                displayLodgingNightly != null
-                  ? ` · ${t('search.pricePerNight', { price: Number(displayLodgingNightly).toLocaleString() })}`
+                cabinType?.pricePerNight
+                  ? ` · ${t('search.pricePerNight', { price: cabinType.pricePerNight.toLocaleString() })}`
                   : ''
               }`
-            : showStartingFromPrice
-              ? t('search.startingPriceHint', {
-                  defaultValue: 'Starting price — select dates for an exact stay total'
-                })
-              : null
+            : null
         }
         buttonLabel={
           searchCriteria.checkIn && searchCriteria.checkOut
@@ -1089,3 +978,4 @@ const AFrameDetails = ({ staySlug: staySlugProp, loadingFallback }) => {
 };
 
 export default AFrameDetails;
+

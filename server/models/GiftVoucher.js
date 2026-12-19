@@ -222,7 +222,7 @@ const giftVoucherSchema = new mongoose.Schema(
     scheduledDeliveryClaimExpiresAt: { type: Date, default: null },
     sentAt: { type: Date, default: null },
     expiresAt: { type: Date, default: null, index: true },
-    purchaseRequestId: { type: String, trim: true, default: null },
+    purchaseRequestId: { type: String, trim: true, default: null, index: true },
     purchaseFingerprint: { type: String, trim: true, default: null, index: true },
     termsAcceptedAt: { type: Date, default: null },
     termsVersion: { type: String, trim: true, default: null },
@@ -245,8 +245,6 @@ const giftVoucherSchema = new mongoose.Schema(
     },
     issuedByActorId: { type: String, trim: true, default: null },
     compensationNote: { type: String, trim: true, maxlength: 500, default: null },
-    manualIssuanceKey: { type: String, trim: true, default: null, immutable: true },
-    manualIssuanceFingerprint: { type: String, default: null, immutable: true },
     /**
      * B8F2B1A: amount-bound monetary ledger ops (protocol v1).
      * Authoritative for exactly-once debit/restore; not ID-only sets.
@@ -299,15 +297,6 @@ giftVoucherSchema.index(
   }
 );
 giftVoucherSchema.index({ status: 1, createdAt: -1 });
-const MANUAL_ISSUANCE_INDEX = {
-  keys: { manualIssuanceKey: 1 },
-  options: {
-    unique: true,
-    name: 'gift_voucher_manual_issuance_unique',
-    partialFilterExpression: { manualIssuanceKey: { $type: 'string' } }
-  }
-};
-giftVoucherSchema.index(MANUAL_ISSUANCE_INDEX.keys, MANUAL_ISSUANCE_INDEX.options);
 giftVoucherSchema.index({ 'attribution.referralCode': 1 });
 giftVoucherSchema.index({ issuanceSource: 1, createdAt: -1 });
 giftVoucherSchema.index(
@@ -327,14 +316,6 @@ giftVoucherSchema.index(
   }
 );
 giftVoucherSchema.index(
-  { purchaseRequestId: 1 },
-  {
-    unique: true,
-    name: 'gift_voucher_purchase_request_unique',
-    partialFilterExpression: { purchaseRequestId: { $type: 'string' } }
-  }
-);
-giftVoucherSchema.index(
   { deliveryOption: 1, status: 1, sentAt: 1, deliveryDate: 1 },
   {
     partialFilterExpression: {
@@ -345,7 +326,6 @@ giftVoucherSchema.index(
 );
 
 module.exports = mongoose.model('GiftVoucher', giftVoucherSchema);
-module.exports.MANUAL_ISSUANCE_INDEX = MANUAL_ISSUANCE_INDEX;
 module.exports.GIFT_VOUCHER_STATUSES = VOUCHER_STATUSES;
 module.exports.GIFT_VOUCHER_DELIVERY_MODES = DELIVERY_MODES;
 module.exports.GIFT_VOUCHER_DELIVERY_OPTIONS = DELIVERY_OPTIONS;

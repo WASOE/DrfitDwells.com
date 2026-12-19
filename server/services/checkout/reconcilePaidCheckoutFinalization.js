@@ -12,7 +12,6 @@
  */
 
 const Stripe = require('stripe');
-const { STRIPE_API_VERSION } = require('../../config/stripeApiVersion');
 const featureFlags = require('../../utils/featureFlags');
 const CheckoutSession = require('../../models/CheckoutSession');
 const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
@@ -37,7 +36,6 @@ const { createDefaultDependencies } = require('./executeBookingFinalizeWork');
 const { runCheckoutFinalizeSideEffects } = require('./checkoutFinalizeSideEffects');
 const {
   recordPaidBookingResolutionIssueSafe,
-  resolvePaidBookingResolutionIssueSafe,
   PAID_BOOKING_FINALIZATION_STAGES,
   safeErrorSummary
 } = require('../payments/paidBookingFinalizationObservability');
@@ -47,7 +45,6 @@ const { FINALIZE_STATUS } = require('./checkoutFinalizeService');
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const RESULT_HISTORY_MAX = 50;
-const PAYMENT_RECORD_CONVERGENCE_GRACE_MS = 30_000;
 
 const RECONCILE_CLASSIFICATIONS = Object.freeze({
   SESSION_NOT_MARKED_PAID: 'SESSION_NOT_MARKED_PAID',
@@ -62,16 +59,12 @@ const RECONCILE_CLASSIFICATIONS = Object.freeze({
   SUPERSEDED_OR_NONCANONICAL_PI: 'SUPERSEDED_OR_NONCANONICAL_PI',
   VERIFICATION_MISMATCH: 'VERIFICATION_MISMATCH',
   PAYMENT_RECORD_MISSING_OR_NOT_PAID: 'PAYMENT_RECORD_MISSING_OR_NOT_PAID',
-  PAYMENT_RECORD_CONVERGENCE_PENDING: 'PAYMENT_RECORD_CONVERGENCE_PENDING',
-  TERMINAL_UNPAID_PAYMENT: 'TERMINAL_UNPAID_PAYMENT',
-  UNMAPPED_SUCCESSFUL_PAYMENT: 'UNMAPPED_SUCCESSFUL_PAYMENT',
   PERMANENT_FINALIZATION_FAILURE: 'PERMANENT_FINALIZATION_FAILURE',
   RETRYABLE_FINALIZATION_FAILURE: 'RETRYABLE_FINALIZATION_FAILURE',
   CONFIRMATION_PENDING_OR_FAILED: 'CONFIRMATION_PENDING_OR_FAILED',
   CONFIRMATION_AMBIGUOUS: 'CONFIRMATION_AMBIGUOUS',
   GIFT_VOUCHER_OR_LOCATION_EXCLUSION: 'GIFT_VOUCHER_OR_LOCATION_EXCLUSION',
-  ALREADY_FULLY_CONSISTENT: 'ALREADY_FULLY_CONSISTENT',
-  FINALIZED_PAYMENT_REFUNDED: 'FINALIZED_PAYMENT_REFUNDED'
+  ALREADY_FULLY_CONSISTENT: 'ALREADY_FULLY_CONSISTENT'
 });
 
 const UNSAFE_MISMATCH_CODES = new Set([
@@ -93,34 +86,6 @@ function isReconcileEnqueueEnabled() {
 
 function normalizeNow(now) {
   return now instanceof Date ? now : new Date(now);
-}
-
-function isWithinPaymentRecordConvergenceWindow(value, at) {
-  if (!value) return false;
-  const timestamp = value instanceof Date ? value.getTime() : new Date(value).getTime();
-  const age = at.getTime() - timestamp;
-  return Number.isFinite(timestamp) && age >= 0 && age <= PAYMENT_RECORD_CONVERGENCE_GRACE_MS;
-}
-
-function hasRecentPaymentSuccessEvidence({ session, job, paymentIntentId, now }) {
-  if (job?.status === 'failed_permanent') return false;
-
-  if (
-    session?.paymentStatus === 'paid' &&
-    isWithinPaymentRecordConvergenceWindow(session.paymentSucceededAt, now)
-  ) {
-    return true;
-  }
-
-  const jobMatchesIntent =
-    job &&
-    (!job.paymentIntentId ||
-      String(job.paymentIntentId) === String(paymentIntentId || ''));
-  return Boolean(
-    jobMatchesIntent &&
-      ACTIVE_JOB_STATUSES.has(job.status) &&
-      isWithinPaymentRecordConvergenceWindow(job.createdAt, now)
-  );
 }
 
 function clampLimit(limit) {
@@ -151,54 +116,13 @@ function buildSyntheticSucceededEvent(pi, stripeEventId = null) {
 function getStripeClient(stripeOverride = null) {
   if (stripeOverride) return stripeOverride;
   if (!process.env.STRIPE_SECRET_KEY) return null;
-  return new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
+  return new Stripe(process.env.STRIPE_SECRET_KEY);
 }
 
 async function retrievePaymentIntent(stripe, paymentIntentId) {
   const piId = String(paymentIntentId || '').trim();
   if (!stripe?.paymentIntents?.retrieve || !piId) return null;
-  return stripe.paymentIntents.retrieve(piId, { expand: ['latest_charge'] });
-}
-
-function isVerifiedPostFinalizationRefund({ session, booking, job, payment, pi, confirmation }) {
-  const charge = pi?.latest_charge;
-  const bookingId = booking?._id ? String(booking._id) : '';
-  const refunded = Number(charge?.amount_refunded);
-  const received = Number(pi?.amount_received);
-  const evidence = session?.paymentEvidence;
-  return Boolean(
-    bookingId &&
-    session?.paymentStatus === 'paid' &&
-    session?.finalizeStatus === FINALIZE_STATUS.FINALIZED &&
-    String(session.bookingId || '') === bookingId &&
-    booking.checkoutId === session.checkoutId &&
-    booking.stripePaymentIntentId === pi?.id &&
-    session.canonicalPaymentIntentId === pi?.id &&
-    job?.status === 'succeeded' &&
-    job.checkoutId === session.checkoutId &&
-    job.paymentIntentId === pi?.id &&
-    String(job.bookingId || '') === bookingId &&
-    String(payment?.reservationId || '') === bookingId &&
-    payment?.provider === 'stripe' &&
-    payment.providerReference === pi?.id &&
-    payment.metadata?.stripeEventType === 'charge.refunded' &&
-    pi?.status === 'succeeded' &&
-    charge && typeof charge === 'object' &&
-    charge.payment_intent === pi.id &&
-    charge.paid === true && charge.captured === true && charge.disputed === false &&
-    Number.isSafeInteger(received) && received > 0 &&
-    charge.amount === received && charge.amount_captured === received &&
-    Number.isSafeInteger(refunded) && refunded > 0 && refunded <= received &&
-    payment.status === (refunded === received ? 'refunded' : 'partial') &&
-    Math.round(Number(payment.amount) * 100) === received &&
-    String(payment.currency).toLowerCase() === pi.currency &&
-    evidence?.paymentIntentId === pi.id &&
-    evidence.amountReceivedCents === received &&
-    evidence.currency === pi.currency &&
-    evidence.quoteSnapshotHash === session.quoteSnapshotHash &&
-    evidence.finalizeIntentHash === session.finalizeIntentHash &&
-    (booking.confirmationEmailSentAt || isDefinitiveSentStatus(confirmation?.latestStatus))
-  );
+  return stripe.paymentIntents.retrieve(piId);
 }
 
 function isLocationPaymentMetadata(meta) {
@@ -321,8 +245,7 @@ async function inspectPaidCheckoutSubject({
           flowVersion: session.flowVersion,
           expiresAt: session.expiresAt || null,
           bookingId: session.bookingId ? String(session.bookingId) : null,
-          canonicalPaymentIntentId: session.canonicalPaymentIntentId || null,
-          paymentSucceededAt: session.paymentSucceededAt || null
+          canonicalPaymentIntentId: session.canonicalPaymentIntentId || null
         }
       : null,
     payment: payment
@@ -370,20 +293,6 @@ async function inspectPaidCheckoutSubject({
       ...base,
       classification: RECONCILE_CLASSIFICATIONS.GIFT_VOUCHER_OR_LOCATION_EXCLUSION,
       reason: 'Gift voucher or location payment excluded from accommodation reconcile'
-    };
-  }
-  if (
-    !session &&
-    payment?.status === 'paid'
-  ) {
-    return {
-      ...base,
-      classification: RECONCILE_CLASSIFICATIONS.UNMAPPED_SUCCESSFUL_PAYMENT,
-      reason: 'Successful Stripe payment cannot be safely mapped to an accommodation checkout',
-      failureStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
-      errorCode: 'SUCCESSFUL_PAYMENT_CHECKOUT_UNMAPPED',
-      safeToMutate: false,
-      repairAction: 'open_manual_review'
     };
   }
   if (session && session.flowVersion !== 'v2') {
@@ -435,44 +344,12 @@ async function inspectPaidCheckoutSubject({
         };
       }
       if (verification.errorCode === VERIFICATION_ERROR_CODES.PAYMENT_RECORD_NOT_PAID) {
-        // Verification has already checked canonical PI, quote/intent hashes, amount,
-        // currency, dates and entity. A later refund must not re-finalize the checkout.
-        if (isVerifiedPostFinalizationRefund({ session, booking, job, payment, pi, confirmation })) {
-          return {
-            ...base,
-            classification: RECONCILE_CLASSIFICATIONS.FINALIZED_PAYMENT_REFUNDED,
-            reason: 'Verified completed checkout with a subsequent Stripe-confirmed refund',
-            safeToMutate: true,
-            repairAction: 'resolve_completed_payment_issue'
-          };
-        }
-        if (
-          !payment &&
-          hasRecentPaymentSuccessEvidence({
-            session,
-            job,
-            paymentIntentId: piId,
-            now: at
-          })
-        ) {
-          return {
-            ...base,
-            classification: RECONCILE_CLASSIFICATIONS.PAYMENT_RECORD_CONVERGENCE_PENDING,
-            reason: 'Recent verified payment is awaiting Payment ledger convergence',
-            failureStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
-            errorCode: verification.errorCode,
-            paymentRecordState: 'missing',
-            safeToMutate: false,
-            repairAction: 'none'
-          };
-        }
         return {
           ...base,
           classification: RECONCILE_CLASSIFICATIONS.PAYMENT_RECORD_MISSING_OR_NOT_PAID,
           reason: verification.errorSummary,
           failureStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
           errorCode: verification.errorCode,
-          paymentRecordState: payment ? 'unpaid' : 'missing',
           safeToMutate: false,
           repairAction: 'open_manual_review'
         };
@@ -482,62 +359,22 @@ async function inspectPaidCheckoutSubject({
 
   if (piId && !payment) {
     // If Stripe says succeeded we still need a paid Payment row for safe mark-paid.
-    if (
-      (pi && String(pi.status || '').toLowerCase() === 'succeeded') ||
-      session?.paymentStatus === 'paid'
-    ) {
-      if (
-        hasRecentPaymentSuccessEvidence({
-          session,
-          job,
-          paymentIntentId: piId,
-          now: at
-        })
-      ) {
-        return {
-          ...base,
-          classification: RECONCILE_CLASSIFICATIONS.PAYMENT_RECORD_CONVERGENCE_PENDING,
-          reason: 'Recent verified payment is awaiting Payment ledger convergence',
-          failureStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
-          errorCode: 'PAYMENT_RECORD_MISSING',
-          paymentRecordState: 'missing',
-          safeToMutate: false,
-          repairAction: 'none'
-        };
-      }
+    if (pi && String(pi.status || '').toLowerCase() === 'succeeded') {
       return {
         ...base,
         classification: RECONCILE_CLASSIFICATIONS.PAYMENT_RECORD_MISSING_OR_NOT_PAID,
         reason: 'Canonical Payment record is missing',
         failureStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
-        errorCode: 'PAYMENT_RECORD_MISSING',
-        paymentRecordState: 'missing',
         safeToMutate: false,
         repairAction: 'open_manual_review'
       };
     }
-  } else if (
-    payment &&
-    payment.status !== 'paid' &&
-    session &&
-    String(session.paymentStatus || '') !== 'paid' &&
-    (!pi || String(pi.status || '').toLowerCase() !== 'succeeded')
-  ) {
-    return {
-      ...base,
-      classification: RECONCILE_CLASSIFICATIONS.TERMINAL_UNPAID_PAYMENT,
-      reason: `Payment attempt is terminal and uncharged (Payment status=${payment.status}, Stripe status=${pi?.status || 'unknown'})`,
-      failureStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
-      safeToMutate: true,
-      repairAction: 'resolve_terminal_payment_issue'
-    };
   } else if (payment && payment.status !== 'paid') {
     return {
       ...base,
       classification: RECONCILE_CLASSIFICATIONS.PAYMENT_RECORD_MISSING_OR_NOT_PAID,
       reason: `Payment status is ${payment.status}`,
       failureStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
-      paymentRecordState: 'unpaid',
       safeToMutate: false,
       repairAction: 'open_manual_review'
     };
@@ -566,7 +403,8 @@ async function inspectPaidCheckoutSubject({
   const confirmationOk =
     !booking ||
     Boolean(booking.confirmationEmailSentAt) ||
-    isDefinitiveSentStatus(confirmation?.latestStatus);
+    isDefinitiveSentStatus(confirmation?.latestStatus) ||
+    !confirmation;
 
   if (
     sessionPaid &&
@@ -600,17 +438,13 @@ async function inspectPaidCheckoutSubject({
     sessionFinalized &&
     booking &&
     !booking.confirmationEmailSentAt &&
-    (
-      !confirmation ||
-      ['pending', 'failed', 'sending'].includes(confirmation.latestStatus)
-    )
+    confirmation &&
+    ['pending', 'failed', 'sending'].includes(confirmation.latestStatus)
   ) {
     return {
       ...base,
       classification: RECONCILE_CLASSIFICATIONS.CONFIRMATION_PENDING_OR_FAILED,
-      reason: confirmation
-        ? `Confirmation delivery status=${confirmation.latestStatus}`
-        : 'Confirmation delivery has no durable state row',
+      reason: `Confirmation delivery status=${confirmation.latestStatus}`,
       failureStage: PAID_BOOKING_FINALIZATION_STAGES.CONFIRMATION_SIDE_EFFECT,
       safeToMutate: true,
       repairAction: 'repair_side_effects'
@@ -834,26 +668,6 @@ async function executeRepair(inspection, { stripe = null, now = new Date() } = {
     return result;
   }
 
-  if (action === 'resolve_terminal_payment_issue') {
-    result.details = await resolvePaidBookingResolutionIssueSafe({
-      paymentIntentId: inspection.paymentIntentId,
-      checkoutId: inspection.checkoutId
-    });
-    result.mutated = Boolean(result.details);
-    return result;
-  }
-
-  if (action === 'resolve_completed_payment_issue') {
-    result.details = await resolvePaidBookingResolutionIssueSafe({
-      paymentIntentId: inspection.paymentIntentId,
-      checkoutId: inspection.checkoutId,
-      expectedErrorCodes: ['PAYMENT_RECORD_NOT_PAID', 'PAYMENT_RECORD_MISSING_OR_NOT_PAID'],
-      note: 'Resolved: checkout and booking were finalized and linked before a Stripe-confirmed refund. Refund ledger state preserved; no payment, booking or confirmation replay.'
-    });
-    result.mutated = result.details?.issueResolved === true;
-    return result;
-  }
-
   if (!inspection.safeToMutate) {
     result.details = { skipped: true, reason: 'not_safe_to_mutate' };
     return result;
@@ -1062,7 +876,6 @@ async function reconcilePaidCheckoutSubject({
   checkoutId = null,
   paymentIntentId = null,
   execute = false,
-  automatic = false,
   mutationFlag = 'enqueue',
   stripe = null,
   paymentIntent = null,
@@ -1072,27 +885,14 @@ async function reconcilePaidCheckoutSubject({
   const flagEnabled = historical
     ? featureFlags.isFinalizeReconcileHistoricalEnabled()
     : isReconcileEnqueueEnabled();
-  const dryRun = !(execute === true && (automatic === true || flagEnabled));
-  let inspection = await inspectPaidCheckoutSubject({
+  const dryRun = !(execute === true && flagEnabled);
+  const inspection = await inspectPaidCheckoutSubject({
     checkoutId,
     paymentIntentId,
     stripe,
     paymentIntent,
     now
   });
-  if (
-    !dryRun &&
-    inspection.repairAction === 'open_manual_review' &&
-    inspection.paymentRecordState === 'missing'
-  ) {
-    inspection = await inspectPaidCheckoutSubject({
-      checkoutId,
-      paymentIntentId,
-      stripe,
-      paymentIntent,
-      now
-    });
-  }
 
   const outcome = {
     dryRun,
@@ -1236,9 +1036,9 @@ async function discoverReconcileCandidates({
 
   if (subjects.size < capped) {
     const paymentQuery = {
-      provider: 'stripe',
       status: 'paid',
-      $or: [{ reservationId: null }, { reservationId: { $exists: false } }]
+      reservationId: null,
+      'metadata.checkoutId': { $exists: true, $nin: [null, ''] }
     };
     if (hasDate) paymentQuery.createdAt = createdAt;
     const payments = await Payment.find(paymentQuery)
@@ -1279,14 +1079,10 @@ async function reconcilePaidCheckoutFinalization({
   until = null,
   limit = DEFAULT_LIMIT,
   execute = false,
-  automatic = false,
   stripe = null,
   now = new Date()
 } = {}) {
-  const dryRun = !(
-    execute === true &&
-    (automatic === true || isReconcileEnqueueEnabled())
-  );
+  const dryRun = !(execute === true && isReconcileEnqueueEnabled());
   const candidates = await discoverReconcileCandidates({
     checkoutId,
     paymentIntentId,
@@ -1303,7 +1099,6 @@ async function reconcilePaidCheckoutFinalization({
       checkoutId: subject.checkoutId,
       paymentIntentId: subject.paymentIntentId,
       execute,
-      automatic,
       stripe,
       now
     });
@@ -1347,7 +1142,6 @@ module.exports = {
   RECONCILE_CLASSIFICATIONS,
   DEFAULT_LIMIT,
   MAX_LIMIT,
-  PAYMENT_RECORD_CONVERGENCE_GRACE_MS,
   isReconcileEnqueueEnabled,
   inspectPaidCheckoutSubject,
   reconcilePaidCheckoutSubject,

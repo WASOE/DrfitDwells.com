@@ -1,5 +1,6 @@
 import { useWinterVillageLocale } from '../useWinterVillageLocale';
 import WinterVillageImage from './WinterVillageImage';
+import { formatEuro } from '../winterVillageCalculator';
 
 const SLOT_BY_PRODUCT = {
   stay: 'wayStay',
@@ -26,6 +27,9 @@ export default function WinterVillageWays({ onChooseWay }) {
       <ol className="wv-ways-list">
         {productOrder.map((id, index) => {
           const product = products[id];
+          const wellness = product.pricing?.wellnessOptional;
+          const showIncluded = id === 'stay' || id === 'parent-child';
+
           return (
             <li
               key={id}
@@ -46,9 +50,26 @@ export default function WinterVillageWays({ onChooseWay }) {
                 <h3 className="wv-way-title">{product.headline}</h3>
                 <p className="wv-way-copy">{product.shortDescription}</p>
 
+                {product.wellnessPitch ? (
+                  <p className="wv-way-copy wv-way-copy--secondary">{product.wellnessPitch}</p>
+                ) : null}
+
                 <ul className="wv-way-facts">
                   <li>{product.commercialLine}</li>
+                  {wellness?.purchasable ? (
+                    <li>
+                      {wellness.label} · {formatEuro(wellness.pricePerBooking)}
+                    </li>
+                  ) : null}
                 </ul>
+
+                {showIncluded && Array.isArray(product.included) ? (
+                  <ul className="wv-way-included">
+                    {product.included.map((entry) => (
+                      <li key={entry}>{entry}</li>
+                    ))}
+                  </ul>
+                ) : null}
 
                 <div className="wv-way-actions">
                   <button

@@ -1,0 +1,722 @@
+{
+  "net": [
+    {
+      "t": 1784361741733,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/clover/stripe.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361742071,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/controller-with-preconnect-b8844bfff46d4d42b865e4fa6e9c6278.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361742163,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/shared-b0de23e8649ddd8b38271a5fb90a085d.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361742163,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/controller-with-preconnect-a1ee85deea9a8c02eac167c3fe471090.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361742739,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/.deploy_status_henson.json",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361742740,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/stripe-cookies-ce969cce3f26a200935863ef2328b8a1.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361742741,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/.deploy_status_henson.json",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361742747,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/consumerSchema-a25d6b7a97a7d39b0f11aea56730be75.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361742800,
+      "type": "request",
+      "method": "POST",
+      "url": "http://127.0.0.1:3000/api/bookings/create-payment-intent",
+      "resourceType": "xhr"
+    },
+    {
+      "t": 1784361743061,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/m-outer-3437aaddcdf6922d623e172c2d6f9278.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361743103,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/m-outer-15a2b40a058ddff1cffdb63779fe3de1.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361743202,
+      "type": "response",
+      "status": 200,
+      "url": "http://127.0.0.1:3000/api/bookings/create-payment-intent",
+      "body": {
+        "success": true,
+        "checkoutId": "dbe3f758-0b9f-4243-aead-1d2ce40d1819",
+        "flowVersion": "v2",
+        "sessionStatus": "pi_active",
+        "paymentStatus": "unpaid",
+        "quoteSnapshotHash": "e487b8c9bd2186faa32ab221b5530284b2a9ebe39f915d13d59a6d3e62b762f8",
+        "sessionVersion": 2,
+        "clientSecret": "pi_3TuTCTITK7w1tlgb2zPKjbyB_secret_5QLqbSluuTaJ1R2QpFdPgRIQz",
+        "canonicalPaymentIntentId": "pi_3TuTCTITK7w1tlgb2zPKjbyB",
+        "stripeAmountCents": 17000,
+        "giftVoucherAppliedCents": 0,
+        "fullVoucherCoverage": false,
+        "voucherRedemptionId": null,
+        "idempotentReplay": false,
+        "noPaymentRequired": false
+      }
+    },
+    {
+      "t": 1784361743227,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/.deploy_status_henson.json",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361743239,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361743257,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/elements-easel-frame-2fad9dd8e752686ac5186f233636b18d.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361743263,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/elements-inner-accessory-target-664007899c17d480a5433475ea253e01.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361743264,
+      "type": "request",
+      "method": "GET",
+      "url": "https://api.stripe.com/v1/elements/sessions?client_secret=pi_3TuTCTITK7w1tlgb2zPKjbyB_secret_5QLqbSluuTaJ1R2QpFdPgRIQz&key=pk_test_51QQnkKITK7w1tlgbVeXEjMCaCGlEkdNN79YOvkntNX5zuMJyMxeAQbmahqvr1E76tTepvdxdHBDnf0lEuTP04wKP00Q3lqqLUg&_stripe_version=2025-09-30.clover&elements_init_source=stripe.elements&referrer_host=127.0.0.1%3A3000&stripe_js_id=aaa75985-e42e-4565-a97f-efefc6bf8483&locale=en-US&expand[0]=payment_method_preference.payment_intent.payment_method&type=payment_intent",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361743265,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/elements-inner-accessory-render-5539f42d5a3d8de401611cb3c4d47402.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361743266,
+      "type": "request",
+      "method": "GET",
+      "url": "https://merchant-ui-api.stripe.com/link/get-cookie?referrer_host=127.0.0.1%3A3000",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361743278,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361743291,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361743303,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361743341,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/css/elements-inner-payment-a0497e165cbc99920a3a25e2378f39e5.css",
+      "resourceType": "stylesheet"
+    },
+    {
+      "t": 1784361743361,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/elements-inner-easel-5ccce2a969969b9a8bcc5e7da9845f80.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361743415,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/shared-b0de23e8649ddd8b38271a5fb90a085d.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361743415,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/elements-inner-easel-0c6491715c5ad4d942da13b5e1b54d2f.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361743415,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/css/elements-inner-easel-1eaade3570379d9882063a844d499cc3.css",
+      "resourceType": "stylesheet"
+    },
+    {
+      "t": 1784361743611,
+      "type": "request",
+      "method": "POST",
+      "url": "https://m.stripe.com/6",
+      "resourceType": "xhr"
+    },
+    {
+      "t": 1784361744197,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/stripe-cookies-ce969cce3f26a200935863ef2328b8a1.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361744221,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744247,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744426,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744426,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744449,
+      "type": "request",
+      "method": "POST",
+      "url": "https://m.stripe.com/6",
+      "resourceType": "xhr"
+    },
+    {
+      "t": 1784361744453,
+      "type": "request",
+      "method": "POST",
+      "url": "https://m.stripe.com/6",
+      "resourceType": "xhr"
+    },
+    {
+      "t": 1784361744500,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744591,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744596,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744596,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/5219-cea60a07c9b3ad4b0a183a2aecc6fa3a.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361744597,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/phone-numbers-lib-0f16fddb25ff923a8cbce053aff70efc.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361744669,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/img/payment-methods/icon-pm-eps-a79e75517cae239fc4ddfa2fbdb73b46.svg",
+      "resourceType": "image"
+    },
+    {
+      "t": 1784361744694,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/universal-link-modal-inner-bcbdc1007c7d4117aa65570d8ef76c34.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361744698,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/hcaptcha-invisible-9a6d8cce3021d33c5b1bc1a58cc4e1dd.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361744711,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/.deploy_status_henson.json",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744711,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744723,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744782,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361744861,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/shared-b0de23e8649ddd8b38271a5fb90a085d.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361744863,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/universal-link-modal-inner-5d8f2de3d295d5385ccd06eea6d1defa.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361744863,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/css/universal-link-modal-inner-f3ca8cb2035f28586e43c965a3b2c564.css",
+      "resourceType": "stylesheet"
+    },
+    {
+      "t": 1784361744991,
+      "type": "request",
+      "method": "GET",
+      "url": "https://b.stripecdn.com/stripethirdparty-srv/assets/v32.18/HCaptchaInvisible.html?id=fb7d18e8-79a7-4894-af07-655f526f51b3&origin=https%3A%2F%2Fjs.stripe.com",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361745357,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/f3dc2cc4a9a363346e70ac6944dce95c.woff2",
+      "resourceType": "font"
+    },
+    {
+      "t": 1784361745357,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/.deploy_status_henson.json",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361745386,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361745395,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361745462,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/.deploy_status_henson.json",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361745493,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361745670,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361745995,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361746414,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361746487,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361746498,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361746504,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361747549,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361747550,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361747750,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/trusted-types-checker-5f0c8e2badcf649fffcda863f4764381.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361748930,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361749930,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361751528,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361752548,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361767466,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/img/payment-methods/icon-pm-eps-a79e75517cae239fc4ddfa2fbdb73b46.svg",
+      "resourceType": "image"
+    },
+    {
+      "t": 1784361768104,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/elements-inner-accessory-target-664007899c17d480a5433475ea253e01.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361768111,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/elements-inner-easel-5ccce2a969969b9a8bcc5e7da9845f80.html",
+      "resourceType": "document"
+    },
+    {
+      "t": 1784361768137,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361768138,
+      "type": "request",
+      "method": "GET",
+      "url": "https://api.stripe.com/v1/elements/sessions?client_secret=pi_3TuTCTITK7w1tlgb2zPKjbyB_secret_5QLqbSluuTaJ1R2QpFdPgRIQz&key=pk_test_51QQnkKITK7w1tlgbVeXEjMCaCGlEkdNN79YOvkntNX5zuMJyMxeAQbmahqvr1E76tTepvdxdHBDnf0lEuTP04wKP00Q3lqqLUg&_stripe_version=2025-09-30.clover&elements_init_source=stripe.elements&referrer_host=127.0.0.1%3A3000&stripe_js_id=aaa75985-e42e-4565-a97f-efefc6bf8483&locale=en-US&expand[0]=payment_method_preference.payment_intent.payment_method&type=payment_intent",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361768147,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361768161,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361768184,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/css/elements-inner-payment-a0497e165cbc99920a3a25e2378f39e5.css",
+      "resourceType": "stylesheet"
+    },
+    {
+      "t": 1784361768197,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/shared-b0de23e8649ddd8b38271a5fb90a085d.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361768197,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/elements-inner-easel-0c6491715c5ad4d942da13b5e1b54d2f.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361768197,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/css/elements-inner-easel-1eaade3570379d9882063a844d499cc3.css",
+      "resourceType": "stylesheet"
+    },
+    {
+      "t": 1784361768299,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/js/stripe-cookies-ce969cce3f26a200935863ef2328b8a1.js",
+      "resourceType": "script"
+    },
+    {
+      "t": 1784361768306,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361768815,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361768816,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361768931,
+      "type": "request",
+      "method": "GET",
+      "url": "https://js.stripe.com/v3/fingerprinted/img/payment-methods/icon-pm-eps-a79e75517cae239fc4ddfa2fbdb73b46.svg",
+      "resourceType": "image"
+    },
+    {
+      "t": 1784361768967,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361769088,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361769128,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361769139,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361769253,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361769344,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361769953,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361769987,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361770065,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361771080,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361771082,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361771405,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    },
+    {
+      "t": 1784361772405,
+      "type": "request",
+      "method": "POST",
+      "url": "https://r.stripe.com/b",
+      "resourceType": "fetch"
+    }
+  ],
+  "item": {
+    "id": 2,
+    "title": "Elements onLoadError remount",
+    "ok": true,
+    "piCreateCount": 1,
+    "piCreateCountEnd": 1,
+    "sameSecret": true,
+    "hadRecoveryUi": true
+  }
+}

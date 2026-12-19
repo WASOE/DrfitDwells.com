@@ -105,6 +105,30 @@ function isGiftVoucherPaymentMetadata(metadata) {
   return false;
 }
 
+const STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE =
+  'stripe_billing_payment_intent_handled_by_invoice_ingestion';
+const LOCATION_BUYOUT_PAYMENT_UNLINKED_RESOLUTION_NOTE =
+  'location_buyout_payment_linked_through_location_booking';
+
+function isStripeBillingPaymentIntent(event) {
+  const obj = event?.data?.object || {};
+  if (obj.object !== 'payment_intent') return false;
+
+  // Stripe Billing-generated PaymentIntents are not accommodation payments. Depending
+  // on the Stripe API version, `invoice` may be omitted from the PI webhook payload,
+  // while Stripe's canonical description remains "Payment for Invoice".
+  const invoiceId = typeof obj.invoice === 'string' ? obj.invoice : obj.invoice?.id;
+  if (invoiceId) return true;
+
+  return String(obj.description || '').trim().toLowerCase() === 'payment for invoice';
+}
+
+function isLocationBuyoutPaymentMetadata(metadata) {
+  return metadata?.flowVersion === 'location_buyout_v1'
+    && Boolean(String(metadata?.checkoutSessionId || '').trim())
+    && Boolean(String(metadata?.locationKey || '').trim());
+}
+
 function extractPayoutReference(event) {
   const obj = event.data?.object || {};
   if (obj.object === 'payout') return obj.id || null;
@@ -177,6 +201,25 @@ async function upsertCanonicalPaymentFromEvent(event) {
     return null;
   }
 
+  if (isStripeBillingPaymentIntent(event)) {
+    // Billing invoices share the Stripe account/webhook endpoint but do not belong in
+    // the accommodation Payment ledger. Preserve any historical ledger row for audit,
+    // and close a false payment_unlinked alert if an older release created one.
+    const existingPayment = await Payment.findOne({
+      provider: 'stripe',
+      providerReference: String(providerReference)
+    })
+      .select('_id')
+      .lean();
+    await resolvePaymentUnlinkedReviewsForNonPaidPayment({
+      paymentId: existingPayment?._id || null,
+      paymentIntentId: providerReference,
+      resolvedBy: 'stripe_ingestion_billing_classifier',
+      note: STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE
+    });
+    return null;
+  }
+
   const obj = event.data?.object || {};
   const metadata = obj.metadata || {};
   const reservationId = metadata.bookingId || metadata.reservationId || null;
@@ -199,89 +242,24 @@ async function upsertCanonicalPaymentFromEvent(event) {
     paymentMetadata.linkageConfidence = 'high';
   }
 
-  const providerEventAt = new Date(
-    (Number(event.created) || Date.now() / 1000) * 1000
+  const payment = await Payment.findOneAndUpdate(
+    { provider: 'stripe', providerReference: String(providerReference) },
+    {
+      $set: {
+        status: paymentStatus,
+        amount: amount ?? 0,
+        currency,
+        source: 'webhook',
+        sourceReference: event.id,
+        importedAt: new Date((event.created || Date.now() / 1000) * 1000),
+        metadata: paymentMetadata
+      },
+      $setOnInsert: {
+        provider: 'stripe'
+      }
+    },
+    { new: true, upsert: true }
   );
-  const paymentFields = {
-    status: paymentStatus,
-    amount: amount ?? 0,
-    currency,
-    source: 'webhook',
-    sourceReference: event.id,
-    importedAt: providerEventAt,
-    metadata: paymentMetadata
-  };
-
-  let payment = null;
-  for (let attempt = 0; attempt < 3 && !payment; attempt += 1) {
-    const existing = await Payment.findOne({
-      provider: 'stripe',
-      providerReference: String(providerReference)
-    });
-    if (!existing) {
-      try {
-        payment = await Payment.create({
-          provider: 'stripe',
-          providerReference: String(providerReference),
-          ...paymentFields
-        });
-        break;
-      } catch (err) {
-        if (err?.code !== 11000) throw err;
-        continue;
-      }
-    }
-
-    const currentStatus = String(existing.status || '');
-    const currentEventAt = existing.importedAt
-      ? new Date(existing.importedAt)
-      : new Date(0);
-    const staleEvent = providerEventAt.getTime() < currentEventAt.getTime();
-    const successfulState = ['paid', 'partial', 'refunded', 'disputed'].includes(
-      currentStatus
-    );
-    const incomingNonSuccess = ['unpaid', 'failed'].includes(paymentStatus);
-    const currentSuccessfulState = ['paid', 'partial', 'refunded', 'disputed'].includes(
-      currentStatus
-    );
-    const mustPreserveSuccessfulState = currentSuccessfulState && incomingNonSuccess;
-    const mustPreserveTerminalSuccess =
-      ['partial', 'refunded', 'disputed'].includes(currentStatus) &&
-      paymentStatus === 'paid';
-    const mustPreserveLaterTerminalState =
-      staleEvent &&
-      successfulState &&
-      ['paid', 'partial', 'refunded', 'disputed'].includes(paymentStatus);
-
-    if (
-      mustPreserveSuccessfulState ||
-      mustPreserveTerminalSuccess ||
-      mustPreserveLaterTerminalState
-    ) {
-      payment = existing;
-      break;
-    }
-
-    const update = { ...paymentFields };
-    if (staleEvent) {
-      delete update.importedAt;
-      if (currentSuccessfulState && incomingNonSuccess) {
-        delete update.status;
-      }
-    }
-    const filter = {
-      _id: existing._id,
-      status: existing.status,
-      importedAt: existing.importedAt
-    };
-    const updated = await Payment.findOneAndUpdate(filter, { $set: update }, { new: true });
-    if (updated) {
-      payment = updated;
-    }
-  }
-  if (!payment) {
-    throw new Error('Stripe Payment upsert did not converge after concurrent updates');
-  }
 
   if (incomingReservationId) {
     await Payment.updateOne(
@@ -300,14 +278,27 @@ async function upsertCanonicalPaymentFromEvent(event) {
     return payment;
   }
 
+  if (isLocationBuyoutPaymentMetadata(paymentMetadata)) {
+    // Valley buyouts are represented by LocationBooking plus child Bookings. Payment.reservationId
+    // intentionally points only at Booking, so the generic accommodation-linkage alert is invalid
+    // for this flow. Location checkout owns its own paid-finalization recovery and review items.
+    await resolvePaymentUnlinkedReviewsForNonPaidPayment({
+      paymentId: payment._id,
+      paymentIntentId: paymentIntentId || providerReference,
+      resolvedBy: 'stripe_ingestion_location_buyout_classifier',
+      note: LOCATION_BUYOUT_PAYMENT_UNLINKED_RESOLUTION_NOTE
+    });
+    return payment;
+  }
+
   const requiresBookingLinkage = shouldRequireBookingLinkage({
-    paymentStatus: payment.status,
+    paymentStatus,
     amountReceived: amount,
     isGiftVoucher: false
   });
 
   if (!requiresBookingLinkage) {
-    if (shouldResolvePaymentUnlinkedAsNonPaid(payment.status)) {
+    if (shouldResolvePaymentUnlinkedAsNonPaid(paymentStatus)) {
       await resolvePaymentUnlinkedReviewsForNonPaidPayment({
         paymentId: payment._id,
         paymentIntentId: paymentIntentId || providerReference
@@ -632,12 +623,10 @@ async function processStripeWebhookEvent(event) {
    * 3. If alreadyProcessed:
    *    - For accommodation payment_intent.succeeded: re-run Payment upsert + paid session sync
    *      (idempotent mark-paid + ensure job) so a crash after evidence cannot leave session/job unrepaired.
-   *    - For split installment invoice.* events: re-run invoice handler (idempotent converge).
    *    - Otherwise return deduped without re-running unrelated side effects.
    * 4. First pass: Payment + Payout upsert, legacy finalization compatibility.
-   * 5. Accommodation paid sync (mark paid + ensure scheduled job).
-   * 6. Split installment invoice sync (SP6).
-   * 7. Ops push payment alert (first pass only).
+   * 5. Accommodation paid sync (mark paid + ensure scheduled job) when flags allow.
+   * 6. Ops push payment alert (first pass only).
    *
    * Never creates Booking, never claims/executes CheckoutFinalizationJob, never waits on email.
    */
@@ -647,11 +636,6 @@ async function processStripeWebhookEvent(event) {
     && event?.data?.object?.object === 'payment_intent'
     && event?.data?.object?.metadata?.type === 'gift_voucher';
   const isAccommodationSucceeded = isAccommodationPaymentIntentSucceededEvent(event);
-  const {
-    isSplitInstallmentInvoiceEvent,
-    processSplitInstallmentInvoiceEvent
-  } = require('../../splitPaymentInvoiceWebhookService');
-  const isSplitInvoice = isSplitInstallmentInvoiceEvent(event);
 
   if (isGiftVoucherSucceeded) {
     await activatePaidVoucherFromStripeEvent(event);
@@ -660,7 +644,6 @@ async function processStripeWebhookEvent(event) {
   if (alreadyProcessed) {
     let paymentId = null;
     let accommodationSync = null;
-    let splitInvoiceSync = null;
     if (isAccommodationSucceeded) {
       const payment = await upsertCanonicalPaymentFromEvent(event);
       paymentId = payment ? String(payment._id) : null;
@@ -668,18 +651,13 @@ async function processStripeWebhookEvent(event) {
         event,
         payment
       });
-      assertAccommodationHandoffComplete(accommodationSync);
-    }
-    if (isSplitInvoice) {
-      splitInvoiceSync = await processSplitInstallmentInvoiceEvent({ event });
     }
     return {
       ok: true,
       deduped: true,
       eventId: event.id,
       paymentId,
-      accommodationSync,
-      splitInvoiceSync
+      accommodationSync
     };
   }
 
@@ -695,12 +673,6 @@ async function processStripeWebhookEvent(event) {
       event,
       payment
     });
-    assertAccommodationHandoffComplete(accommodationSync);
-  }
-
-  let splitInvoiceSync = null;
-  if (isSplitInvoice) {
-    splitInvoiceSync = await processSplitInstallmentInvoiceEvent({ event });
   }
 
   if (!alreadyProcessed && payment?._id) {
@@ -718,25 +690,14 @@ async function processStripeWebhookEvent(event) {
     paymentId: payment ? String(payment._id) : null,
     payoutId: payout ? String(payout._id) : null,
     evidenceId: String(evidence._id),
-    accommodationSync,
-    splitInvoiceSync
+    accommodationSync
   };
 }
 
-function assertAccommodationHandoffComplete(result) {
-  if (
-    result?.retryable === true ||
-    (result?.ok !== true && result?.permanent !== true)
-  ) {
-    const err = new Error(
-      `Retryable paid-checkout handoff failure: ${result?.errorCode || 'unknown'}`
-    );
-    err.code = result?.errorCode || 'PAID_CHECKOUT_HANDOFF_RETRYABLE';
-    err.retryable = true;
-    throw err;
-  }
-}
-
 module.exports = {
-  processStripeWebhookEvent
+  processStripeWebhookEvent,
+  isStripeBillingPaymentIntent,
+  isLocationBuyoutPaymentMetadata,
+  STRIPE_BILLING_PAYMENT_UNLINKED_RESOLUTION_NOTE,
+  LOCATION_BUYOUT_PAYMENT_UNLINKED_RESOLUTION_NOTE
 };

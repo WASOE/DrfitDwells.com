@@ -1,0 +1,14 @@
+{
+  "id": 8,
+  "title": "Valley parity",
+  "ok": true,
+  "dayButtons": 14,
+  "terminalVisible": true,
+  "hasTryAgain": true,
+  "hasWhatsapp": true,
+  "hasCopy": true,
+  "importsSharedShell": true,
+  "importsRecoveryNotice": true,
+  "partial": false,
+  "note": "Runtime recovery UI via shared shell (inventory/checkout APIs mocked; local Mongo has no Valley inventory)."
+}

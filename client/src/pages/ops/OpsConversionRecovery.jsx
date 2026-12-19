@@ -16,7 +16,6 @@ import OpsButton from '../../ops/primitives/OpsButton';
 import OpsBanner from '../../ops/primitives/OpsBanner';
 import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 import OpsEmptyState from '../../ops/primitives/OpsEmptyState';
-import OpsSurface, { OpsSurfaceTitle } from '../../ops/primitives/OpsSurface';
 import OpsTable, {
   OpsTableBody,
   OpsTableCell,
@@ -230,7 +229,7 @@ export default function OpsConversionRecovery() {
 
       {error ? <OpsBanner tone="danger" body={error} /> : null}
 
-      <OpsSurface className="ops-recovery__surface" aria-label="Recovery filters">
+      <section className="ops-recovery__surface" aria-label="Recovery filters">
         <div className="ops-recovery__kind-row" data-testid="recovery-property-kind">
           {PROPERTY_KIND_OPTIONS.map((option) => (
             <OpsButton
@@ -344,12 +343,12 @@ export default function OpsConversionRecovery() {
             ))}
           </OpsSelect>
         </OpsFilterBar>
-      </OpsSurface>
+      </section>
 
       {loading ? (
         <OpsLoadingState label="Loading recovery journeys..." data-testid="recovery-loading" />
       ) : error && !data ? null : (
-        <OpsSurface className="ops-recovery__surface" data-testid="recovery-table" aria-label="Recovery list">
+        <section className="ops-recovery__surface" data-testid="recovery-table" aria-label="Recovery list">
           {(data?.rows || []).length === 0 ? (
             <OpsEmptyState title="No saved quotes for these filters." />
           ) : (
@@ -474,18 +473,18 @@ export default function OpsConversionRecovery() {
               </OpsButton>
             </div>
           </div>
-        </OpsSurface>
+        </section>
       )}
 
       {selectedId && detail ? (
-        <OpsSurface
+        <section
           className="ops-recovery__surface"
           data-testid="recovery-detail"
           aria-labelledby="ops-recovery-detail-title"
         >
-          <OpsSurfaceTitle id="ops-recovery-detail-title" className="ops-recovery__surface-title">
+          <h2 id="ops-recovery-detail-title" className="ops-recovery__surface-title">
             Delivery safety panel
-          </OpsSurfaceTitle>
+          </h2>
           <OpsBanner tone="warning" body="Recovery delivery is disabled. Previews do not send messages." />
           <div className="ops-recovery__detail-lines">
             <p>Send gate quote_delivery: {detail.deliveryGates?.quote_delivery?.reason || '—'}</p>
@@ -580,7 +579,7 @@ export default function OpsConversionRecovery() {
               <p>{links.continuationUrl || '—'}</p>
             </div>
           ) : null}
-        </OpsSurface>
+        </section>
       ) : null}
     </OpsPage>
   );

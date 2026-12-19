@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, useNavigate, useLocation, useSearchParams, Link } from 'react-router-dom';
 import { X } from 'lucide-react';
-import { getStripePromise } from '../lib/stripeClient';
+import { loadStripe } from '@stripe/stripe-js';
 import { Elements, PaymentElement, useStripe, useElements } from '@stripe/react-stripe-js';
 import { cabinAPI, cabinTypeAPI, bookingAPI } from '../services/api';
 import { CONFIRM_BOOKING_SIMPLE_KEY } from '../hooks/useBookingNavigation';
@@ -19,14 +19,10 @@ import { useSiteLanguage } from '../hooks/useSiteLanguage';
 import { formatStayDayLong } from '../utils/localeDates';
 import {
   LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
+  LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
   LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
   LEGAL_ACCEPTANCE_TERMS_VERSION
 } from '../constants/legalAcceptance';
-import enBookingLocale from '../i18n/locales/en/booking.json';
-import bgBookingLocale from '../i18n/locales/bg/booking.json';
 import { getListingCoverImage } from '../utils/listingGalleryUtils';
 import { resolveAllowPets } from '../utils/stayPageContent';
 import { calculateBaseLodgingPrice } from '../utils/lodgingPrice';
@@ -61,83 +57,13 @@ import {
   writeCheckoutSessionV2Storage
 } from '../utils/checkoutSessionV2Storage';
 
+const stripePk = import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY;
+const stripePromise = stripePk ? loadStripe(stripePk) : null;
 const CHECKOUT_SESSION_KEY = 'confirm-booking-checkout-session';
 const checkoutSessionV2Enabled = isCheckoutSessionV2Enabled();
 const checkoutRecoveryUxEnabled = isCheckoutRecoveryUxEnabled();
 const finalizeIntentPersistEnabled = isFinalizeIntentPersistEnabled();
 const finalizeIntentRequiredForPiEnabled = isFinalizeIntentRequiredForPiEnabled();
-
-export function resolveBookingPaymentState({
-  recovering,
-  skipCardPaymentUi,
-  stripeEnabled,
-  stripeAvailable,
-  appliedVoucherCode,
-  clientSecret,
-  checkoutInitLoading,
-  checkoutInitError
-}) {
-  if (recovering) return { kind: 'recovering', preparationError: checkoutInitError };
-  if (checkoutInitError) {
-    return {
-      kind: 'preparation-failed',
-      message: checkoutInitError,
-      cardUnavailable: stripeEnabled === 'error' || (stripeEnabled === false && Boolean(clientSecret)) ||
-        (stripeEnabled === true && !stripeAvailable)
-    };
-  }
-  if (skipCardPaymentUi) return { kind: 'no-card-required' };
-  if (stripeEnabled === null) return { kind: 'checking-capability' };
-  if (stripeEnabled === 'error') return { kind: 'unavailable' };
-  if (stripeEnabled === false) {
-    if (clientSecret) return { kind: 'unavailable' };
-    return { kind: appliedVoucherCode ? 'awaiting-initiation' : 'pay-on-arrival' };
-  }
-  if (stripeEnabled !== true || !stripeAvailable) return { kind: 'unavailable' };
-  if (clientSecret) return { kind: 'collecting-payment' };
-  return { kind: checkoutInitLoading ? 'preparing' : 'awaiting-initiation' };
-}
-
-/**
- * RP6A Correction 2/3 — concise checkout consent (links only; no detailed schedule).
- * Copy lives in locales/en|bg/booking.json — not hardcoded English.
- * Correction 3: checkbox1TextSnapshot is the same plain-text sentence for the active locale.
- */
-export const CONFIRM_TERMS_PATH = '/terms';
-export const CONFIRM_CANCELLATION_POLICY_PATH = '/cancellation-policy';
-export const CONFIRM_BOOKING_CONSENT_BEFORE_KEY = 'confirm.bookingConsentBefore';
-export const CONFIRM_BOOKING_CONSENT_MIDDLE_KEY = 'confirm.bookingConsentMiddle';
-export const CONFIRM_BOOKING_CONSENT_AFTER_KEY = 'confirm.bookingConsentAfter';
-export const CONFIRM_TERMS_LINK_KEY = 'confirm.termsLink';
-export const CONFIRM_CANCELLATION_POLICY_LINK_KEY = 'confirm.cancellationPolicyLink';
-
-/**
- * Plain-text Terms/Cancellation consent for the active locale (no anchor markup).
- * Built from the same confirm.* fragments as the visible checkout sentence.
- * The shared legalAcceptance checkbox-1 constant is intentionally unused for this payload.
- */
-export function buildTermsConsentPlainText(language) {
-  const confirm =
-    language === 'bg' ? bgBookingLocale.confirm : enBookingLocale.confirm;
-  return (
-    confirm.bookingConsentBefore +
-    confirm.termsLink +
-    confirm.bookingConsentMiddle +
-    confirm.cancellationPolicyLink +
-    confirm.bookingConsentAfter
-  );
-}
-
-/** Same sentence via live i18n `t` (must match buildTermsConsentPlainText for the active lng). */
-export function buildTermsConsentPlainTextFromT(t) {
-  return (
-    t(CONFIRM_BOOKING_CONSENT_BEFORE_KEY) +
-    t(CONFIRM_TERMS_LINK_KEY) +
-    t(CONFIRM_BOOKING_CONSENT_MIDDLE_KEY) +
-    t(CONFIRM_CANCELLATION_POLICY_LINK_KEY) +
-    t(CONFIRM_BOOKING_CONSENT_AFTER_KEY)
-  );
-}
 
 export const V2_CHECKOUT_CONFIG_MISMATCH_MESSAGE =
   'Checkout is misconfigured (server did not return a checkout session). Please refresh or contact support.';
@@ -151,21 +77,7 @@ export const V2_CHECKOUT_RESTART_MESSAGE =
 const V2_CHECKOUT_RESTART_ERROR_CODES = new Set([
   'CHECKOUT_SESSION_EXPIRED',
   'CHECKOUT_SESSION_SUPERSEDED',
-  'COMMERCIAL_BOUNDARY_CHANGED',
-  // These two codes tell the guest (via mapPaymentPreparationErrorMessage) to
-  // refresh/start a new checkout, but without this classification the client
-  // kept retrying with the same stale checkoutId/sessionVersion and looped on
-  // 409s forever with no working "Continue to secure payment" recovery path.
-  'FINALIZE_INTENT_IMMUTABLE',
-  'FINALIZE_INTENT_SESSION_VERSION_CONFLICT',
-  // A checkoutId the client is holding (e.g. restored from localStorage after
-  // the server-side session expired/was purged, or otherwise no longer valid)
-  // can never succeed again with the same identity. Without restarting here,
-  // every subsequent click resubmits the same dead checkoutId and reproduces
-  // the exact same "Continue to secure payment" dead-CTA failure class as
-  // FINALIZE_INTENT_IMMUTABLE/SESSION_VERSION_CONFLICT above.
-  'CHECKOUT_SESSION_NOT_FOUND',
-  'INVALID_CHECKOUT_ID'
+  'COMMERCIAL_BOUNDARY_CHANGED'
 ]);
 
 const V2_CHECKOUT_CLEAR_PAYMENT_KEEP_SESSION_CODES = new Set([
@@ -484,10 +396,7 @@ export function buildRedirectBookingPayloadFromPending(
       acceptedActivityRisk: !!fd.agreedToActivityRisk,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
-      checkbox1TextSnapshot: buildTermsConsentPlainText(language),
+      checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale: language || undefined
     },
@@ -594,7 +503,8 @@ export function buildCreateBookingPayload({
   language,
   paymentIntentId = null,
   attribution = null,
-  metaClientContext = null
+  metaClientContext = null,
+  winterVillage = null
 }) {
   const bookingData = {
     checkIn: formatDateOnlyLocal(checkIn),
@@ -617,10 +527,7 @@ export function buildCreateBookingPayload({
       acceptedActivityRisk: !!formData.agreedToActivityRisk,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
-      checkbox1TextSnapshot: buildTermsConsentPlainText(language),
+      checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale: language || undefined
     },
@@ -642,6 +549,9 @@ export function buildCreateBookingPayload({
   }
   if (appliedVoucherCode) {
     bookingData.voucherCode = appliedVoucherCode;
+  }
+  if (winterVillage && typeof winterVillage === 'object') {
+    bookingData.winterVillage = winterVillage;
   }
   return bookingData;
 }
@@ -674,10 +584,7 @@ export function buildFinalizeIntentClientPayload({
       acceptedActivityRisk: !!formData.agreedToActivityRisk,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      cancellationPolicyCode: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-      cancellationPolicyVersion: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-      cancellationPolicyUrl: LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
-      checkbox1TextSnapshot: buildTermsConsentPlainText(language),
+      checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale: language || undefined
     },
@@ -938,81 +845,7 @@ function PaymentFormInner({
   );
 }
 
-export function SplitPaymentChoiceOptions({
-  offer,
-  paymentChoice = 'full',
-  fullAmountCents,
-  consentAccepted = false,
-  onPaymentChoiceChange,
-  onConsentChange
-}) {
-  if (!offer) return null;
-  const euros = (cents) =>
-    (Number(cents || 0) / 100).toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
-    });
-  return (
-    <div className="mb-5 space-y-3" role="radiogroup" aria-label="Payment options">
-      <label className="flex gap-3 p-3 rounded-lg border border-gray-200 cursor-pointer max-w-xl">
-        <input
-          type="radio"
-          name="paymentChoice"
-          checked={paymentChoice === 'full'}
-          onChange={() => onPaymentChoiceChange?.('full')}
-          className="mt-1"
-        />
-        <span className="text-sm text-gray-800 leading-relaxed">
-          <span className="font-medium block">Pay in full</span>
-          <span className="text-gray-600">€{euros(fullAmountCents || offer.totalCents)} today</span>
-        </span>
-      </label>
-      <label className="flex gap-3 p-3 rounded-lg border border-gray-200 cursor-pointer max-w-xl">
-        <input
-          type="radio"
-          name="paymentChoice"
-          checked={paymentChoice === 'split'}
-          onChange={() => onPaymentChoiceChange?.('split')}
-          className="mt-1"
-        />
-        <span className="text-sm text-gray-800 leading-relaxed">
-          <span className="font-medium block">
-            Reserve with €{euros(offer.installments?.[0]?.amountCents)} today
-          </span>
-          <span className="text-gray-600 block mt-1">{offer.stayCreditProtectionText}</span>
-          <span className="text-gray-600 block mt-1">
-            Same total €{euros(offer.totalCents)}. Remaining installment
-            {offer.installments?.length > 2 ? 's' : ''} charged automatically on the scheduled date
-            {offer.installments?.length > 2 ? 's' : ''}.
-          </span>
-          {(offer.installments || [])
-            .filter((installment) => installment.sequence > 1)
-            .map((installment) => (
-              <span key={installment.sequence} className="block text-gray-600 mt-1">
-                €{euros(installment.amountCents)} on {installment.dueAtDateOnly}
-              </span>
-            ))}
-        </span>
-      </label>
-      {paymentChoice === 'split' ? (
-        <label className="flex gap-3 p-3 rounded-lg bg-stone-50 border border-stone-200 cursor-pointer max-w-xl">
-          <input
-            type="checkbox"
-            checked={consentAccepted}
-            onChange={(event) => onConsentChange?.(event.target.checked)}
-            className="mt-1"
-          />
-          <span className="text-sm text-gray-800 leading-relaxed">
-            {offer.futureChargeConsent?.displayedText || offer.stayCreditProtectionText}
-          </span>
-        </label>
-      ) : null}
-    </div>
-  );
-}
-
 const ConfirmBooking = () => {
-  const stripePromise = getStripePromise();
   const { id } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -1057,6 +890,10 @@ const ConfirmBooking = () => {
     }
   };
   const initialState = getInitialState();
+  const winterVillage =
+    initialState.winterVillage && typeof initialState.winterVillage === 'object'
+      ? initialState.winterVillage
+      : null;
 
   const promoSeed = (() => {
     try {
@@ -1113,21 +950,7 @@ const ConfirmBooking = () => {
   const [priceModalOpen, setPriceModalOpen] = useState(false);
   const [clientSecret, setClientSecret] = useState(null);
   const [stripeError, setStripeError] = useState(null);
-  const [stripeClientError, setStripeClientError] = useState(false);
-  const [stripeEnabled, setStripeEnabled] = useState(null);
-  useEffect(() => {
-    if (!stripePromise) return;
-    let active = true;
-    setStripeClientError(false);
-    Promise.resolve(stripePromise).then(
-      (client) => { if (active && !client) setStripeClientError(true); },
-      (error) => {
-        console.error('Stripe client initialization failed:', error);
-        if (active) setStripeClientError(true);
-      }
-    );
-    return () => { active = false; };
-  }, [stripePromise]);
+  const [stripeEnabled, setStripeEnabled] = useState(false);
 
   const [serverQuote, setServerQuote] = useState(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
@@ -1148,11 +971,6 @@ const ConfirmBooking = () => {
   const [fullVoucherCoverage, setFullVoucherCoverage] = useState(false);
   const [voucherAppliedCents, setVoucherAppliedCents] = useState(0);
   const [stripeAmountCents, setStripeAmountCents] = useState(0);
-  const [paymentChoice, setPaymentChoice] = useState('full');
-  const [paymentChoiceTouched, setPaymentChoiceTouched] = useState(false);
-  const [splitPaymentOffer, setSplitPaymentOffer] = useState(null);
-  const [futureChargeConsentAccepted, setFutureChargeConsentAccepted] = useState(false);
-  const [fullCardObligationCents, setFullCardObligationCents] = useState(0);
   const [paymentElementReady, setPaymentElementReady] = useState(false);
   const [paymentElementLoadError, setPaymentElementLoadError] = useState(null);
   const [stripeSlowHint, setStripeSlowHint] = useState(false);
@@ -1352,6 +1170,9 @@ const ConfirmBooking = () => {
         if (appliedVoucherCode) {
           payload.voucherCode = appliedVoucherCode;
         }
+        if (winterVillage) {
+          payload.winterVillage = winterVillage;
+        }
         const res = await bookingAPI.quote(payload);
         if (cancelled) return;
         if (res.data.success) {
@@ -1390,7 +1211,8 @@ const ConfirmBooking = () => {
     experienceKeysSorted,
     lockedPromoCode,
     appliedVoucherCode,
-    cabin
+    cabin,
+    winterVillage
   ]);
 
   const handleApplyPromo = useCallback(() => {
@@ -1476,13 +1298,11 @@ const ConfirmBooking = () => {
   useEffect(() => {
     bookingAPI.getConfig()
       .then((res) => {
-        if (res.data?.success && typeof res.data?.data?.stripeEnabled === 'boolean') {
-          setStripeEnabled(res.data.data.stripeEnabled);
-        } else {
-          setStripeEnabled('error');
+        if (res.data?.success && res.data?.data?.stripeEnabled === true) {
+          setStripeEnabled(true);
         }
       })
-      .catch(() => setStripeEnabled('error'));
+      .catch(() => { /* keep stripeEnabled false */ });
   }, []);
 
   // Sync URL when we have dates but URL lacks them (e.g. after restore from sessionStorage)
@@ -1775,7 +1595,7 @@ const ConfirmBooking = () => {
 
   const initializeCheckoutPayment = useCallback(async () => {
     if (!bookingEntityId || !checkIn || !checkOut || !serverQuote) return;
-    if (checkoutSessionV2Enabled) {
+    if (finalizeIntentRequiredForPiEnabled && checkoutSessionV2Enabled) {
       const guestOk =
         !!formData.firstName?.trim() &&
         !!formData.lastName?.trim() &&
@@ -1844,21 +1664,8 @@ const ConfirmBooking = () => {
       if (formData.email?.trim()) {
         payload.guestEmail = formData.email.trim().toLowerCase();
       }
-      if (paymentChoice === 'split' || paymentChoiceTouched) {
-        payload.paymentChoice = paymentChoice === 'split' ? 'split' : 'full';
-      }
-      if (paymentChoice === 'split' && splitPaymentOffer) {
-        payload.splitOfferSnapshotHash = splitPaymentOffer.offerSnapshotHash;
-        if (!futureChargeConsentAccepted) {
-          setCheckoutInitError('Please accept the future installment charge authorization to reserve with a deposit.');
-          return;
-        }
-        payload.futureChargeConsent = {
-          consentVersion: splitPaymentOffer.futureChargeConsent?.consentVersion,
-          consentHash: splitPaymentOffer.futureChargeConsent?.consentHash,
-          acceptedLocale: language || 'en',
-          displayedText: splitPaymentOffer.futureChargeConsent?.displayedText
-        };
+      if (winterVillage) {
+        payload.winterVillage = winterVillage;
       }
       // Optional marketing/quote consents are no longer collected on accommodation checkout.
       payload.quoteDeliveryRequested = false;
@@ -1948,17 +1755,6 @@ const ConfirmBooking = () => {
         const giftCents = Number(res.data.giftVoucherAppliedCents ?? res.data.voucherAppliedCents ?? 0);
         const reportedStripeCents = Number(res.data.stripeAmountCents);
         const nextSessionVersion = Number(res.data.sessionVersion) || 1;
-        const nextSplitPaymentOffer = res.data.splitPaymentOffer || null;
-        setSplitPaymentOffer(nextSplitPaymentOffer);
-        if (!nextSplitPaymentOffer) {
-          setPaymentChoice('full');
-          setFutureChargeConsentAccepted(false);
-        } else if (res.data.paymentChoice === 'split' || res.data.paymentChoice === 'full') {
-          setPaymentChoice(res.data.paymentChoice);
-        }
-        if (Number.isFinite(Number(res.data.fullCardObligationCents))) {
-          setFullCardObligationCents(Number(res.data.fullCardObligationCents));
-        }
 
         setCheckoutId(validation.checkoutId);
         setSessionVersion(nextSessionVersion);
@@ -2023,11 +1819,6 @@ const ConfirmBooking = () => {
       setVoucherRedemptionId(res.data.redemptionId || null);
       setFullVoucherCoverage(Boolean(res.data.fullVoucherCoverage));
       setVoucherAppliedCents(Number(res.data.voucherAppliedCents || 0));
-      setSplitPaymentOffer(res.data.splitPaymentOffer || null);
-      if (!res.data.splitPaymentOffer) {
-        setPaymentChoice('full');
-        setFutureChargeConsentAccepted(false);
-      }
       const reportedStripeCents = Number(res.data.stripeAmountCents);
       if (res.data.clientSecret) {
         if (!Number.isFinite(reportedStripeCents) || reportedStripeCents < 0) {
@@ -2114,10 +1905,6 @@ const ConfirmBooking = () => {
     selectedExpKeys,
     language,
     sessionVersion,
-    paymentChoice,
-    paymentChoiceTouched,
-    splitPaymentOffer,
-    futureChargeConsentAccepted,
     t
   ]);
 
@@ -2240,7 +2027,7 @@ const ConfirmBooking = () => {
     networkError: recoveryNetworkError
   } = useCheckoutRecoveryPolling({
     checkoutId,
-    enabled: checkoutRecoveryUxEnabled && (recoveryActive || paymentMayHaveSucceeded) && Boolean(checkoutId),
+    enabled: checkoutRecoveryUxEnabled && recoveryActive && Boolean(checkoutId),
     onConfirmed: handleRecoveryConfirmed,
     onNeedsReview: handleRecoveryNeedsReview,
     onPaymentFailed: handleRecoveryPaymentFailed
@@ -2256,13 +2043,13 @@ const ConfirmBooking = () => {
     recoveryActive,
     paymentMayHaveSucceeded
   });
-  const recoveryVisible = checkoutRecoveryUxEnabled && hidePaymentControls;
 
   useEffect(() => {
     if (!checkoutRecoveryUxEnabled || !checkoutId) return;
     const stored = readCheckoutRecoveryState(checkoutId);
     if (stored?.paymentMayHaveSucceeded) {
       setPaymentMayHaveSucceeded(true);
+      setRecoveryActive(true);
     }
   }, [checkoutId]);
 
@@ -2285,7 +2072,8 @@ const ConfirmBooking = () => {
       language,
       paymentIntentId,
       attribution: attr,
-      metaClientContext: getMetaClientContextPayload()
+      metaClientContext: getMetaClientContextPayload(),
+      winterVillage
     });
     const response = await bookingAPI.create(bookingData);
     if (response.data.success) {
@@ -2303,7 +2091,7 @@ const ConfirmBooking = () => {
     } else {
       throw new Error(response.data.message || t('confirm.bookingFailed'));
     }
-  }, [bookingEntityId, bookingEntityType, checkIn, checkOut, adults, children, formData, selectedExpKeys, experiences, navigate, lockedPromoCode, appliedVoucherCode, voucherRedemptionId, t, language, checkoutId]);
+  }, [bookingEntityId, bookingEntityType, checkIn, checkOut, adults, children, formData, selectedExpKeys, experiences, navigate, lockedPromoCode, appliedVoucherCode, voucherRedemptionId, t, language, checkoutId, winterVillage]);
 
   /**
    * Batch 2 sequence: persist finalizeIntent → receive hash/version → ensure/sync canonical PI.
@@ -2371,6 +2159,9 @@ const ConfirmBooking = () => {
     if (formData.email?.trim()) {
       ensurePayload.guestEmail = formData.email.trim().toLowerCase();
     }
+    if (winterVillage) {
+      ensurePayload.winterVillage = winterVillage;
+    }
 
     const ensureRes = await bookingAPI.createPaymentIntent(ensurePayload);
     if (!ensureRes.data?.success) {
@@ -2424,7 +2215,8 @@ const ConfirmBooking = () => {
     appliedVoucherCode,
     canonicalPaymentIntentId,
     quoteSnapshotHash,
-    clientSecret
+    clientSecret,
+    winterVillage
   ]);
 
   const handleConfirmAndPay = useCallback(async () => {
@@ -2674,17 +2466,9 @@ const ConfirmBooking = () => {
     shouldBlockCardPaymentPrecheck(serverQuote, { noPaymentRequired, fullVoucherCoverage });
 
   const skipCardPaymentUi = fullVoucherCoverage || (checkoutSessionV2Enabled && noPaymentRequired);
-  const paymentState = resolveBookingPaymentState({
-    recovering: recoveryVisible,
-    skipCardPaymentUi,
-    stripeEnabled,
-    stripeAvailable: Boolean(stripePromise) && !stripeClientError,
-    appliedVoucherCode,
-    clientSecret,
-    checkoutInitLoading,
-    checkoutInitError
-  });
-  const showPaymentElement = Boolean(stripePromise && clientSecret && !skipCardPaymentUi);
+  const showContinueToPayment =
+    (stripeEnabled || appliedVoucherCode) && !skipCardPaymentUi && !clientSecret;
+  const showPaymentElement = stripePromise && clientSecret && !skipCardPaymentUi;
 
   const v2PaymentElementKey = useMemo(() => {
     if (!checkoutSessionV2Enabled || !showPaymentElement) {
@@ -2704,10 +2488,7 @@ const ConfirmBooking = () => {
   }, [paymentPrecheckMessages, pricing]);
 
   const continueToPayDisabled =
-    checkoutInitLoading ||
-    !pricing ||
-    precheckDisabled ||
-    (paymentChoice === 'split' && (!splitPaymentOffer || !futureChargeConsentAccepted));
+    checkoutInitLoading || !pricing || precheckDisabled;
 
   const handlePaymentElementReady = useCallback(() => {
     setPaymentElementReady(true);
@@ -2989,7 +2770,14 @@ const ConfirmBooking = () => {
         {/* Total row */}
         <div className="flex items-center justify-between py-4 border-b border-gray-200">
           <div className="min-w-0 flex-1">
-            <p className="text-sm text-gray-600">{t('confirm.totalPrice')}</p>
+            <p className="text-sm text-gray-600">
+              {winterVillage ? 'TOTAL TO PAY' : t('confirm.totalPrice')}
+            </p>
+            {winterVillage ? (
+              <p className="mt-1 text-xs text-gray-600">
+                You are paying the complete price for this booking.
+              </p>
+            ) : null}
             {quoteLoading ? (
               <p className="font-medium text-gray-500 mt-0.5">{t('confirm.priceUpdating')}</p>
             ) : quoteError ? (
@@ -3031,6 +2819,21 @@ const ConfirmBooking = () => {
           </button>
         </div>
 
+        {/* Cancellation */}
+        <div className="py-4">
+          <p className="font-medium text-gray-900">{t('confirm.freeCancellationTitle')}</p>
+          {checkIn ? (
+            <p className="text-sm text-gray-600 mt-0.5">
+              {t('confirm.freeCancellationBody', {
+                date: formatDate(new Date(checkIn.getFullYear(), checkIn.getMonth(), checkIn.getDate() - 5))
+              })}
+            </p>
+          ) : null}
+          <a href="/cancellation-policy" className="text-sm text-gray-700 underline mt-1 inline-block">
+            {t('confirm.fullPolicyLink')}
+          </a>
+        </div>
+
         <div className="py-4 border-t border-gray-200 space-y-4">
           <label className="flex items-start gap-3 cursor-pointer">
             <input
@@ -3040,29 +2843,15 @@ const ConfirmBooking = () => {
               onChange={(e) => handleFormChange('agreedToTerms', e.target.checked)}
               className="mt-0.5 w-5 h-5 rounded border-gray-300 text-gray-900 focus:ring-gray-900"
             />
-            <span
-              className="text-sm text-gray-800 leading-relaxed"
-              data-testid="confirm-booking-consent"
-            >
-              {t(CONFIRM_BOOKING_CONSENT_BEFORE_KEY)}
-              <Link
-                to={CONFIRM_TERMS_PATH}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline"
-              >
-                {t(CONFIRM_TERMS_LINK_KEY)}
-              </Link>
-              {t(CONFIRM_BOOKING_CONSENT_MIDDLE_KEY)}
-              <Link
-                to={CONFIRM_CANCELLATION_POLICY_PATH}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline"
-              >
-                {t(CONFIRM_CANCELLATION_POLICY_LINK_KEY)}
-              </Link>
-              {t(CONFIRM_BOOKING_CONSENT_AFTER_KEY)}
+            <span className="text-sm text-gray-800 leading-relaxed">
+              I have read and accept the{' '}
+              <Link to="/terms" target="_blank" rel="noopener noreferrer" className="underline">
+                Terms & Conditions
+              </Link>{' '}
+              and{' '}
+              <Link to="/cancellation-policy" target="_blank" rel="noopener noreferrer" className="underline">
+                Cancellation Policy
+              </Link>.
             </span>
           </label>
           <label className="flex items-start gap-3 cursor-pointer">
@@ -3082,31 +2871,7 @@ const ConfirmBooking = () => {
         {/* Payment - Stripe when configured, else pay on arrival */}
         <div className="mt-6 p-6 bg-white rounded-xl border border-gray-200">
           <h2 className="text-lg font-semibold text-gray-900 mb-4">{t('confirm.paymentTitle')}</h2>
-          {splitPaymentOffer && !skipCardPaymentUi ? (
-            <SplitPaymentChoiceOptions
-              offer={splitPaymentOffer}
-              paymentChoice={paymentChoice}
-              fullAmountCents={
-                fullCardObligationCents || stripeAmountCents || splitPaymentOffer.totalCents
-              }
-              consentAccepted={futureChargeConsentAccepted}
-              onPaymentChoiceChange={(choice) => {
-                setPaymentChoiceTouched(true);
-                setPaymentChoice(choice);
-                if (choice === 'full') setFutureChargeConsentAccepted(false);
-                if (clientSecret) {
-                  setClientSecret(null);
-                  setCanonicalPaymentIntentId(null);
-                }
-              }}
-              onConsentChange={setFutureChargeConsentAccepted}
-            />
-          ) : null}
-          {(() => {
-            switch (paymentState.kind) {
-              case 'awaiting-initiation':
-              case 'preparing':
-                return (
+          {showContinueToPayment ? (
             <>
               <button
                 type="button"
@@ -3126,10 +2891,9 @@ const ConfirmBooking = () => {
                 </div>
               ) : null}
             </>
-                );
+          ) : null}
 
-              case 'recovering':
-                return (
+          {checkoutRecoveryUxEnabled && recoveryActive ? (
             <div className="mb-6">
               <CheckoutRecoveryPanel
                 phase={recoveryPanelPhase === 'confirmed' ? 'finalizing' : recoveryPanelPhase}
@@ -3162,16 +2926,10 @@ const ConfirmBooking = () => {
                   Still checking your reservation status…
                 </p>
               ) : null}
-              {paymentState.preparationError ? (
-                <p role="alert" className="mt-3 text-sm text-red-600">
-                  {paymentState.preparationError}
-                </p>
-              ) : null}
             </div>
-                );
+          ) : null}
 
-              case 'collecting-payment':
-                return (
+          {showPaymentElement && !hidePaymentControls ? (
 
             <>
               <p className="text-sm text-gray-600 mb-4">
@@ -3211,10 +2969,9 @@ const ConfirmBooking = () => {
                 <p className="mt-2 text-sm text-red-600">{stripeError}</p>
               )}
             </>
-                );
+          ) : null}
 
-              case 'no-card-required':
-                return (
+          {skipCardPaymentUi && !hidePaymentControls ? (
             <>
               <p className="text-sm text-gray-600 mb-4">
                 {voucherAppliedCents > 0
@@ -3241,10 +2998,9 @@ const ConfirmBooking = () => {
                 </div>
               ) : null}
             </>
-                );
+          ) : null}
 
-              case 'pay-on-arrival':
-                return (
+          {!stripeEnabled && !hidePaymentControls ? (
             <>
               <p className="text-sm text-gray-600 mb-4">
                 {t('confirm.payOnArrivalNote')}
@@ -3271,48 +3027,20 @@ const ConfirmBooking = () => {
                 </div>
               ) : null}
             </>
-                );
-              case 'checking-capability':
-                return <p role="status" className="text-sm text-gray-600">Checking payment availability…</p>;
-              case 'preparation-failed':
-                return (
-                  <div role="alert" className="space-y-3">
-                    <p className="text-sm text-red-600">{paymentState.message}</p>
-                    {paymentState.cardUnavailable ? (
-                      <p className="text-sm text-red-700">
-                        Secure card payment is temporarily unavailable. Please refresh the page or contact support before trying again. Do not submit another booking.
-                      </p>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={paymentState.cardUnavailable
-                        ? () => window.location.reload()
-                        : initializeCheckoutPayment}
-                      disabled={!paymentState.cardUnavailable && continueToPayDisabled}
-                      className="text-sm font-semibold text-[#81887A] underline disabled:opacity-50"
-                    >
-                      {paymentState.cardUnavailable
-                        ? 'Refresh checkout'
-                        : paymentState.message === V2_CHECKOUT_RESTART_MESSAGE
-                          ? 'Continue to secure payment'
-                          : 'Retry'}
-                    </button>
-                  </div>
-                );
-              case 'unavailable':
-                return (
-                  <div role="alert" className="space-y-3 text-sm text-red-700">
-                    <p>Secure card payment is temporarily unavailable. Please refresh the page or contact support before trying again. Do not submit another booking.</p>
-                    <button type="button" onClick={() => window.location.reload()} className="text-sm font-semibold text-[#81887A] underline">
-                      Refresh checkout
-                    </button>
-                  </div>
-                );
-              default:
-                console.error('Unknown booking payment state:', paymentState.kind);
-                return <p role="alert" className="text-sm text-red-700">Payment is unavailable. Please refresh the page or contact support.</p>;
-            }
-          })()}
+          ) : null}
+          {checkoutInitError ? (
+            <div className="mt-3 space-y-2">
+              <p className="text-sm text-red-600">{checkoutInitError}</p>
+              <button
+                type="button"
+                onClick={initializeCheckoutPayment}
+                disabled={checkoutInitLoading || continueToPayDisabled}
+                className="text-sm font-semibold text-[#81887A] underline disabled:opacity-50"
+              >
+                Retry
+              </button>
+            </div>
+          ) : null}
         </div>
         </div>
 

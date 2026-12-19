@@ -10,23 +10,16 @@
 const crypto = require('crypto');
 const validator = require('validator');
 const CheckoutSession = require('../../models/CheckoutSession');
-const CheckoutFinalizationJob = require('../../models/CheckoutFinalizationJob');
-const Booking = require('../../models/Booking');
-const Payment = require('../../models/Payment');
 const featureFlags = require('../../utils/featureFlags');
 const { normalizeReferralCode } = require('../../models/CreatorPartner');
 const { sanitizeMetaClientContext } = require('../../utils/sanitizeMetaClientContext');
 const {
   LEGAL_ACCEPTANCE_TERMS_VERSION,
   LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION,
-  LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL,
-  LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL,
   LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
   isApprovedCheckbox1TextSnapshot
 } = require('../../config/legalAcceptance');
-const { hashQuoteSnapshot, stableStringify } = require('./checkoutSessionSnapshot');
+const { stableStringify } = require('./checkoutSessionSnapshot');
 const {
   CheckoutSessionError,
   CHECKOUT_SESSION_ERROR_CODES
@@ -250,29 +243,6 @@ function buildValidatedFinalizeIntent({ body, requestMeta, capturedAt, quoteSnap
       field: 'legalAcceptance.activityRiskVersion'
     });
   }
-  const cancellationPolicyCode =
-    legal.cancellationPolicyCode == null
-      ? LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE
-      : String(legal.cancellationPolicyCode);
-  const cancellationPolicyVersion =
-    legal.cancellationPolicyVersion == null ? 1 : Number(legal.cancellationPolicyVersion);
-  const cancellationPolicyUrl =
-    legal.cancellationPolicyUrl == null
-      ? LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL
-      : String(legal.cancellationPolicyUrl);
-  const expectedCancellationPolicyUrl =
-    cancellationPolicyVersion === LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION
-      ? LEGAL_ACCEPTANCE_CANCELLATION_POLICY_URL
-      : LEGAL_ACCEPTANCE_LEGACY_CANCELLATION_POLICY_URL;
-  if (
-    cancellationPolicyCode !== LEGAL_ACCEPTANCE_CANCELLATION_POLICY_CODE ||
-    ![1, LEGAL_ACCEPTANCE_CANCELLATION_POLICY_VERSION].includes(cancellationPolicyVersion) ||
-    cancellationPolicyUrl !== expectedCancellationPolicyUrl
-  ) {
-    throw validationError('legalAcceptance cancellation policy mismatch', {
-      field: 'legalAcceptance.cancellationPolicyVersion'
-    });
-  }
   // Exact allowlist only (legacy + approved EN/BG). Preserve the submitted approved string.
   if (!isApprovedCheckbox1TextSnapshot(legal.checkbox1TextSnapshot)) {
     throw validationError('legalAcceptance.checkbox1TextSnapshot mismatch', {
@@ -341,9 +311,6 @@ function buildValidatedFinalizeIntent({ body, requestMeta, capturedAt, quoteSnap
       acceptedActivityRisk: true,
       termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
       activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      cancellationPolicyCode,
-      cancellationPolicyVersion,
-      cancellationPolicyUrl,
       checkbox1TextSnapshot,
       checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
       locale
@@ -470,7 +437,7 @@ function normalizeOptionalAccommodationConsents(body = {}) {
 }
 
 function assertFinalizeIntentAvailableForPi(session) {
-  if (session?.flowVersion !== 'v2') {
+  if (!isFinalizeIntentRequiredForPiEnabled()) {
     return { ok: true, required: false };
   }
   if (!sessionHasCompleteFinalizeIntent(session)) {
@@ -501,16 +468,8 @@ async function ensureFinalizeIntentForPaymentPreparation({
   expectedSessionVersion = null,
   stripe = null
 } = {}) {
-  const paymentRequired =
-    session?.flowVersion === 'v2' &&
-    Number(session?.stripeAmountCents || 0) > 0 &&
-    !['voucher_only_reserved', 'payment_not_required'].includes(String(session?.status || ''));
-  if (!paymentRequired) {
-    return { session, reused: false, persisted: false, skipped: true };
-  }
-
-  // Payment preparation always requires this evidence; rollout flags may only
-  // control the standalone persistence endpoint, never whether a PI is payable.
+  const required = isFinalizeIntentRequiredForPiEnabled();
+  const persistEnabled = isFinalizeIntentPersistEnabled();
   const hasPayload = paymentRequestHasFinalizeIntentPayload(body);
 
   if (sessionHasCompleteFinalizeIntent(session)) {
@@ -543,14 +502,29 @@ async function ensureFinalizeIntentForPaymentPreparation({
     };
   }
 
+  if (!required && !persistEnabled) {
+    return { session, reused: false, persisted: false, skipped: true };
+  }
+
   if (!hasPayload) {
+    if (required) {
+      throw new CheckoutSessionError(
+        CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_REQUIRED,
+        'finalizeIntent is required before creating a payable PaymentIntent',
+        {
+          checkoutId: session?.checkoutId || null,
+          sessionVersion: session?.sessionVersion ?? null
+        }
+      );
+    }
+    return { session, reused: false, persisted: false, skipped: true };
+  }
+
+  if (!persistEnabled && required) {
+    // Strict PI requirement still needs persistence capability.
     throw new CheckoutSessionError(
-      CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_REQUIRED,
-      'finalizeIntent is required before creating a payable PaymentIntent',
-      {
-        checkoutId: session?.checkoutId || null,
-        sessionVersion: session?.sessionVersion ?? null
-      }
+      CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_PERSIST_DISABLED,
+      'Finalize intent persistence is disabled'
     );
   }
 
@@ -570,8 +544,7 @@ async function ensureFinalizeIntentForPaymentPreparation({
           : expectedSessionVersion != null
             ? expectedSessionVersion
             : body?.expectedSessionVersion ?? body?.sessionVersion ?? null,
-      stripe,
-      allowPaymentPreparation: true
+      stripe
     });
 
   try {
@@ -661,12 +634,7 @@ async function retrieveCanonicalPiStatus(stripe, paymentIntentId) {
  * Update Stripe PI metadata finalizeIntentHash when PI is still mutable (requires_*).
  * Does not create a new PaymentIntent.
  */
-async function syncFinalizeIntentHashToPaymentIntent({
-  stripe,
-  session,
-  finalizeIntentHash,
-  allowSucceededRecovery = false
-}) {
+async function syncFinalizeIntentHashToPaymentIntent({ stripe, session, finalizeIntentHash }) {
   const paymentIntentId = session?.canonicalPaymentIntentId;
   if (!paymentIntentId) {
     return { synced: false, reason: 'no_canonical_pi' };
@@ -684,15 +652,11 @@ async function syncFinalizeIntentHashToPaymentIntent({
     );
   }
 
-  if (
-    IMMUTABLE_PI_STATUSES.has(status) &&
-    !(allowSucceededRecovery && status === 'succeeded')
-  ) {
+  if (IMMUTABLE_PI_STATUSES.has(status)) {
     return { synced: false, reason: 'pi_immutable', status };
   }
 
-  const succeededRecovery = allowSucceededRecovery && status === 'succeeded';
-  if (!MUTABLE_PI_STATUSES.has(status) && !succeededRecovery) {
+  if (!MUTABLE_PI_STATUSES.has(status)) {
     throw new CheckoutSessionError(
       CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_METADATA_SYNC_FAILED,
       'Canonical PaymentIntent is not in a mutable status for finalizeIntentHash sync',
@@ -753,180 +717,6 @@ function logFinalizeIntentEvent(event, fields) {
 }
 
 /**
- * Save guest consent for an already-paid, unlinked V2 checkout.
- */
-async function persistPaidCheckoutRecoveryFinalizeIntent({
-  checkoutId,
-  body,
-  requestMeta,
-  stripe
-}) {
-    const normalizedCheckoutId = String(checkoutId || '').trim();
-    if (!normalizedCheckoutId || !stripe?.paymentIntents?.retrieve || !stripe?.paymentIntents?.update) {
-      throw validationError('Paid checkout recovery is unavailable');
-    }
-
-    const session = await CheckoutSession.findOne({ checkoutId: normalizedCheckoutId }).lean();
-    if (!session || session.flowVersion !== 'v2') {
-      throw validationError('Paid checkout recovery session was not found');
-    }
-    if (session.paymentStatus === 'paid' || session.finalizeStatus === 'finalized') {
-      throw new CheckoutSessionError(
-        CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_IMMUTABLE,
-        'This checkout has already completed recovery'
-      );
-    }
-
-    const guestEmail = normalizeEmail(body?.guestInfo?.email);
-    if (!guestEmail || guestEmail !== normalizeEmail(session.guestEmail)) {
-      throw validationError('Guest email does not match this checkout');
-    }
-
-    const paymentIntentId = String(session.canonicalPaymentIntentId || '').trim();
-    if (!paymentIntentId) {
-      throw validationError('The paid checkout has no canonical PaymentIntent');
-    }
-    const [payment, existingBooking, existingJob] = await Promise.all([
-      Payment.findOne({ provider: 'stripe', providerReference: paymentIntentId }).lean(),
-      Booking.findOne({
-        $or: [
-          { checkoutId: normalizedCheckoutId },
-          { stripePaymentIntentId: paymentIntentId },
-          ...(session.bookingId ? [{ _id: session.bookingId }] : [])
-        ]
-      }).lean(),
-      CheckoutFinalizationJob.findOne({ checkoutId: normalizedCheckoutId }).lean()
-    ]);
-
-    if (
-      !payment ||
-      payment.status !== 'paid' ||
-      payment.reservationId ||
-      existingBooking ||
-      existingJob
-    ) {
-      throw validationError('This checkout is not eligible for consent-only recovery');
-    }
-
-    const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
-    const quoteHash = String(session.quoteSnapshotHash || '');
-    const snapshotAmount = Number(
-      session.quoteSnapshot?.stripeAmountCents ?? session.stripeAmountCents
-    );
-    const paymentAmountCents = Math.round(Number(payment.amount) * 100);
-    if (
-      pi.status !== 'succeeded' ||
-      pi.metadata?.checkoutId !== normalizedCheckoutId ||
-      !quoteHash ||
-      pi.metadata?.quoteSnapshotHash !== quoteHash ||
-      hashQuoteSnapshot(session.quoteSnapshot) !== quoteHash ||
-      !Number.isInteger(snapshotAmount) ||
-      snapshotAmount <= 0 ||
-      Number(pi.amount) !== snapshotAmount ||
-      Number(pi.amount_received) !== snapshotAmount ||
-      paymentAmountCents !== snapshotAmount ||
-      String(pi.currency || '').toLowerCase() !== 'eur' ||
-      String(payment.currency || '').toLowerCase() !== 'eur'
-    ) {
-      throw validationError('Paid checkout evidence does not match its immutable quote');
-    }
-
-    const capturedAt = new Date();
-    const intent = buildValidatedFinalizeIntent({
-      body,
-      requestMeta,
-      capturedAt,
-      quoteSnapshot: session.quoteSnapshot
-    });
-    if (intent.guestInfo.email !== guestEmail) {
-      throw validationError('Guest email does not match this checkout');
-    }
-
-    const finalizeIntentHash = hashFinalizeIntent(intent);
-    if (session.finalizeIntent) {
-      if (!materialFinalizeIntentEqual(session.finalizeIntent, intent)) {
-        throw new CheckoutSessionError(
-          CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_IMMUTABLE,
-          'A different recovery consent is already stored'
-        );
-      }
-      const existingHash = String(session.finalizeIntentHash || hashFinalizeIntent(session.finalizeIntent));
-      if (pi.metadata?.finalizeIntentHash && pi.metadata.finalizeIntentHash !== existingHash) {
-        throw validationError('PaymentIntent finalize evidence conflicts with this checkout');
-      }
-      const metadataSync = await syncFinalizeIntentHashToPaymentIntent({
-        stripe,
-        session,
-        finalizeIntentHash: existingHash,
-        allowSucceededRecovery: true
-      });
-      return {
-        checkoutId: normalizedCheckoutId,
-        paymentIntentId,
-        finalizeIntentHash: existingHash,
-        sessionVersion: session.sessionVersion,
-        idempotentReplay: true,
-        noPaymentAttempted: true,
-        metadataSync
-      };
-    }
-
-    if (pi.metadata?.finalizeIntentHash) {
-      throw validationError('PaymentIntent already has conflicting finalize evidence');
-    }
-
-    const expectedVersion = Number(session.sessionVersion) || 1;
-    const updated = await CheckoutSession.findOneAndUpdate(
-      {
-        checkoutId: normalizedCheckoutId,
-        sessionVersion: expectedVersion,
-        paymentStatus: { $ne: 'paid' },
-        canonicalPaymentIntentId: paymentIntentId,
-        finalizeIntent: { $in: [null] },
-        $or: [
-          { finalizeIntentImmutableAt: null },
-          { finalizeIntentImmutableAt: { $exists: false } }
-        ]
-      },
-      {
-        $set: {
-          finalizeIntent: intent,
-          finalizeIntentHash,
-          finalizeIntentCapturedAt: capturedAt,
-          finalizeIntentImmutableAt: capturedAt,
-          guestEmail: intent.guestInfo.email,
-          sessionVersion: expectedVersion + 1
-        }
-      },
-      { new: true }
-    ).lean();
-
-    if (!updated) {
-      throw new CheckoutSessionError(
-        CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_SESSION_VERSION_CONFLICT,
-        'Checkout session changed while saving recovery consent',
-        { checkoutId: normalizedCheckoutId }
-      );
-    }
-
-    const metadataSync = await syncFinalizeIntentHashToPaymentIntent({
-      stripe,
-      session: updated,
-      finalizeIntentHash,
-      allowSucceededRecovery: true
-    });
-    return {
-      checkoutId: normalizedCheckoutId,
-      paymentIntentId,
-      finalizeIntentHash,
-      sessionVersion: updated.sessionVersion,
-      idempotentReplay: false,
-      noPaymentAttempted: true,
-      metadataSync
-    };
-}
-
-/**
  * Persist finalizeIntent on CheckoutSession before payment confirmation.
  */
 async function persistFinalizeIntent({
@@ -934,10 +724,9 @@ async function persistFinalizeIntent({
   body,
   requestMeta,
   expectedSessionVersion = null,
-  stripe = null,
-  allowPaymentPreparation = false
+  stripe = null
 }) {
-  if (!isFinalizeIntentPersistEnabled() && !allowPaymentPreparation) {
+  if (!isFinalizeIntentPersistEnabled()) {
     throw new CheckoutSessionError(
       CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_PERSIST_DISABLED,
       'Finalize intent persistence is disabled'
@@ -1132,7 +921,6 @@ module.exports = {
   ensureFinalizeIntentForPaymentPreparation,
   syncFinalizeIntentHashToPaymentIntent,
   persistFinalizeIntent,
-  persistPaidCheckoutRecoveryFinalizeIntent,
   normalizeExperienceKeys,
   sanitizeAttribution
 };

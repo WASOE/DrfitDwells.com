@@ -24,7 +24,6 @@ const {
   reclaimStaleFinalizeLock,
   acquireFinalizeLock,
   markFinalizeSucceeded,
-  markFinalizeNeedsReview,
   runCheckoutFinalizeOrchestration,
   getFinalizeLockVisibilityMs
 } = require('./checkoutFinalizeService');
@@ -38,27 +37,11 @@ const {
   sessionHasCompleteFinalizeIntent
 } = require('./finalizeIntentService');
 const { hashQuoteSnapshot } = require('./checkoutSessionSnapshot');
-const {
-  getAuthorizedLegacyPaidRecovery,
-  LEGAL_CONSENT_EVIDENCE_MISSING
-} = require('./legacyPaidCheckoutRecoveryEvidence');
 const { formatSofiaDateOnly, normalizeDateToSofiaDayStart } = require('../../utils/dateTime');
 const { enqueuePostFinalizeSideEffects } = require('./checkoutFinalizeSideEffects');
 const {
-  PAID_BOOKING_FINALIZATION_STAGES,
-  recordPaidBookingResolutionIssueSafe,
-  safeErrorSummary
+  PAID_BOOKING_FINALIZATION_STAGES
 } = require('../payments/paidBookingFinalizationObservability');
-const {
-  verifySplitOffSessionPaymentMethod,
-  SplitOffSessionVerificationError
-} = require('../splitPaymentOffSessionVerificationService');
-const { getPaymentChoice } = require('../splitPaymentChoiceService');
-const {
-  reconcileBookingInstallmentsForSplit,
-  BookingInstallmentReconciliationError
-} = require('../bookingInstallmentReconciliationService');
-const BookingInstallment = require('../../models/BookingInstallment');
 
 const DOMAIN_VERIFICATION_CODES = Object.freeze({
   PAYMENT_NOT_SUCCEEDED: 'PAYMENT_NOT_SUCCEEDED',
@@ -74,9 +57,7 @@ const DOMAIN_VERIFICATION_CODES = Object.freeze({
   STRIPE_RETRIEVE_FAILED: 'STRIPE_RETRIEVE_FAILED',
   CONFIRM_BODY_MISMATCH: 'CONFIRM_BODY_MISMATCH',
   ADOPT_FINGERPRINT_MISMATCH: 'ADOPT_FINGERPRINT_MISMATCH',
-  ADOPT_PAYMENT_INTENT_MISMATCH: 'ADOPT_PAYMENT_INTENT_MISMATCH',
-  SPLIT_OFF_SESSION_VERIFICATION_FAILED: 'SPLIT_OFF_SESSION_VERIFICATION_FAILED',
-  INSTALLMENT_RECONCILE_FAILED: 'INSTALLMENT_RECONCILE_FAILED'
+  ADOPT_PAYMENT_INTENT_MISMATCH: 'ADOPT_PAYMENT_INTENT_MISMATCH'
 });
 
 function normalizeCheckoutId(checkoutId) {
@@ -521,8 +502,7 @@ function verifySucceededPaymentIntentAgainstSession({ session, paymentIntent }) 
     }
   }
 
-  const legacyRecovery = getAuthorizedLegacyPaidRecovery(session, piId);
-  if (!sessionHasCompleteFinalizeIntent(session) && !legacyRecovery) {
+  if (!sessionHasCompleteFinalizeIntent(session)) {
     throw throwVerificationFailure(
       DOMAIN_VERIFICATION_CODES.FINALIZE_INTENT_MISSING,
       'finalizeIntent is required for paid checkout finalization',
@@ -530,50 +510,40 @@ function verifySucceededPaymentIntentAgainstSession({ session, paymentIntent }) 
     );
   }
 
-  if (!legacyRecovery) {
-    const sessionFinalizeHash = String(session.finalizeIntentHash || '');
-    const metaFinalizeHash = String(pi.metadata?.finalizeIntentHash || '');
-    if (!sessionFinalizeHash || sessionFinalizeHash !== metaFinalizeHash) {
-      throw throwVerificationFailure(
-        DOMAIN_VERIFICATION_CODES.FINALIZE_INTENT_HASH_MISMATCH,
-        'finalizeIntentHash mismatch between session and PaymentIntent metadata',
-        { paymentIntentId: piId }
-      );
-    }
+  const sessionFinalizeHash = String(session.finalizeIntentHash || '');
+  const metaFinalizeHash = String(pi.metadata?.finalizeIntentHash || '');
+  if (!sessionFinalizeHash || sessionFinalizeHash !== metaFinalizeHash) {
+    throw throwVerificationFailure(
+      DOMAIN_VERIFICATION_CODES.FINALIZE_INTENT_HASH_MISMATCH,
+      'finalizeIntentHash mismatch between session and PaymentIntent metadata',
+      { paymentIntentId: piId }
+    );
+  }
 
-    try {
-      const recomputed = hashFinalizeIntent(session.finalizeIntent);
-      if (recomputed !== sessionFinalizeHash) {
-        throw throwVerificationFailure(
-          DOMAIN_VERIFICATION_CODES.FINALIZE_INTENT_HASH_MISMATCH,
-          'Stored finalizeIntent does not re-hash to finalizeIntentHash',
-          { paymentIntentId: piId }
-        );
-      }
-    } catch (err) {
-      if (err instanceof CheckoutSessionError) throw err;
+  try {
+    const recomputed = hashFinalizeIntent(session.finalizeIntent);
+    if (recomputed !== sessionFinalizeHash) {
       throw throwVerificationFailure(
         DOMAIN_VERIFICATION_CODES.FINALIZE_INTENT_HASH_MISMATCH,
-        'Stored finalizeIntent could not be re-hashed',
+        'Stored finalizeIntent does not re-hash to finalizeIntentHash',
         { paymentIntentId: piId }
       );
     }
+  } catch (err) {
+    if (err instanceof CheckoutSessionError) throw err;
+    throw throwVerificationFailure(
+      DOMAIN_VERIFICATION_CODES.FINALIZE_INTENT_HASH_MISMATCH,
+      'Stored finalizeIntent could not be re-hashed',
+      { paymentIntentId: piId }
+    );
   }
 
   const amountReceived = Number(pi.amount_received != null ? pi.amount_received : pi.amount);
-  const {
-    resolveExpectedChargeCents
-  } = require('../splitPaymentChoiceService');
-  let expectedAmount;
-  try {
-    expectedAmount = Number(resolveExpectedChargeCents(session));
-  } catch {
-    expectedAmount = Number(session.stripeAmountCents);
-  }
+  const expectedAmount = Number(session.stripeAmountCents);
   if (!Number.isFinite(amountReceived) || amountReceived !== expectedAmount) {
     throw throwVerificationFailure(
       DOMAIN_VERIFICATION_CODES.AMOUNT_MISMATCH,
-      'amount_received does not equal expected charge amount for payment choice',
+      'amount_received does not equal CheckoutSession.stripeAmountCents',
       { paymentIntentId: piId, amountReceived, expectedAmount }
     );
   }
@@ -772,13 +742,8 @@ async function buildFinalizeContextFromPersisted({
 }) {
   const snapshot = session.quoteSnapshot || {};
   const intent = session.finalizeIntent || {};
-  const recoveryPaymentIntentId =
-    paymentIntent?.id || session.canonicalPaymentIntentId || null;
-  const legacyRecovery = getAuthorizedLegacyPaidRecovery(
-    session,
-    recoveryPaymentIntentId
-  );
-  if (!sessionHasCompleteFinalizeIntent(session) && needsStripePayment(session) && !legacyRecovery) {
+
+  if (!sessionHasCompleteFinalizeIntent(session) && needsStripePayment(session)) {
     throw new CheckoutSessionError(
       CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_MISSING,
       'finalizeIntent is required for paid checkout finalization'
@@ -821,9 +786,8 @@ async function buildFinalizeContextFromPersisted({
 
   const cabinId = snapshot.cabinId || null;
   const cabinTypeId = snapshot.cabinTypeId || null;
-  const guestInfo =
-    intent.guestInfo || legacyRecovery?.guestIdentitySnapshot || null;
-  const legalAcceptance = legacyRecovery ? null : intent.legalAcceptance || null;
+  const guestInfo = intent.guestInfo || null;
+  const legalAcceptance = intent.legalAcceptance || null;
   const transportOptions = await loadTransportOptions(snapshot);
   const voucherReservationContext = await resolveVoucherReservationContext(session);
 
@@ -874,22 +838,6 @@ async function buildFinalizeContextFromPersisted({
     attribution: intent.attribution || null,
     metaClientContext: intent.metaClientContext || null,
     legalAcceptance,
-    legacyPaidRecoveryAudit: legacyRecovery
-      ? {
-          status: LEGAL_CONSENT_EVIDENCE_MISSING,
-          provenance: legacyRecovery.provenance,
-          reason: legacyRecovery.reason,
-          checkoutId: legacyRecovery.checkoutId,
-          paymentIntentId: legacyRecovery.paymentIntentId,
-          recoveryExecutionId: legacyRecovery.recoveryExecutionId,
-          operatorActorId: legacyRecovery.operatorActorId,
-          approvedAt: legacyRecovery.approvedAt,
-          defectFixCommit: legacyRecovery.defectFixCommit,
-          guestIdentityEvidenceSource:
-            legacyRecovery.guestIdentityEvidenceSource,
-          stripeChargeId: legacyRecovery.stripeChargeId
-        }
-      : null,
     requestMeta: intent.requestMeta || {},
     transportOptions,
     tripType: intent.tripType || null,
@@ -901,7 +849,11 @@ async function buildFinalizeContextFromPersisted({
         : Boolean(snapshot.romanticSetup),
     customTripType: intent.customTripType || null,
     checkoutId: session.checkoutId,
-    finalizeSource: source
+    finalizeSource: source,
+    winterVillage:
+      snapshot.winterVillage && typeof snapshot.winterVillage === 'object'
+        ? snapshot.winterVillage
+        : null
   };
 }
 
@@ -929,25 +881,6 @@ async function adoptExistingBooking({
   const checkoutId = normalizeCheckoutId(session.checkoutId);
 
   assertAdoptableBookingMatches({ booking, session, paymentIntentId });
-
-  if (getPaymentChoice(session) === 'split') {
-    // Adopt / early-existing Booking paths must still converge installments.
-    const Stripe = require('stripe');
-    const { STRIPE_API_VERSION } = require('../../config/stripeApiVersion');
-    const stripeClient = process.env.STRIPE_SECRET_KEY
-      ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION })
-      : null;
-    await assertSplitOffSessionVerifiedForFinalize({
-      stripe: stripeClient,
-      session,
-      paymentIntent: paymentIntentId || session.canonicalPaymentIntentId
-    });
-    await reconcileSplitInstallmentsForFinalizePath({
-      booking,
-      session,
-      paymentIntentId: paymentIntentId || session.canonicalPaymentIntentId
-    });
-  }
 
   const replay = buildFinalizeReplayResponse(session);
   if (replay && String(replay.bookingId) === String(booking._id)) {
@@ -1058,121 +991,6 @@ async function adoptExistingBooking({
 /**
  * Authoritative paid checkout finalization.
  */
-
-async function assertSplitOffSessionVerifiedForFinalize({ stripe, session, paymentIntent }) {
-  if (getPaymentChoice(session) !== 'split') return null;
-  try {
-    const verified = await verifySplitOffSessionPaymentMethod({
-      stripe,
-      session,
-      paymentIntent
-    });
-    if (verified?.paymentMethodId) {
-      const CheckoutSession = require('../../models/CheckoutSession');
-      await CheckoutSession.updateOne(
-        { checkoutId: String(session.checkoutId) },
-        {
-          $set: {
-            stripeReusablePaymentMethodId: verified.paymentMethodId,
-            stripeCustomerId: verified.customerId
-          }
-        }
-      );
-      session.stripeReusablePaymentMethodId = verified.paymentMethodId;
-      session.stripeCustomerId = verified.customerId;
-    }
-    return verified;
-  } catch (err) {
-    await recordPaidBookingResolutionIssueSafe({
-      issueType: 'paid_booking_unknown_failure',
-      errorCode: err.code || DOMAIN_VERIFICATION_CODES.SPLIT_OFF_SESSION_VERIFICATION_FAILED,
-      errorSummary: safeErrorSummary(
-        err.message || 'Split off-session PaymentMethod verification failed'
-      ),
-      paymentIntentId:
-        (paymentIntent && paymentIntent.id) ||
-        session.canonicalPaymentIntentId ||
-        null,
-      checkoutId: session.checkoutId || null,
-      finalizationStage: PAID_BOOKING_FINALIZATION_STAGES.PAYMENT_VERIFIED,
-      failureSource: 'finalize_paid_checkout',
-      stripePaymentVerified: true,
-      extraMetadata: { details: err.details || null }
-    });
-    try {
-      await markFinalizeNeedsReview({
-        checkoutId: session.checkoutId,
-        reason: err.code || DOMAIN_VERIFICATION_CODES.SPLIT_OFF_SESSION_VERIFICATION_FAILED,
-        details: err.details || { message: err.message }
-      });
-    } catch {
-      /* best-effort */
-    }
-    throw throwVerificationFailure(
-      err.code || DOMAIN_VERIFICATION_CODES.SPLIT_OFF_SESSION_VERIFICATION_FAILED,
-      err.message || 'Split off-session PaymentMethod verification failed',
-      err.details || null
-    );
-  }
-}
-
-async function reconcileSplitInstallmentsForFinalizePath({
-  booking,
-  session,
-  paymentIntentId = null
-}) {
-  if (!booking || getPaymentChoice(session) !== 'split') return null;
-  try {
-    return await reconcileBookingInstallmentsForSplit({
-      booking,
-      session,
-      paymentIntentId:
-        paymentIntentId ||
-        booking.stripePaymentIntentId ||
-        session.canonicalPaymentIntentId ||
-        null,
-      BookingInstallmentModel: BookingInstallment
-    });
-  } catch (err) {
-    await recordPaidBookingResolutionIssueSafe({
-      issueType: 'paid_booking_save_failed',
-      errorCode: err.code || DOMAIN_VERIFICATION_CODES.INSTALLMENT_RECONCILE_FAILED,
-      errorSummary: safeErrorSummary(err.message || 'BookingInstallment reconciliation failed'),
-      paymentIntentId:
-        paymentIntentId ||
-        booking.stripePaymentIntentId ||
-        session.canonicalPaymentIntentId ||
-        null,
-      checkoutId: session.checkoutId || null,
-      bookingId: booking._id ? String(booking._id) : null,
-      finalizationStage: PAID_BOOKING_FINALIZATION_STAGES.BOOKING_SAVE,
-      failureSource: 'finalize_paid_checkout',
-      stripePaymentVerified: true,
-      extraMetadata: { details: err.details || null }
-    });
-    try {
-      await markFinalizeNeedsReview({
-        checkoutId: session.checkoutId,
-        reason: err.code || DOMAIN_VERIFICATION_CODES.INSTALLMENT_RECONCILE_FAILED,
-        details: err.details || { message: err.message }
-      });
-    } catch {
-      /* best-effort */
-    }
-    const wrapped = new CheckoutSessionError(
-      CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_USABLE,
-      err.message || 'BookingInstallment reconciliation failed',
-      {
-        checkoutId: session.checkoutId,
-        installmentReconcileCode: err.code || null,
-        details: err.details || null
-      }
-    );
-    wrapped.needsReview = true;
-    throw wrapped;
-  }
-}
-
 async function finalizePaidCheckout({
   checkoutId,
   paymentIntentId = null,
@@ -1208,18 +1026,6 @@ async function finalizePaidCheckout({
   const replay = buildFinalizeReplayResponse(session);
   if (replay) {
     const booking = await BookingModel.findById(replay.bookingId);
-    if (booking && getPaymentChoice(session) === 'split') {
-      await assertSplitOffSessionVerifiedForFinalize({
-        stripe,
-        session,
-        paymentIntent: session.canonicalPaymentIntentId
-      });
-      await reconcileSplitInstallmentsForFinalizePath({
-        booking,
-        session,
-        paymentIntentId: session.canonicalPaymentIntentId
-      });
-    }
     return {
       ok: true,
       bookingId: replay.bookingId,
@@ -1294,13 +1100,6 @@ async function finalizePaidCheckout({
     });
     stripePaymentVerified = true;
     paidFinalizeOverride = true;
-    if (getPaymentChoice(session) === 'split') {
-      await assertSplitOffSessionVerifiedForFinalize({
-        stripe,
-        session,
-        paymentIntent: verifiedPi
-      });
-    }
   } else if (!sessionHasCompleteFinalizeIntent(session)) {
     // Voucher-only / no-payment still needs finalizeIntent when using domain service.
     throw new CheckoutSessionError(
@@ -1446,7 +1245,5 @@ module.exports = {
   assertConfirmBodyMatchesPersisted,
   isLeaseAwareFinalizeSession,
   ensureResourceLeasePaidForFinalize,
-  assertSplitOffSessionVerifiedForFinalize,
-  reconcileSplitInstallmentsForFinalizePath,
   PAID_BOOKING_FINALIZATION_STAGES
 };

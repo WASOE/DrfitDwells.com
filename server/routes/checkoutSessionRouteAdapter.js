@@ -14,6 +14,11 @@ const {
 } = require('../services/checkout/checkoutSessionService');
 const { isCheckoutSessionError, CheckoutSessionError } = require('../services/checkout/checkoutSessionErrors');
 const {
+  publicCapabilityContract,
+  applicationReleaseFromEnv,
+  frontendReleaseFromEnv
+} = require('../../shared/payments/productionPaymentContract.js');
+const {
   CHECKOUT_SESSION_C3_ERROR_HTTP_STATUS,
   mapCheckoutSessionErrorToHttpStatus: mapFinalizeCheckoutSessionErrorToHttpStatus
 } = require('../services/checkout/checkoutFinalizeHttpAdapter');
@@ -28,11 +33,6 @@ const {
   isRetryablePaymentPrepCode,
   applicationRelease
 } = require('../services/checkout/paymentPreparationObservability');
-const {
-  publicCapabilityContract,
-  applicationReleaseFromEnv,
-  frontendReleaseFromEnv
-} = require('../../shared/payments/productionPaymentContract.js');
 
 const ROUTE_AMOUNT_ERROR_CODES = {
   CHECKOUT_INVALID_AMOUNT: 'CHECKOUT_INVALID_AMOUNT',
@@ -157,25 +157,6 @@ async function shouldUseCheckoutSessionV2(checkoutId) {
   return featureFlags.isCheckoutSessionV2Enabled();
 }
 
-async function shouldUseCheckoutSessionV2ForPaymentPreparation(checkoutId) {
-  const normalized =
-    typeof checkoutId === 'string' && checkoutId.trim() ? checkoutId.trim() : null;
-  if (normalized) {
-    const session = await CheckoutSession.findOne({ checkoutId: normalized })
-      .select('flowVersion')
-      .lean();
-    if (session && session.flowVersion !== 'v2') {
-      throw new CheckoutSessionError(
-        CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_NOT_USABLE,
-        'This legacy checkout cannot prepare a new payment. Restart checkout to continue safely.',
-        { checkoutId: normalized }
-      );
-    }
-    if (session) return true;
-  }
-  return featureFlags.isCheckoutSessionV2Enabled();
-}
-
 function buildEnsureQuoteFromPublicResult(quoteResult) {
   return {
     entityType: quoteResult.entityType,
@@ -190,44 +171,8 @@ function buildEnsureQuoteFromPublicResult(quoteResult) {
     voucherAppliedCents: quoteResult.voucherAppliedCents,
     remainingDueCents: quoteResult.remainingDueCents,
     fullVoucherCoverage: quoteResult.fullVoucherCoverage,
-    ratePlan: quoteResult.ratePlan || null
+    winterVillage: quoteResult.winterVillage || null
   };
-}
-
-function formatPublicSplitPaymentPreview(snapshot) {
-  if (!snapshot || !Array.isArray(snapshot.installments) || snapshot.installments.length < 2) {
-    return null;
-  }
-  const checkout = snapshot.installments.find((row) => row.dueRule === 'checkout');
-  const future = snapshot.installments.filter((row) => row.dueRule !== 'checkout');
-  if (!checkout || future.length === 0 || !Number.isInteger(snapshot.totalCents) || snapshot.totalCents < 1) {
-    return null;
-  }
-  return {
-    initialAmountCents: checkout.amountCents,
-    initialPercentBps: Math.round((checkout.amountCents * 10000) / snapshot.totalCents),
-    balanceAmountCents: future.reduce((sum, row) => sum + row.amountCents, 0),
-    balanceDueAtDateOnly: future.length === 1 ? future[0].dueAtDateOnly : null,
-    balanceDueOffsetDays: future.length === 1 ? future[0].dueOffsetDays : null
-  };
-}
-
-async function resolvePublicSplitPaymentPreview(quoteResult, options = {}) {
-  const { resolveSplitPaymentOfferForCheckout } = require('../services/paymentScheduleService');
-  const { formatSofiaDateOnly } = require('../utils/dateTime');
-  const resolved = await resolveSplitPaymentOfferForCheckout({
-    quote: buildEnsureQuoteFromPublicResult(quoteResult),
-    quoteSnapshot: {
-      checkInDateOnly: formatSofiaDateOnly(quoteResult.checkInDate),
-      currency: quoteResult.ratePlan?.currency || 'EUR',
-      voucherAppliedCents: quoteResult.voucherAppliedCents || 0,
-      stayCreditAppliedCents: quoteResult.stayCreditAppliedCents || 0
-    },
-    stripeAmountCents: resolveRemainingCardAmountCents(quoteResult),
-    bookingDateOnly: options.bookingDateOnly || null,
-    deps: options.paymentScheduleDeps || {}
-  });
-  return formatPublicSplitPaymentPreview(resolved.splitPaymentOfferSnapshot);
 }
 
 function formatPublicCheckoutSessionState(state) {
@@ -248,9 +193,7 @@ function formatPublicCheckoutSessionState(state) {
     voucherRedemptionId: state.voucherRedemptionId || null,
     noPaymentRequired:
       sessionStatus === 'voucher_only_reserved' || sessionStatus === 'payment_not_required',
-    expiresAt: state.expiresAt,
-    paymentChoice: state.paymentChoice || 'full',
-    splitPaymentOffer: state.splitPaymentOffer || null
+    expiresAt: state.expiresAt
   };
 }
 
@@ -267,17 +210,11 @@ function formatV2CreatePaymentIntentResponse(dto) {
     canonicalPaymentIntentId: dto.canonicalPaymentIntentId ?? null,
     finalizeIntentHash: dto.finalizeIntentHash ?? null,
     stripeAmountCents: dto.stripeAmountCents,
-    fullCardObligationCents:
-      dto.fullCardObligationCents != null ? dto.fullCardObligationCents : dto.stripeAmountCents,
-    chargeAmountCents:
-      dto.chargeAmountCents != null ? dto.chargeAmountCents : dto.stripeAmountCents,
-    paymentChoice: dto.paymentChoice || 'full',
     giftVoucherAppliedCents: dto.giftVoucherAppliedCents,
     fullVoucherCoverage: Boolean(dto.fullVoucherCoverage),
     voucherRedemptionId: dto.voucherRedemptionId ?? null,
     idempotentReplay: Boolean(dto.idempotentReplay),
-    noPaymentRequired: Boolean(dto.noPaymentRequired),
-    splitPaymentOffer: dto.splitPaymentOffer || null
+    noPaymentRequired: Boolean(dto.noPaymentRequired)
   };
 }
 
@@ -633,12 +570,9 @@ module.exports = {
   mapCheckoutSessionErrorToHttp,
   sendCheckoutSessionError,
   shouldUseCheckoutSessionV2,
-  shouldUseCheckoutSessionV2ForPaymentPreparation,
   assertV2CheckoutSessionCanFinalize,
   NO_PAYMENT_FINALIZE_STATUSES,
   buildEnsureQuoteFromPublicResult,
-  formatPublicSplitPaymentPreview,
-  resolvePublicSplitPaymentPreview,
   formatPublicCheckoutSessionState,
   formatV2CreatePaymentIntentResponse,
   ROUTE_AMOUNT_ERROR_CODES,

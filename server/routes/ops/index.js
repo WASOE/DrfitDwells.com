@@ -19,7 +19,6 @@ const readinessRoutes = require('./modules/readinessRoutes');
 const creatorPartnersRoutes = require('./modules/creatorPartnersRoutes');
 const insightsRoutes = require('./modules/insightsRoutes');
 const conversionRoutes = require('./modules/conversionRoutes');
-const buildEnquiriesRoutes = require('./modules/buildEnquiriesRoutes');
 const promoCodesRoutes = require('./modules/promoCodesRoutes');
 const creatorCommissionsRoutes = require('./modules/creatorCommissionsRoutes');
 const giftVouchersRoutes = require('./modules/giftVouchersRoutes');
@@ -31,7 +30,6 @@ const pushConfigRoutes = require('./modules/pushConfigRoutes');
 const pushHealthRoutes = require('./modules/pushHealthRoutes');
 const confirmationDeliveryHealthRoutes = require('./modules/confirmationDeliveryHealthRoutes');
 const notificationsRoutes = require('./modules/notificationsRoutes');
-const pricingOverridesRoutes = require('./modules/pricingOverridesRoutes');
 
 const router = express.Router();
 
@@ -62,7 +60,6 @@ router.use('/sync', syncRoutes);
 router.use('/payments', paymentsRoutes);
 router.use('/insights', insightsRoutes);
 router.use('/conversion', conversionRoutes);
-router.use('/build-enquiries', buildEnquiriesRoutes);
 router.use('/cabins', cabinsRoutes);
 router.use('/reviews', reviewsRoutes);
 router.use('/communications', communicationsRoutes);
@@ -82,6 +79,5 @@ router.use('/push-health', pushHealthRoutes);
 router.use('/confirmation-delivery-health', confirmationDeliveryHealthRoutes);
 router.use('/push-subscriptions', pushSubscriptionsRoutes);
 router.use('/notifications', notificationsRoutes);
-router.use('/pricing-overrides', pricingOverridesRoutes);
 
 module.exports = router;

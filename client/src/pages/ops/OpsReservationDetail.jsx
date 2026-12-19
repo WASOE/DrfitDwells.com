@@ -7,7 +7,6 @@ import { formatMoneyFromCents } from '../../utils/formatMoney';
 import { OpsEmailPreviewModal } from './components/OpsEmailPreviewModal';
 import { OpsWhatsappPreviewModal } from './components/OpsWhatsappPreviewModal';
 import MoveUnitDialog from './components/MoveUnitDialog';
-import ReassignReservationDialog from './components/ReassignReservationDialog';
 import { buildGmaPreviewRuleOptions } from '../../../../shared/messaging/gmaPreviewRules.js';
 import {
   canCancelReservation,
@@ -31,11 +30,6 @@ import OpsBanner from '../../ops/primitives/OpsBanner';
 import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 import OpsInlineError from '../../ops/primitives/OpsInlineError';
 import OpsStatus from '../../ops/primitives/OpsStatus';
-import OpsSurface, {
-  OpsSurfaceDescription,
-  OpsSurfaceHeader,
-  OpsSurfaceTitle
-} from '../../ops/primitives/OpsSurface';
 import OpsBadge from '../../ops/primitives/OpsBadge';
 import OpsModal from '../../ops/primitives/OpsModal';
 import OpsConfirmDialog from '../../ops/primitives/OpsConfirmDialog';
@@ -213,7 +207,7 @@ export default function OpsReservationDetail() {
 
   const [lifecycleConfirm, setLifecycleConfirm] = useState(null);
   const [reassignOpen, setReassignOpen] = useState(false);
-  const [reassignedTo, setReassignedTo] = useState(null);
+  const [reassignCabinId, setReassignCabinId] = useState('');
   const [blockModal, setBlockModal] = useState(null);
 
 
@@ -1011,6 +1005,18 @@ export default function OpsReservationDetail() {
     }
   };
 
+  const submitReassign = async () => {
+    const toCabinId = (reassignCabinId || '').trim();
+    if (!toCabinId) return;
+    setReassignOpen(false);
+    setReassignCabinId('');
+    await doAction(opsWriteAPI.reassignReservation, id, {
+      toCabinId,
+      acceptExternalHoldWarnings: true,
+      reason: 'ops_reassign'
+    });
+  };
+
   const submitBlockModal = async () => {
     if (!blockModal) return;
     const startDate = (blockModal.startDate || '').trim();
@@ -1114,8 +1120,7 @@ export default function OpsReservationDetail() {
   const reservationStatus = reservation.reservationStatus || '';
   const cabinSummary = data.cabinSummary || null;
   const canCancel = canCancelReservation(session, reservationStatus);
-  const canShowReassign = canShowLegacyReassign(session, cabinSummary, reservation) &&
-    ['pending', 'confirmed'].includes(reservationStatus);
+  const canShowReassign = canShowLegacyReassign(session, cabinSummary, reservation);
   const canShowMoveUnit = canMoveUnit(session, reservationStatus, cabinSummary, reservation);
   const canResolveSettlement = canResolveCancellationSettlement(
     session,
@@ -1177,9 +1182,9 @@ export default function OpsReservationDetail() {
         </div>
 
         {showSettlementCard ? (
-          <OpsSurface className="ops-rd-surface ops-rd-surface--warn">
-            <OpsSurfaceHeader className="ops-rd-surface__head">
-              <OpsSurfaceTitle className="ops-rd-surface__title">Cancellation settlement</OpsSurfaceTitle>
+          <section className="ops-rd-surface ops-rd-surface--warn">
+            <div className="ops-rd-surface__head">
+              <h2 className="ops-rd-surface__title">Cancellation settlement</h2>
               <div className="ops-rd-actions">
                 {canResolveSettlement ? (
                   <OpsButton variant="secondary" onClick={openResolveModal}>
@@ -1192,7 +1197,7 @@ export default function OpsReservationDetail() {
                   </OpsButton>
                 ) : null}
               </div>
-            </OpsSurfaceHeader>
+            </div>
             {canResolveSettlement ? (
               <OpsBanner
                 tone="warning"
@@ -1256,137 +1261,13 @@ export default function OpsReservationDetail() {
                 </Fact>
               ) : null}
             </dl>
-          </OpsSurface>
-        ) : null}
-
-        {data.splitPayment ? (
-          <section className="ops-rd-surface" data-testid="ops-split-payment-panel">
-            <div className="ops-rd-surface__head">
-              <h2 className="ops-rd-surface__title">Split payment</h2>
-            </div>
-            <dl className="ops-rd-facts">
-              <Fact label="Settlement">{data.splitPayment.paymentSettlementStatus || '—'}</Fact>
-              <Fact label="Choice">{data.splitPayment.paymentChoice || '—'}</Fact>
-              <Fact label="Total" numeric>
-                {formatMoneyFromCents(data.splitPayment.totalCents, 'EUR')}
-              </Fact>
-              <Fact label="Paid" numeric>
-                {formatMoneyFromCents(data.splitPayment.paidCents, 'EUR')}
-              </Fact>
-              <Fact label="Remaining" numeric>
-                {formatMoneyFromCents(data.splitPayment.remainingCents, 'EUR')}
-              </Fact>
-              <Fact label="Date transfers">
-                {data.splitPayment.dateTransferCount || 0}
-                {data.splitPayment.allowDateTransfer ? '' : ' (not permitted)'}
-              </Fact>
-            </dl>
-            {data.splitPayment.cancellationReview ? (
-              <div className="ops-rd-note" data-testid="ops-split-cancellation-review">
-                <p>
-                  Payment-failure review: {data.splitPayment.cancellationReview.status}
-                  {data.splitPayment.cancellationReview.installmentSequence
-                    ? ` (installment #${data.splitPayment.cancellationReview.installmentSequence})`
-                    : ''}
-                </p>
-                {data.splitPayment.cancellationReview.status === 'open' ? (
-                  <>
-                    <p className="text-sm opacity-80">
-                      Resolve review does not cancel the booking. Use authorized Cancel to settle.
-                    </p>
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      <OpsButton
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={async () => {
-                          try {
-                            await opsWriteAPI.resolveCancellationReview(id, {
-                              note: 'Resolved from Ops split payment panel'
-                            });
-                            await load();
-                          } catch (e) {
-                            setError(e?.response?.data?.error?.message || e.message || 'Resolve failed');
-                          }
-                        }}
-                      >
-                        Resolve review
-                      </OpsButton>
-                    </div>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
-            <div className="ops-rd-table-wrap">
-              <table className="ops-rd-table">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Amount</th>
-                    <th>Due</th>
-                    <th>Status</th>
-                    <th>Invoice</th>
-                    <th>Retry</th>
-                    <th>Grace</th>
-                    <th>Recovery</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(data.splitPayment.installments || []).map((row) => (
-                    <tr key={row.sequence}>
-                      <td>{row.sequence}</td>
-                      <td>{formatMoneyFromCents(row.amountCents, row.currency || 'EUR')}</td>
-                      <td>{row.dueAtDateOnly || '—'}</td>
-                      <td>{row.status}</td>
-                      <td>{row.stripeInvoiceStatus || '—'}</td>
-                      <td>
-                        {row.nextPaymentAttemptAt
-                          ? String(row.nextPaymentAttemptAt).slice(0, 16).replace('T', ' ')
-                          : '—'}
-                      </td>
-                      <td>
-                        {row.graceEndsAt
-                          ? String(row.graceEndsAt).slice(0, 16).replace('T', ' ')
-                          : '—'}
-                      </td>
-                      <td>
-                        {row.hostedInvoiceUrl ? (
-                          <a
-                            href={row.hostedInvoiceUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="ops-rd-link"
-                          >
-                            Hosted invoice
-                          </a>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            {(data.splitPayment.stayCreditsIssued || []).length ? (
-              <div className="ops-rd-note">
-                <p>Stay credits issued:</p>
-                <ul>
-                  {data.splitPayment.stayCreditsIssued.map((c) => (
-                    <li key={c.code}>
-                      {c.code} — {formatMoneyFromCents(c.issuedCents, 'EUR')} ({c.status})
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
           </section>
         ) : null}
 
         <div className="ops-rd-layout">
           <div className="ops-rd-main">
-            <OpsSurface className="ops-rd-surface">
-              <OpsSurfaceTitle className="ops-rd-surface__title">Reservation actions</OpsSurfaceTitle>
+            <section className="ops-rd-surface">
+              <h2 className="ops-rd-surface__title">Reservation actions</h2>
               <div className="ops-rd-actions">
                 <OpsButton
                   variant="secondary"
@@ -1423,6 +1304,7 @@ export default function OpsReservationDetail() {
                   <OpsButton
                     variant="secondary"
                     onClick={() => {
+                      setReassignCabinId('');
                       setReassignOpen(true);
                     }}
                   >
@@ -1433,10 +1315,10 @@ export default function OpsReservationDetail() {
               {showCompletedNotCancellableNote ? (
                 <p className="ops-rd-note">Completed reservations cannot be cancelled from OPS.</p>
               ) : null}
-            </OpsSurface>
+            </section>
 
-            <OpsSurface className="ops-rd-surface">
-              <OpsSurfaceTitle className="ops-rd-surface__title">Guest detail</OpsSurfaceTitle>
+            <section className="ops-rd-surface">
+              <h2 className="ops-rd-surface__title">Guest detail</h2>
               <div className="ops-rd-field-grid">
                 <OpsTextField
                   label="First name"
@@ -1474,10 +1356,10 @@ export default function OpsReservationDetail() {
                   Save guest contact
                 </OpsButton>
               </div>
-            </OpsSurface>
+            </section>
 
-            <OpsSurface className="ops-rd-surface">
-              <OpsSurfaceTitle className="ops-rd-surface__title">Notes</OpsSurfaceTitle>
+            <section className="ops-rd-surface">
+              <h2 className="ops-rd-surface__title">Notes</h2>
               <div className="ops-rd-field-row">
                 <OpsTextField
                   label="Add reservation note"
@@ -1509,14 +1391,14 @@ export default function OpsReservationDetail() {
                   <p className="ops-rd-note">No notes yet.</p>
                 ) : null}
               </div>
-            </OpsSurface>
+            </section>
 
-            <OpsSurface className="ops-rd-surface">
+            <section className="ops-rd-surface">
               <div>
-                <OpsSurfaceTitle className="ops-rd-surface__title">Cleaning Notes</OpsSurfaceTitle>
-                <OpsSurfaceDescription className="ops-rd-surface__subtitle">
+                <h2 className="ops-rd-surface__title">Cleaning Notes</h2>
+                <p className="ops-rd-surface__subtitle">
                   Internal note for cleaning staff. Shown as a special request on the cleaning calendar.
-                </OpsSurfaceDescription>
+                </p>
               </div>
               <OpsTextarea
                 label="Cleaning notes"
@@ -1539,27 +1421,27 @@ export default function OpsReservationDetail() {
               </div>
               {cleaningNotesMsg ? <OpsBanner tone="success" title={cleaningNotesMsg} /> : null}
               {cleaningNotesError ? <OpsInlineError>{cleaningNotesError}</OpsInlineError> : null}
-            </OpsSurface>
+            </section>
           </div>
 
           <div className="ops-rd-aside">
-            <OpsSurface className="ops-rd-surface">
-              <OpsSurfaceHeader className="ops-rd-surface__head">
+            <section className="ops-rd-surface">
+              <div className="ops-rd-surface__head">
                 <div>
-                  <OpsSurfaceTitle className="ops-rd-surface__title">Guest message automation</OpsSurfaceTitle>
-                  <OpsSurfaceDescription className="ops-rd-surface__subtitle">
+                  <h2 className="ops-rd-surface__title">Guest message automation</h2>
+                  <p className="ops-rd-surface__subtitle">
                     Scheduled jobs can be cancelled from here. Dispatches and comms manual-review items are
                     listed below. Separate from legacy booking lifecycle email.
-                  </OpsSurfaceDescription>
+                  </p>
                 </div>
                 <Link to="/ops/messaging" className="ops-rd-link">
                   Global rules &amp; flags
                 </Link>
-              </OpsSurfaceHeader>
+              </div>
               {messagingLoading ? <OpsLoadingState label="Loading automation data…" /> : null}
               {messagingError ? <OpsInlineError>{messagingError}</OpsInlineError> : null}
 
-              <OpsSurface as="div" variant="inset" className="ops-rd-surface">
+              <div className="ops-rd-surface">
                 <h3 className="ops-rd-section-title">Preview automation message</h3>
                 <p className="ops-rd-note">
                   Compose-only preview using this booking&apos;s data and draft or approved templates. Nothing
@@ -1600,7 +1482,7 @@ export default function OpsReservationDetail() {
                   </OpsButton>
                 </div>
                 {gmaPreviewError ? <OpsInlineError>{gmaPreviewError}</OpsInlineError> : null}
-              </OpsSurface>
+              </div>
 
               {!messagingLoading && messagingSummary ? (
                 <>
@@ -1703,9 +1585,9 @@ export default function OpsReservationDetail() {
                   </div>
                 </>
               ) : null}
-            </OpsSurface>
+            </section>
 
-            <OpsSurface className="ops-rd-surface">
+            <section className="ops-rd-surface">
               <div className="ops-rd-actions">
                 <OpsButton
                   variant="secondary"
@@ -1717,10 +1599,7 @@ export default function OpsReservationDetail() {
                 <OpsButton
                   variant="secondary"
                   size="compact"
-                  onClick={() => {
-                    const resendOperationId = `ops_arrival_resend_${crypto.randomUUID()}`;
-                    doAction(opsWriteAPI.resendArrivalInstructions, id, { resendOperationId });
-                  }}
+                  onClick={() => doAction(opsWriteAPI.resendArrivalInstructions, id)}
                 >
                   Resend
                 </OpsButton>
@@ -1856,20 +1735,20 @@ export default function OpsReservationDetail() {
                   </OpsButton>
                 </div>
               ) : null}
-            </OpsSurface>
+            </section>
 
-            <OpsSurface className="ops-rd-surface">
-              <OpsSurfaceTitle className="ops-rd-surface__title">Context</OpsSurfaceTitle>
+            <section className="ops-rd-surface">
+              <h2 className="ops-rd-surface__title">Context</h2>
               <p className="ops-rd-note">Payment events: {(data.paymentTrail || []).length}</p>
               <p className="ops-rd-note">Payout relevance: {data.payoutRelevance?.payoutCount || 0}</p>
               <p className="ops-rd-note">
                 Hard conflict: {data.conflictContext?.hasHardConflict ? 'yes' : 'no'}
               </p>
               <p className="ops-rd-note">Warning: {data.conflictContext?.hasWarning ? 'yes' : 'no'}</p>
-            </OpsSurface>
+            </section>
 
-            <OpsSurface className="ops-rd-surface">
-              <OpsSurfaceTitle className="ops-rd-surface__title">Availability actions</OpsSurfaceTitle>
+            <section className="ops-rd-surface">
+              <h2 className="ops-rd-surface__title">Availability actions</h2>
               <div className="ops-rd-actions ops-rd-actions--stack">
                 <OpsButton
                   variant="secondary"
@@ -1888,7 +1767,7 @@ export default function OpsReservationDetail() {
                   Add maintenance block
                 </OpsButton>
               </div>
-            </OpsSurface>
+            </section>
           </div>
         </div>
 
@@ -1920,22 +1799,31 @@ export default function OpsReservationDetail() {
           onCancel={() => setLifecycleConfirm(null)}
         />
 
-        {reassignedTo ? <p role="status">
-          Reassigned to {reassignedTo.destinationLabel}. No guest notification was sent.{' '}
-          <Link to={`/ops/reservations/${reassignedTo.targetBookingId}`}>Open replacement reservation</Link>
-          {' '}or <Link to="/ops/calendar">view refreshed calendar</Link>.
-        </p> : null}
-        <ReassignReservationDialog
+        <OpsModal
           open={reassignOpen}
-          reservationId={id}
-          sourceLabel={cabinSummary?.displayName || cabinSummary?.name || 'Current accommodation'}
           onClose={() => setReassignOpen(false)}
-          onSuccess={async result => {
-            setReassignedTo(result);
-            setSuccessMessage(`Reservation reassigned to ${result.destinationLabel}.`);
-            await load();
-          }}
-        />
+          title="Reassign reservation"
+          footer={
+            <div className="ops-rd-modal-footer">
+              <OpsButton variant="secondary" onClick={() => setReassignOpen(false)}>
+                Cancel
+              </OpsButton>
+              <OpsButton
+                disabled={!(reassignCabinId || '').trim()}
+                onClick={() => void submitReassign()}
+              >
+                Reassign
+              </OpsButton>
+            </div>
+          }
+        >
+          <OpsTextField
+            label="Target cabinId"
+            value={reassignCabinId}
+            onChange={(e) => setReassignCabinId(e.target.value)}
+            placeholder="cabinId"
+          />
+        </OpsModal>
 
         <OpsModal
           open={Boolean(blockModal)}

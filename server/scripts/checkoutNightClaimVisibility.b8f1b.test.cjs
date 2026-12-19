@@ -41,12 +41,12 @@ const { evaluateLocationConflicts } = require('../services/ops/domain/locationCo
 const { createBlock, editBlock } = require('../services/ops/domain/availabilityWriteService');
 const { nightDateFromDateOnly } = require('../services/inventory/unitNightClaimService');
 
-const STAY_IN = '2099-10-10';
-const STAY_OUT = '2099-10-12';
-const STAY_MID = '2099-10-11';
-const ADJACENT_IN = '2099-10-12';
-const ADJACENT_OUT = '2099-10-13';
-const LONG_OUT = '2099-10-14';
+const STAY_IN = '2026-10-10';
+const STAY_OUT = '2026-10-12';
+const STAY_MID = '2026-10-11';
+const ADJACENT_IN = '2026-10-12';
+const ADJACENT_OUT = '2026-10-13';
+const LONG_OUT = '2026-10-14';
 
 const NOW = new Date('2026-09-01T12:00:00.000Z');
 const EXPIRES_LIVE = new Date('2026-12-01T12:00:00.000Z');
@@ -679,162 +679,6 @@ describe('B8F1B commercial capacity', () => {
   });
 });
 
-describe('OPS availability block target contract', () => {
-  it('rejects an implicit parent-wide block for multi-unit inventory', async () => {
-    await assert.rejects(
-      () =>
-        createBlock({
-          blockType: 'manual_block',
-          manualBlockPurpose: 'owner_hold',
-          cabinId: parentCabinId,
-          startDate: STAY_IN,
-          endDate: STAY_OUT,
-          ctx: opsCtx()
-        }),
-      (err) =>
-        err.type === 'validation' &&
-        err.status === 400 &&
-        /explicitly request an all-units block/i.test(err.message)
-    );
-    assert.equal(await AvailabilityBlock.countDocuments(), 0);
-    assert.equal(await AuditEvent.countDocuments(), 0);
-  });
-
-  it('stores a unit-specific block against the canonical multi-unit parent', async () => {
-    const created = await createBlock({
-      blockType: 'manual_block',
-      manualBlockPurpose: 'owner_hold',
-      cabinId: parentCabinId,
-      unitId: unitIds[1],
-      targetScope: 'unit',
-      startDate: STAY_IN,
-      endDate: STAY_OUT,
-      ctx: opsCtx()
-    });
-    assert.equal(created.cabinId, String(parentCabinId));
-    assert.equal(created.unitId, String(unitIds[1]));
-    assert.equal(created.targetScope, 'unit');
-
-    const stored = await AvailabilityBlock.findById(created.blockId).lean();
-    assert.equal(String(stored.cabinId), String(parentCabinId));
-    assert.equal(String(stored.unitId), String(unitIds[1]));
-    assert.equal(stored.metadata.availabilityTargetScope, 'unit');
-  });
-
-  it('stores a parent-wide block only with explicit all_units scope', async () => {
-    const created = await createBlock({
-      blockType: 'maintenance',
-      cabinId: parentCabinId,
-      targetScope: 'all_units',
-      startDate: STAY_IN,
-      endDate: STAY_OUT,
-      ctx: opsCtx('POST /api/ops/availability/maintenance-blocks')
-    });
-    assert.equal(created.cabinId, String(parentCabinId));
-    assert.equal(created.unitId, null);
-    assert.equal(created.targetScope, 'all_units');
-
-    const stored = await AvailabilityBlock.findById(created.blockId).lean();
-    assert.equal(stored.blockType, 'maintenance');
-    assert.equal(stored.unitId, null);
-    assert.equal(stored.metadata.availabilityTargetScope, 'all_units');
-  });
-
-  it('rejects CabinType ids as new Cabin targets', async () => {
-    await assert.rejects(
-      () =>
-        createBlock({
-          blockType: 'manual_block',
-          manualBlockPurpose: 'owner_hold',
-          cabinId: cabinTypeId,
-          unitId: unitIds[0],
-          targetScope: 'unit',
-          startDate: STAY_IN,
-          endDate: STAY_OUT,
-          ctx: opsCtx()
-        }),
-      (err) => err.type === 'validation' && /Cabin target not found/.test(err.message)
-    );
-    assert.equal(await AvailabilityBlock.countDocuments(), 0);
-  });
-
-  it('validates manual-block purpose and blocks caller-controlled system metadata', async () => {
-    await assert.rejects(
-      () =>
-        createBlock({
-          blockType: 'manual_block',
-          manualBlockPurpose: 'other',
-          cabinId: luxCabinId,
-          startDate: STAY_IN,
-          endDate: STAY_OUT,
-          ctx: opsCtx()
-        }),
-      (err) => err.type === 'validation' && /operator note is required/i.test(err.message)
-    );
-    await assert.rejects(
-      () =>
-        createBlock({
-          blockType: 'manual_block',
-          manualBlockPurpose: 'not_registered',
-          cabinId: luxCabinId,
-          startDate: STAY_IN,
-          endDate: STAY_OUT,
-          ctx: opsCtx()
-        }),
-      (err) => err.type === 'validation' && /valid purpose/i.test(err.message)
-    );
-    await assert.rejects(
-      () =>
-        createBlock({
-          blockType: 'maintenance',
-          cabinId: luxCabinId,
-          startDate: STAY_IN,
-          endDate: STAY_OUT,
-          metadata: { scope: 'location_wide', conversionAttemptId: 'caller-controlled' },
-          ctx: opsCtx('POST /api/ops/availability/maintenance-blocks')
-        }),
-      (err) => err.type === 'validation' && /System-managed/.test(err.message)
-    );
-    assert.equal(await AvailabilityBlock.countDocuments(), 0);
-  });
-
-  it('rejects units belonging to another cabin type', async () => {
-    const stamp = Date.now();
-    const otherType = await CabinType.create({
-      name: `Other ${stamp}`,
-      slug: `other-${stamp}`,
-      description: 'other',
-      capacity: 2,
-      pricePerNight: 100,
-      minNights: 1,
-      imageUrl: 'https://example.com/other.jpg',
-      location: 'The Valley',
-      propertyKind: 'valley',
-      isActive: true
-    });
-    const otherUnit = await Unit.create({
-      cabinTypeId: otherType._id,
-      unitNumber: `OTHER-${stamp}`,
-      isActive: true
-    });
-    await assert.rejects(
-      () =>
-        createBlock({
-          blockType: 'manual_block',
-          manualBlockPurpose: 'owner_hold',
-          cabinId: parentCabinId,
-          unitId: otherUnit._id,
-          targetScope: 'unit',
-          startDate: STAY_IN,
-          endDate: STAY_OUT,
-          ctx: opsCtx()
-        }),
-      (err) => err.type === 'validation' && /does not belong/i.test(err.message)
-    );
-    assert.equal(await AvailabilityBlock.countDocuments(), 0);
-  });
-});
-
 describe('B8F1B OPS conflicts and writes', () => {
   it('23-25. unit / parent / single-cabin conflict resource mapping', async () => {
     await insertUnitCheckoutClaim({ unitId: unitIds[0], checkoutId: 'co_u0', leaseId: 'lease_u0' });
@@ -949,7 +793,6 @@ describe('B8F1B OPS conflicts and writes', () => {
       () =>
         createBlock({
           blockType: 'manual_block',
-          manualBlockPurpose: 'owner_hold',
           cabinId: luxCabinId,
           startDate: STAY_IN,
           endDate: STAY_OUT,
@@ -994,10 +837,8 @@ describe('B8F1B OPS conflicts and writes', () => {
       () =>
         createBlock({
           blockType: 'manual_block',
-          manualBlockPurpose: 'owner_hold',
           cabinId: parentCabinId,
           unitId: null,
-          targetScope: 'all_units',
           startDate: STAY_IN,
           endDate: STAY_OUT,
           ctx: opsCtx()
@@ -1014,7 +855,6 @@ describe('B8F1B OPS conflicts and writes', () => {
       () =>
         createBlock({
           blockType: 'manual_block',
-          manualBlockPurpose: 'owner_hold',
           cabinId: parentCabinId,
           unitId: unitIds[0],
           startDate: STAY_IN,
@@ -1041,7 +881,6 @@ describe('B8F1B OPS conflicts and writes', () => {
       () =>
         createBlock({
           blockType: 'manual_block',
-          manualBlockPurpose: 'owner_hold',
           cabinId: parentCabinId,
           unitId: unitIds[0],
           startDate: STAY_IN,
@@ -1060,7 +899,6 @@ describe('B8F1B OPS conflicts and writes', () => {
   it('30-32. OPS edit checks proposed dates; rejected edit preserves block and claims', async () => {
     const created = await createBlock({
       blockType: 'manual_block',
-      manualBlockPurpose: 'owner_hold',
       cabinId: luxCabinId,
       startDate: '2026-11-01',
       endDate: '2026-11-03',

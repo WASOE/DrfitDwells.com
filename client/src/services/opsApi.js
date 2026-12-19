@@ -41,8 +41,6 @@ const opsReadAPI = {
   reservationDetail: (id) => api.get(`/ops/reservations/${id}`, { headers: authHeaders() }),
   reallocateCandidates: (id) =>
     api.get(`/ops/reservations/${id}/reallocate-candidates`, { headers: authHeaders() }),
-  rebookCandidates: (id) =>
-    api.get(`/ops/reservations/${id}/rebook-candidates`, { headers: authHeaders() }),
   reservationEmailEvents: (id, params) =>
     api.get(`/ops/reservations/${id}/email-events`, { params, headers: authHeaders() }),
   health: () => api.get('/ops/health/readiness', { headers: authHeaders() }),
@@ -90,8 +88,6 @@ const opsReadAPI = {
     api.post(`/ops/conversion/recovery/${id}/preview`, body, { headers: authHeaders() }),
   conversionRecoveryLinks: (id) =>
     api.post(`/ops/conversion/recovery/${id}/links`, {}, { headers: authHeaders() }),
-  buildEnquiries: (params) => api.get('/ops/build-enquiries', { params, headers: authHeaders() }),
-  buildEnquiryDetail: (id) => api.get(`/ops/build-enquiries/${id}`, { headers: authHeaders() }),
   readinessSummary: () => api.get('/ops/readiness/summary', { headers: authHeaders() }),
   readinessModules: () => api.get('/ops/readiness/modules', { headers: authHeaders() }),
   readinessOverlap: () => api.get('/ops/readiness/overlap', { headers: authHeaders() }),
@@ -152,8 +148,6 @@ export function getOpsPushHealth() {
 }
 
 const opsWriteAPI = {
-  issueManualGiftVoucher: (body) =>
-    api.post('/ops/gift-vouchers/actions/issue-manual', body, { headers: authHeaders() }),
   confirmReservation: (id) => api.post(`/ops/reservations/${id}/actions/confirm`, {}, { headers: authHeaders() }),
   checkInReservation: (id) => api.post(`/ops/reservations/${id}/actions/check-in`, {}, { headers: authHeaders() }),
   completeReservation: (id) => api.post(`/ops/reservations/${id}/actions/complete`, {}, { headers: authHeaders() }),
@@ -166,21 +160,7 @@ const opsWriteAPI = {
     api.post(`/ops/reservations/${id}/actions/resolve-cancellation-settlement`, body, {
       headers: authHeaders()
     }),
-  addCancellationReviewNote: (id, body) =>
-    api.post(`/ops/reservations/${id}/actions/cancellation-review/note`, body, {
-      headers: authHeaders()
-    }),
-  resolveCancellationReview: (id, body = {}) =>
-    api.post(`/ops/reservations/${id}/actions/cancellation-review/resolve`, body, {
-      headers: authHeaders()
-    }),
-  splitDateTransfer: (id, body) =>
-    api.post(`/ops/reservations/${id}/actions/split-date-transfer`, body, {
-      headers: authHeaders()
-    }),
   reassignReservation: (id, payload) => api.post(`/ops/reservations/${id}/actions/reassign`, payload, { headers: authHeaders() }),
-  rebookReservation: (id, payload) =>
-    api.post(`/ops/reservations/${id}/actions/rebook`, payload, { headers: authHeaders() }),
   reallocateReservation: (id, payload) => {
     const body = {
       targetUnitId: payload.targetUnitId,
@@ -220,20 +200,8 @@ const opsWriteAPI = {
     }),
   sendArrivalInstructions: (id) =>
     api.post(`/ops/communications/reservations/${id}/actions/send-arrival-instructions`, {}, { headers: authHeaders() }),
-  /**
-   * Resend requires a stable operationId for durable MessageDispatch idempotency.
-   * Pass the same resendOperationId on retries of the same click; mint a new one for a new resend.
-   */
-  resendArrivalInstructions: (id, payload = {}) => {
-    const operationId =
-      (payload.resendOperationId && String(payload.resendOperationId).trim()) ||
-      `ops_arrival_resend_${crypto.randomUUID()}`;
-    return api.post(
-      `/ops/communications/reservations/${id}/actions/resend-arrival-instructions`,
-      { resendOperationId: operationId },
-      { headers: { ...authHeaders(), 'x-idempotency-key': operationId } }
-    );
-  },
+  resendArrivalInstructions: (id) =>
+    api.post(`/ops/communications/reservations/${id}/actions/resend-arrival-instructions`, {}, { headers: authHeaders() }),
   markArrivalCompleted: (id) =>
     api.post(`/ops/communications/reservations/${id}/actions/mark-arrival-completed`, {}, { headers: authHeaders() }),
   cancelMessagingJob: (jobId, body) =>
@@ -241,8 +209,6 @@ const opsWriteAPI = {
   patchMessagingShadowRuleEnabled: (ruleKey, body) =>
     api.patch(`/ops/messaging/rules/${encodeURIComponent(ruleKey)}/enabled`, body, { headers: authHeaders() }),
   createManualBlock: (payload) => api.post('/ops/availability/manual-blocks', payload, { headers: authHeaders() }),
-  convertManualBlockToReservation: (blockId, payload) =>
-    api.post(`/ops/availability/manual-blocks/${blockId}/convert`, payload, { headers: authHeaders() }),
   editManualBlock: (blockId, payload) =>
     api.post(`/ops/availability/manual-blocks/${blockId}/edit`, payload, { headers: authHeaders() }),
   removeManualBlock: (blockId, reason) =>
@@ -330,9 +296,7 @@ const opsWriteAPI = {
   setOpsUserPassword: (id, password) =>
     api.post(`/ops/users/${id}/password`, { password }, { headers: authHeaders() }),
   resolveManualReviewItem: (id, body) =>
-    api.post(`/ops/manual-review/${id}/resolve`, body, { headers: authHeaders() }),
-  patchBuildEnquiryStatus: (id, status) =>
-    api.patch(`/ops/build-enquiries/${id}`, { status }, { headers: authHeaders() })
+    api.post(`/ops/manual-review/${id}/resolve`, body, { headers: authHeaders() })
 };
 
 export { opsReadAPI, opsWriteAPI, decodeRoleFromToken };

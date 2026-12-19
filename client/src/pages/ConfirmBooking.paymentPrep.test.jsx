@@ -9,10 +9,10 @@ import {
   shouldRetryPaymentPreparation,
   shouldPersistFinalizeIntent,
   adoptCheckoutIdentityFromError,
-  resolveFinalizeIntentInvalidFocusTarget,
-  buildTermsConsentPlainText
+  resolveFinalizeIntentInvalidFocusTarget
 } from './ConfirmBooking';
 import {
+  LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
   LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
   LEGAL_ACCEPTANCE_TERMS_VERSION,
   LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION
@@ -45,16 +45,13 @@ describe('ConfirmBooking payment preparation helpers', () => {
     });
   });
 
-  it('23. legal acceptance snapshots use localized terms consent + shared activity-risk constant', () => {
+  it('23. legal acceptance snapshots use shared constants', () => {
     const payload = buildFinalizeIntentClientPayload({
       formData,
       selectedExpKeys: new Set(),
       language: 'en'
     });
-    expect(payload.legalAcceptance.checkbox1TextSnapshot).toBe(buildTermsConsentPlainText('en'));
-    expect(payload.legalAcceptance.checkbox1TextSnapshot).toBe(
-      'By completing your booking, you agree to our Terms and Cancellation Policy.'
-    );
+    expect(payload.legalAcceptance.checkbox1TextSnapshot).toBe(LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT);
     expect(payload.legalAcceptance.checkbox2TextSnapshot).toBe(LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT);
     expect(payload.legalAcceptance.termsVersion).toBe(LEGAL_ACCEPTANCE_TERMS_VERSION);
     expect(payload.legalAcceptance.activityRiskVersion).toBe(LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION);
@@ -116,24 +113,6 @@ describe('ConfirmBooking payment preparation helpers', () => {
     expect(
       shouldRetryPaymentPreparation({
         response: { status: 409, data: { code: 'FINALIZE_INTENT_SESSION_VERSION_CONFLICT' } }
-      })
-    ).toBe(false);
-  });
-
-  it('restart-classified stale/invalid checkoutId codes are never auto-retried within a single click (prevents an infinite same-identity retry loop; the outer restart handler mints a fresh checkoutId for the next click instead)', () => {
-    expect(
-      shouldRetryPaymentPreparation({
-        response: { status: 409, data: { code: 'FINALIZE_INTENT_IMMUTABLE' } }
-      })
-    ).toBe(false);
-    expect(
-      shouldRetryPaymentPreparation({
-        response: { status: 404, data: { code: 'CHECKOUT_SESSION_NOT_FOUND' } }
-      })
-    ).toBe(false);
-    expect(
-      shouldRetryPaymentPreparation({
-        response: { status: 400, data: { code: 'INVALID_CHECKOUT_ID' } }
       })
     ).toBe(false);
   });

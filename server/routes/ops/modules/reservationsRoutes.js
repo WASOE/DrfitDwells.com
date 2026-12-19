@@ -22,8 +22,6 @@ const {
 } = require('../../../services/ops/domain/reservationWriteService');
 const { reallocateReservation } = require('../../../services/stayChange/reallocateStayChangeService');
 const { rebookReservation } = require('../../../services/stayChange/rebookStayChangeService');
-const { assertRebookEnabled } = require('../../../services/stayChange/rebookWriteGate');
-const { getRebookCandidatesReadModel } = require('../../../services/ops/readModels/rebookCandidatesReadModel');
 const { editGuestContact } = require('../../../services/ops/domain/guestWriteService');
 const {
   previewBookingLifecycleEmail,
@@ -122,14 +120,12 @@ router.post('/manual', async (req, res) => {
   try {
     const data = await createManualReservation({
       cabinId: req.body?.cabinId,
-      unitId: req.body?.unitId || null,
-      cabinTypeId: req.body?.cabinTypeId || null,
       checkInDate: req.body?.checkIn ?? req.body?.checkInDate,
       checkOutDate: req.body?.checkOut ?? req.body?.checkOutDate,
       adults: req.body?.adults,
       children: req.body?.children,
       guestInfo: req.body?.guestInfo,
-      initialStatus: req.body?.initialStatus ?? 'pending',
+      initialStatus: req.body?.initialStatus || 'pending',
       note: req.body?.note,
       acceptExternalHoldWarnings: Boolean(req.body?.acceptExternalHoldWarnings),
       paymentPlaceholderNote: req.body?.paymentPlaceholderNote,
@@ -240,15 +236,6 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-router.get('/:id/rebook-candidates', validateId('id'), async (req, res) => {
-  try {
-    const data = await getRebookCandidatesReadModel(req.params.id, { user: req.user });
-    return res.json({ success: true, data });
-  } catch (error) {
-    return handleDomainError(res, error);
-  }
-});
-
 router.get('/:id/reallocate-candidates', validateId('id'), async (req, res) => {
   try {
     const data = await getReallocateCandidatesReadModel(req.params.id, {
@@ -351,78 +338,6 @@ router.post('/:id/actions/cancel', async (req, res) => {
     return res.json({ success: true, data });
   } catch (error) {
     return handleDomainError(res, error);
-  }
-});
-
-router.post('/:id/actions/cancellation-review/note', validateId('id'), async (req, res) => {
-  try {
-    const {
-      addCancellationReviewNote
-    } = require('../../../services/splitCancellationReviewService');
-    const review = await addCancellationReviewNote({
-      bookingId: req.params.id,
-      text: req.body?.text || req.body?.note || null,
-      actorId: req.user?.id || req.user?.email || 'ops'
-    });
-    return res.json({ success: true, data: { cancellationReview: review } });
-  } catch (error) {
-    const status = error.code === 'NOTE_REQUIRED' || error.code === 'REVIEW_NOT_OPEN' ? 400 : 500;
-    return res.status(status).json({
-      success: false,
-      error: { code: error.code || 'INTERNAL', message: error.message }
-    });
-  }
-});
-
-router.post('/:id/actions/cancellation-review/resolve', validateId('id'), async (req, res) => {
-  try {
-    const {
-      resolveCancellationReview
-    } = require('../../../services/splitCancellationReviewService');
-    const data = await resolveCancellationReview({
-      bookingId: req.params.id,
-      note: req.body?.note || null,
-      actorId: req.user?.id || req.user?.email || 'ops'
-    });
-    // Explicit: does not cancel booking or release inventory.
-    return res.json({
-      success: true,
-      data: {
-        cancellationReview: data.cancellationReview,
-        bookingStatus: data.bookingStatus,
-        cancelled: false
-      }
-    });
-  } catch (error) {
-    const status = error.code === 'REVIEW_MISSING' ? 404 : 400;
-    return res.status(status).json({
-      success: false,
-      error: { code: error.code || 'INTERNAL', message: error.message }
-    });
-  }
-});
-
-router.post('/:id/actions/split-date-transfer', validateId('id'), async (req, res) => {
-  try {
-    const { transferSplitBookingDates } = require('../../../services/splitDateTransferService');
-    const data = await transferSplitBookingDates({
-      bookingId: req.params.id,
-      newCheckIn: req.body?.newCheckIn || req.body?.checkIn,
-      newCheckOut: req.body?.newCheckOut || req.body?.checkOut,
-      actorId: req.user?.id || req.user?.email || 'ops',
-      idempotencyKey: req.body?.idempotencyKey || req.headers['x-idempotency-key'] || null,
-      // Availability must be confirmed by caller-provided authoritative check in service tests;
-      // production ops path requires skipAvailabilityCheck !== true.
-      skipAvailabilityCheck: false,
-      availabilityCheckFn: async () => Boolean(req.body?.availabilityConfirmed === true)
-    });
-    return res.json({ success: true, data });
-  } catch (error) {
-    const status = error.code === 'BOOKING_NOT_FOUND' ? 404 : 409;
-    return res.status(status).json({
-      success: false,
-      error: { code: error.code || 'INTERNAL', message: error.message, details: error.details || null }
-    });
   }
 });
 
@@ -537,11 +452,6 @@ router.post(
     body('waiveUpgradeCents').optional({ nullable: true }).isInt({ min: 0 })
   ],
   async (req, res) => {
-    try {
-      assertRebookEnabled();
-    } catch (error) {
-      return handleDomainError(res, error);
-    }
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({

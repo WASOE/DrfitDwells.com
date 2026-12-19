@@ -26,7 +26,6 @@
     "guides:parse-the-cabin-kml": "node scripts/parseTheCabinKmlToGuideData.js",
     "cleanup:reservation-integrity": "node scripts/reservationIntegrityCleanup.js",
     "cleanup:reservation-integrity:preview": "node scripts/reservationIntegrityCleanup.js --preview-unsafe-blocking --preview-ics-exclusion",
-    "migrate:cleaning-record-indexes": "node scripts/migrateCleaningRecordIndexes.cjs",
     "validate:sync": "node scripts/validateCalendarSync.js",
     "validate:syncscheduler": "node scripts/validateCalendarSyncScheduler.js",
     "maintenance:archive-fixtures": "node scripts/maintenance/archiveFixtureContamination.js",
@@ -52,8 +51,6 @@
     "test:gift-voucher-redemption-lifecycle": "node --test scripts/giftVoucherBookingRedemptionLifecycle.test.cjs scripts/giftVoucherBatch7BookingRedemption.test.cjs",
     "test:gift-voucher-acceptance": "node --test scripts/giftVoucherCustomizationAcceptance.test.cjs",
     "test:gift-voucher-all": "node --test scripts/giftVoucher*.test.cjs",
-    "test:gift-voucher-manual-issuance": "node --test scripts/giftVoucherManualIssuance.test.cjs",
-    "ensure:index:gift-voucher-manual-issuance": "node scripts/ensureGiftVoucherManualIssuanceIndex.cjs",
     "generate:gift-voucher-design-gate": "node scripts/generateGiftVoucherDesignGate.cjs",
     "capture:gift-voucher-design-gate": "node scripts/captureGiftVoucherDesignGateScreenshots.cjs",
     "test:conversion": "node --test scripts/conversionSummaryService.test.cjs",
@@ -115,7 +112,7 @@
     "morgan": "^1.10.1",
     "multer": "^2.0.2",
     "nodemailer": "^7.0.6",
-    "stripe": "22.6.2",
+    "stripe": "^14.25.0",
     "web-push": "^3.6.7"
   },
   "devDependencies": {

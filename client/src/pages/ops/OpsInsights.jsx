@@ -15,7 +15,6 @@ import OpsButton from '../../ops/primitives/OpsButton';
 import OpsBanner from '../../ops/primitives/OpsBanner';
 import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 import OpsMetric, { OpsMetricGroup } from '../../ops/primitives/OpsMetric';
-import OpsSurface, { OpsSurfaceHeader, OpsSurfaceTitle } from '../../ops/primitives/OpsSurface';
 import OpsTable, {
   OpsTableBody,
   OpsTableCell,
@@ -251,7 +250,7 @@ export default function OpsInsights() {
 
       {error ? <OpsBanner tone="danger" body={error} /> : null}
 
-      <OpsSurface className="ops-insights__surface">
+      <section className="ops-insights__surface">
         <div className="ops-insights__kind-row" data-testid="insights-property-kind">
           {PROPERTY_KIND_OPTIONS.map((option) => (
             <OpsButton
@@ -328,14 +327,14 @@ export default function OpsInsights() {
             ))}
           </OpsSelect>
         </OpsFilterBar>
-      </OpsSurface>
+      </section>
 
       {loading ? (
         <OpsLoadingState label="Loading insights..." data-testid="insights-loading" />
       ) : error && !summary ? null : (
         <>
           {totalIssues > 0 ? (
-            <OpsSurface className="ops-insights__surface" data-testid="insights-data-quality">
+            <section className="ops-insights__surface" data-testid="insights-data-quality">
               <OpsBanner tone="warning" title="Data quality attention" />
               <ul className="ops-insights__issue-list">
                 {issues
@@ -347,7 +346,7 @@ export default function OpsInsights() {
                     </li>
                   ))}
               </ul>
-            </OpsSurface>
+            </section>
           ) : null}
 
           <OpsMetricGroup className="ops-insights__metric-group ops-metric-group--display" data-testid="insights-metrics">
@@ -372,12 +371,10 @@ export default function OpsInsights() {
             />
           </OpsMetricGroup>
 
-          <OpsSurface className="ops-insights__surface" data-testid="insights-reconciliation">
-            <OpsSurfaceHeader className="ops-insights__surface-head">
-              <OpsSurfaceTitle as="h3" className="ops-insights__surface-title">
-                Cash reconciliation (read-only)
-              </OpsSurfaceTitle>
-            </OpsSurfaceHeader>
+          <section className="ops-insights__surface" data-testid="insights-reconciliation">
+            <div className="ops-insights__surface-head">
+              <h3 className="ops-insights__surface-title">Cash reconciliation (read-only)</h3>
+            </div>
             <p className="ops-insights__note">
               Additive comparison of commercial value, booking payment snapshot, and linked Stripe
               Payment ledger. Not a full accounting P&amp;L.
@@ -474,10 +471,10 @@ export default function OpsInsights() {
             ) : (
               <p className="ops-insights__empty">Reconciliation unavailable.</p>
             )}
-          </OpsSurface>
+          </section>
 
-          <OpsSurface className="ops-insights__surface" data-testid="insights-channels">
-            <OpsSurfaceTitle as="h3" className="ops-insights__surface-title">Channel breakdown</OpsSurfaceTitle>
+          <section className="ops-insights__surface" data-testid="insights-channels">
+            <h3 className="ops-insights__surface-title">Channel breakdown</h3>
             <OpsTable caption="Channel breakdown">
               <OpsTableHead>
                 <OpsTableRow>
@@ -498,11 +495,11 @@ export default function OpsInsights() {
                 ))}
               </OpsTableBody>
             </OpsTable>
-          </OpsSurface>
+          </section>
 
-          <OpsSurface className="ops-insights__surface" data-testid="insights-bookings">
+          <section className="ops-insights__surface" data-testid="insights-bookings">
             <div className="ops-insights__table-tools">
-              <OpsSurfaceTitle as="h3" className="ops-insights__surface-title">Bookings / stays</OpsSurfaceTitle>
+              <h3 className="ops-insights__surface-title">Bookings / stays</h3>
               <div className="ops-insights__table-filters">
                 <OpsSelect
                   label="Channel"
@@ -612,10 +609,10 @@ export default function OpsInsights() {
                 ) : null}
               </>
             )}
-          </OpsSurface>
+          </section>
 
-          <OpsSurface className="ops-insights__surface" data-testid="insights-inventory-health">
-            <OpsSurfaceTitle as="h3" className="ops-insights__surface-title">Inventory health</OpsSurfaceTitle>
+          <section className="ops-insights__surface" data-testid="insights-inventory-health">
+            <h3 className="ops-insights__surface-title">Inventory health</h3>
             <div className="ops-insights__health-grid">
               <div className="ops-insights__health-item">
                 <p className="ops-insights__health-label">Cabins with propertyKind</p>
@@ -648,7 +645,7 @@ export default function OpsInsights() {
             {summary?.provenance?.paymentSnapshotNote ? (
               <p className="ops-insights__note">{summary.provenance.paymentSnapshotNote}</p>
             ) : null}
-          </OpsSurface>
+          </section>
         </>
       )}
       </div>

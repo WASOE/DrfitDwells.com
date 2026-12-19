@@ -1,0 +1,5 @@
+{
+  "swPath": "client/src/sw.js",
+  "hasNetworkOnly": true,
+  "hasApiPrefix": true
+}

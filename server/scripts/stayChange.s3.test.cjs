@@ -10,8 +10,6 @@ const assert = require('assert/strict');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { fork } = require('node:child_process');
-const { once } = require('node:events');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 
@@ -26,7 +24,6 @@ const UnitNightClaim = require('../models/UnitNightClaim');
 const AvailabilityBlock = require('../models/AvailabilityBlock');
 const AuditEvent = require('../models/AuditEvent');
 const ManualReviewItem = require('../models/ManualReviewItem');
-const StayCreditReservation = require('../models/StayCreditReservation');
 
 const {
   rebookReservation,
@@ -56,7 +53,6 @@ const { computeQuoteFromEntity } = require('../services/bookingQuoteService');
 const { isRebookTransferSettling } = require('../services/stayChange/rebookStayChangeSpine');
 const cutover = require('./stayChangeR1Cutover');
 const { normalizeDateToSofiaDayStart } = require('../utils/dateTime');
-const { getRebookCandidatesReadModel } = require('../services/ops/readModels/rebookCandidatesReadModel');
 
 const SVC_PATH = path.join(__dirname, '../services/stayChange/rebookStayChangeService.js');
 const ROUTE_PATH = path.join(__dirname, '../routes/ops/modules/reservationsRoutes.js');
@@ -64,7 +60,6 @@ const UNIT_MODEL_PATH = path.join(__dirname, '../models/UnitNightClaim.js');
 
 let mongoServer;
 let seq = 0;
-const originalRebookEnabled = process.env.REBOOK_ENABLED;
 
 function sofiaDay(daysAhead) {
   const d = new Date();
@@ -133,7 +128,6 @@ async function seedTypeWithUnits(n = 2, pricePerNight = 100) {
     name: `S3 Parent ${seq}`,
     slug: `s3-parent-${seq}-${crypto.randomBytes(2).toString('hex')}`,
     description: 'parent',
-    inventoryType: 'multi',
     capacity: 4,
     pricePerNight,
     minNights: 1,
@@ -173,50 +167,6 @@ async function attachPaid(booking, cents = null) {
   });
   return booking;
 }
-
-test('foundation: ambiguous refund blocks before StayChange, replacement or inventory mutation', async () => {
-  const source = await seedCabin(100), target = await seedCabin(100);
-  const booking = await makeSingleBooking({ cabin: source });
-  await Payment.updateOne({ reservationId: booking._id }, {
-    $set: { status: 'partial', providerReference: `ch_ambiguous_${booking._id}` }
-  });
-  const claims = await CabinNightClaim.find({ bookingId: booking._id }).lean();
-  const counts = { bookings: await Booking.countDocuments(), changes: await StayChange.countDocuments() };
-  await assert.rejects(rebookReservation({
-    bookingId: booking._id, targetCabinId: target._id,
-    idempotencyKey: idem('ambiguous-refund'), ctx: adminCtx()
-  }), error => codeOf(error) === 'PAYMENT_EVIDENCE_AMBIGUOUS');
-  assert.equal(await Booking.countDocuments(), counts.bookings);
-  assert.equal(await StayChange.countDocuments(), counts.changes);
-  assert.deepEqual(await CabinNightClaim.find({ bookingId: booking._id }).lean(), claims);
-  assert.equal((await Booking.findById(booking._id)).status, 'confirmed');
-});
-
-test('foundation: consumed credit transfers once without changing original ledger or replacement provenance', async () => {
-  const source = await seedCabin(100), target = await seedCabin(100);
-  const booking = await makeSingleBooking({ cabin: source, paid: false });
-  const creditId = new mongoose.Types.ObjectId();
-  booking.stayCreditAppliedCents = 20000;
-  booking.stayCreditId = creditId;
-  await booking.save();
-  await StayCreditReservation.collection.insertOne({
-    bookingId: booking._id, stayCreditId: creditId, status: 'consumed', amountCents: 20000
-  });
-  const ledgerBefore = await StayCreditReservation.findOne({ bookingId: booking._id }).lean();
-  const payload = { bookingId: booking._id, targetCabinId: target._id,
-    idempotencyKey: idem('consumed-credit'), ctx: adminCtx() };
-  const first = await rebookReservation(payload), retry = await rebookReservation(payload);
-  assert.equal(retry.targetBookingId, first.targetBookingId);
-  assert.equal(await StayChange.countDocuments({ bookingId: booking._id }), 1);
-  const sc = await StayChange.findById(first.stayChangeId);
-  assert.equal(sc.money.transferredValueCents, 20000);
-  const replacement = await Booking.findById(first.targetBookingId);
-  assert.equal(String(replacement.settledByStayChangeId), String(sc._id));
-  assert.equal(replacement.status, 'confirmed');
-  assert.equal(replacement.stayCreditAppliedCents || 0, 0);
-  assert.equal(await Payment.countDocuments({ reservationId: replacement._id }), 0);
-  assert.deepEqual(await StayCreditReservation.findOne({ bookingId: booking._id }).lean(), ledgerBefore);
-});
 
 async function makeSingleBooking({
   cabin,
@@ -320,7 +270,6 @@ function assertRebookError(err, expectedCode) {
 
 test.before(async () => {
   process.env.NODE_ENV = 'test';
-  process.env.REBOOK_ENABLED = 'true';
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri(), { serverSelectionTimeoutMS: 10000 });
   await ensureCabinIdx();
@@ -338,7 +287,6 @@ test.beforeEach(async () => {
     Unit.deleteMany({}),
     Cabin.deleteMany({}),
     Payment.deleteMany({}),
-    StayCreditReservation.deleteMany({}),
     AvailabilityBlock.deleteMany({}),
     AuditEvent.collection.deleteMany({}),
     ManualReviewItem.deleteMany({})
@@ -349,113 +297,6 @@ test.beforeEach(async () => {
 test.after(async () => {
   await mongoose.disconnect();
   if (mongoServer) await mongoServer.stop();
-  if (originalRebookEnabled === undefined) delete process.env.REBOOK_ENABLED;
-  else process.env.REBOOK_ENABLED = originalRebookEnabled;
-});
-
-test('reassignment preview: exact dates, named units, capacity and conflicts; no writes', async () => {
-  const source = await seedCabin();
-  const available = await seedCabin();
-  await Cabin.updateOne({ _id: available._id }, { $set: { cabinTypeId: new mongoose.Types.ObjectId() } });
-  const blocked = await seedCabin();
-  const tooSmall = await seedCabin();
-  const cheaper = await seedCabin(50);
-  const inactive = await seedCabin();
-  const fenced = await seedCabin();
-  const multi = await seedTypeWithUnits();
-  await Cabin.updateOne({ _id: tooSmall._id }, { $set: { capacity: 1 } });
-  await Cabin.updateOne({ _id: inactive._id }, { $set: { isActive: false } });
-  const booking = await makeSingleBooking({ cabin: source });
-  await claimCabinNights({
-    cabinId: fenced._id, bookingId: new mongoose.Types.ObjectId(),
-    checkIn: booking.checkIn, checkOut: booking.checkOut, source: 'rebook'
-  });
-  await makeSingleBooking({ cabin: blocked, checkIn: booking.checkIn, checkOut: booking.checkOut });
-  const before = await Booking.findById(booking._id).lean();
-  const payments = await Payment.find({}).lean();
-  const claims = await CabinNightClaim.countDocuments();
-  const preview = await getRebookCandidatesReadModel(booking._id, adminCtx());
-  assert.equal(preview.checkInDateOnly, formatDate(booking.checkIn));
-  assert.equal(preview.checkOutDateOnly, formatDate(booking.checkOut));
-  assert.equal(preview.contractualTotalCents, 20000);
-  assert.equal(preview.transferableValueCents, 20000);
-  const ids = preview.candidates.map(candidate => candidate.id);
-  assert.ok(ids.includes(String(available._id)));
-  assert.ok(preview.candidates.some(candidate => candidate.targetUnitId === String(multi.units[0]._id)));
-  for (const excluded of [source, blocked, tooSmall, cheaper, inactive, fenced]) {
-    assert.ok(!ids.includes(String(excluded._id)));
-  }
-  assert.equal(preview.candidates.find(candidate => candidate.id === String(available._id)).label, available.name);
-  assert.deepEqual(await Booking.findById(booking._id).lean(), before);
-  assert.deepEqual(await Payment.find({}).lean(), payments);
-  assert.equal(await StayChange.countDocuments(), 0);
-  assert.equal(await CabinNightClaim.countDocuments(), claims);
-});
-
-function formatDate(value) {
-  return require('../utils/dateTime').formatSofiaDateOnly(value);
-}
-
-test('reassignment preview: external hold is explicit and mutation rechecks availability', async () => {
-  const source = await seedCabin();
-  const target = await seedCabin();
-  const booking = await makeSingleBooking({ cabin: source });
-  await AvailabilityBlock.create({
-    cabinId: target._id, blockType: 'external_hold', status: 'active',
-    startDate: booking.checkIn, endDate: booking.checkOut, source: 'airbnb', sourceReference: 'preview-hold'
-  });
-  const preview = await getRebookCandidatesReadModel(booking._id, adminCtx());
-  assert.equal(preview.candidates[0].externalHoldWarning, true);
-  await assert.rejects(() => rebookOk(booking, { cabinId: target._id }), error => codeOf(error) === 'EXTERNAL_HOLD_ACK_REQUIRED');
-  await makeSingleBooking({ cabin: target, checkIn: booking.checkIn, checkOut: booking.checkOut });
-  await assert.rejects(() => rebookOk(booking, { cabinId: target._id }, idem('stale'), {
-    acceptExternalHoldWarnings: true
-  }), error => codeOf(error) === 'HARD_CONFLICTS');
-});
-
-test('reassignment preview: permission and source eligibility fail before transfer', async () => {
-  await assert.rejects(() => getRebookCandidatesReadModel(new mongoose.Types.ObjectId(), {
-    user: { role: 'operator' }
-  }), error => error.code === 'PERMISSION_DENIED');
-  const source = await seedCabin();
-  const booking = await makeSingleBooking({ cabin: source });
-  await Booking.updateOne({ _id: booking._id }, { $set: { rebookSourceOwnerId: new mongoose.Types.ObjectId() } });
-  await assert.rejects(() => getRebookCandidatesReadModel(booking._id, adminCtx()),
-    error => codeOf(error) === 'SOURCE_OWNERSHIP_CONFLICT');
-  assert.equal(await StayChange.countDocuments(), 0);
-});
-
-test('reassignment preview: successful command retains guest, dates and financial provenance without notification', async () => {
-  const source = await seedCabin();
-  const target = await seedCabin(120);
-  const booking = await makeSingleBooking({ cabin: source });
-  const beforePayments = await Payment.find({}).lean();
-  const preview = await getRebookCandidatesReadModel(booking._id, adminCtx());
-  const destination = preview.candidates.find(item => item.id === String(target._id));
-  assert.equal(destination.differenceCents, 4000);
-  const key = idem('preview-success');
-  const result = await rebookOk(booking, { cabinId: target._id }, key, { waiveUpgradeCents: destination.differenceCents });
-  assert.equal(result.status, 'completed');
-  const retry = await rebookOk(booking, { cabinId: target._id }, key, { waiveUpgradeCents: destination.differenceCents });
-  assert.equal(retry.targetBookingId, result.targetBookingId);
-  const replacement = await Booking.findById(result.targetBookingId).lean();
-  assert.deepEqual(replacement.guestInfo, booking.toObject().guestInfo);
-  assert.equal(+replacement.checkIn, +booking.checkIn);
-  assert.equal(+replacement.checkOut, +booking.checkOut);
-  assert.equal(replacement.suppressGuestEmail, true);
-  assert.equal(replacement.sendGuestConfirmationEmail, false);
-  assert.deepEqual(await Payment.find({}).lean(), beforePayments);
-});
-
-test('reassignment capacity cannot be bypassed by a direct REBOOK command', async () => {
-  const source = await seedCabin();
-  const target = await seedCabin();
-  target.capacity = 1;
-  await target.save();
-  const booking = await makeSingleBooking({ cabin: source });
-  await assert.rejects(() => rebookOk(booking, { cabinId: target._id }),
-    error => codeOf(error) === 'TARGET_CAPACITY');
-  assert.equal(await StayChange.countDocuments(), 0);
 });
 
 // =============================================================================
@@ -943,244 +784,7 @@ test('S3#38 concurrent duplicate creates one StayChange', async () => {
   assert.ok(fulfilled.length >= 1);
   assert.equal(await StayChange.countDocuments({ kind: KIND, idempotencyKey: key }), 1);
   assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 1);
-  const sc = await StayChange.findOne({ kind: KIND, idempotencyKey: key }).lean();
-  assert.equal(String((await Booking.findById(booking._id)).rebookSourceOwnerId), String(sc._id));
-  assert.equal(sc.status, 'completed');
-  assert.equal(await CabinNightClaim.countDocuments({ bookingId: sc.targetBookingId }), 2);
-  assert.equal(await CabinNightClaim.countDocuments({ bookingId: booking._id }), 0);
 });
-
-function sourceWorker(request, interruptAfterClaim = false, interruptPhase = null) {
-  const child = fork(path.join(__dirname, 'helpers/rebookSourceWorker.cjs'), [], {
-    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
-    env: { ...process.env, NODE_ENV: 'test' }
-  });
-  let stderr = '';
-  child.stderr.on('data', data => { stderr += data; });
-  const messages = [];
-  const waiters = [];
-  child.on('message', message => {
-    const waiter = waiters.shift();
-    if (waiter) waiter.resolve(message);
-    else messages.push(message);
-  });
-  child.on('exit', () => {
-    for (const waiter of waiters.splice(0)) waiter.reject(new Error(`Worker exited: ${stderr}`));
-  });
-  child.send({ uri: mongoServer.getUri(), request: { reason: 's3 reason', ...request }, interruptAfterClaim, interruptPhase });
-  return {
-    child,
-    next: () => messages.length ? Promise.resolve(messages.shift()) : new Promise((resolve, reject) => {
-      waiters.push({ resolve, reject });
-    }),
-    go: () => child.send({ go: true }),
-    stop: async () => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      const exited = once(child, 'exit');
-      child.kill('SIGKILL');
-      await exited;
-    }
-  };
-}
-
-test('source fence: preserved different-key reproduction across two application processes', { timeout: 30000 }, async () => {
-  const source = await seedCabin(100);
-  const targets = [await seedCabin(100), await seedCabin(100)];
-  const booking = await makeSingleBooking({ cabin: source });
-  const paymentsBefore = await Payment.find({}).lean();
-  const workers = targets.map((target, i) => sourceWorker({
-    bookingId: String(booking._id), targetCabinId: String(target._id),
-    idempotencyKey: idem(`source-race-${i}`)
-  }));
-  try {
-    // Both preflights complete before Mongo executes either ownership CAS.
-    assert.deepEqual(await Promise.all(workers.map(worker => worker.next())), [{ ready: true }, { ready: true }]);
-    workers.forEach(worker => worker.go());
-    const results = await Promise.all(workers.map(worker => worker.next()));
-    assert.equal(results.filter(row => row.result?.status === 'completed').length, 1, JSON.stringify(results));
-    assert.equal(results.filter(row => row.error === 'SOURCE_OWNERSHIP_CONFLICT').length, 1);
-    const replacements = await Booking.find({ 'provenance.source': 'stay_change_rebook' }).lean();
-    assert.equal(replacements.length, 1);
-    assert.equal(replacements[0].status, 'confirmed');
-    const sourceAfter = await Booking.findById(booking._id).lean();
-    const winner = await StayChange.findById(sourceAfter.rebookSourceOwnerId).lean();
-    assert.equal(winner.status, 'completed');
-    assert.equal(String(winner.targetBookingId), String(replacements[0]._id));
-    assert.equal(winner.money.transferredValueCents, 20000);
-    assert.equal(await CabinNightClaim.countDocuments({}), 2);
-    assert.equal(await CabinNightClaim.countDocuments({ stayChangeId: winner._id }), 2);
-    assert.deepEqual(await Payment.find({}).lean(), paymentsBefore);
-    const loser = await StayChange.findOne({ bookingId: booking._id, _id: { $ne: winner._id } }).lean();
-    await assert.rejects(() => reconcileRebookStayChange(loser._id, adminCtx()),
-      error => codeOf(error) === 'SOURCE_OWNERSHIP_CONFLICT');
-    await assert.rejects(() => rebookOk(booking, { cabinId: targets[0]._id }, idem('consumed-source')));
-  } finally {
-    await Promise.all(workers.map(worker => worker.stop()));
-  }
-});
-
-test('source fence: process death after atomic claim retains ownership and same operation resumes', { timeout: 30000 }, async () => {
-  const source = await seedCabin(100), target = await seedCabin(100), competitor = await seedCabin(100);
-  const booking = await makeSingleBooking({ cabin: source });
-  const key = idem('crash-source-claim');
-  const worker = sourceWorker({
-    bookingId: String(booking._id), targetCabinId: String(target._id), idempotencyKey: key
-  }, true);
-  try {
-    assert.deepEqual(await worker.next(), { ready: true });
-    worker.go();
-    assert.deepEqual(await worker.next(), { claimed: true });
-  } finally {
-    await worker.stop();
-  }
-  const sc = await StayChange.findOne({ idempotencyKey: key }).lean();
-  assert.equal(sc.status, 'pending');
-  assert.equal(String((await Booking.findById(booking._id)).rebookSourceOwnerId), String(sc._id));
-  assert.equal(await CabinNightClaim.countDocuments({ stayChangeId: sc._id }), 0);
-  assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 0);
-  await assert.rejects(() => rebookOk(booking, { cabinId: competitor._id }, idem('crash-competitor')),
-    error => codeOf(error) === 'SOURCE_OWNERSHIP_CONFLICT');
-  const resumed = await rebookOk(booking, { cabinId: target._id }, key);
-  assert.equal(resumed.status, 'completed');
-  assert.equal(String(resumed.stayChangeId), String(sc._id));
-  assert.equal(await CabinNightClaim.countDocuments({}), 2);
-});
-
-for (const phase of ['inventory_secured', 'replacement', 'replacement_failure', 'before_source_cas', 'after_source_cas', 'source_release_failure']) {
-test(`source fence: same-key second instance completes while first pauses at ${phase}`, { timeout: 30000 }, async () => {
-  const source = await seedCabin(100), target = await seedCabin(100);
-  const booking = await makeSingleBooking({ cabin: source });
-  const paymentsBefore = await Payment.find({}).lean();
-  const key = idem('same-operation-two-instances');
-  const worker = sourceWorker({
-    bookingId: String(booking._id), targetCabinId: String(target._id), idempotencyKey: key
-  }, false, phase);
-  try {
-    assert.deepEqual(await worker.next(), { ready: true });
-    worker.go();
-    assert.deepEqual(await worker.next(), { paused: phase });
-    assert.equal((await rebookOk(booking, { cabinId: target._id }, key)).status, 'completed');
-    worker.go();
-    const result = await worker.next();
-    assert.ok(result.result?.status === 'completed' || result.error === 'OPERATION_ADVANCED', JSON.stringify(result));
-    assert.equal((await rebookOk(booking, { cabinId: target._id }, key)).status, 'completed');
-    const sc = await StayChange.findOne({ idempotencyKey: key }).lean();
-    assert.equal(sc.status, 'completed');
-    assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 1);
-    assert.equal(await CabinNightClaim.countDocuments({ bookingId: sc.targetBookingId }), 2);
-    assert.equal(await CabinNightClaim.countDocuments({ bookingId: booking._id }), 0);
-    assert.deepEqual(await Payment.find({}).lean(), paymentsBefore);
-    assert.equal(await ManualReviewItem.countDocuments({ category: MRI_CATEGORY, entityId: String(sc._id) }), 0);
-  } finally {
-    await worker.stop();
-  }
-});
-}
-
-for (const phase of ['inventory_secured', 'replacement', 'before_source_cas', 'after_source_cas']) {
-  test(`source fence: process death at ${phase} retains exact target and resumes without double transfer`, { timeout: 30000 }, async () => {
-    const source = await seedCabin(100), target = await seedCabin(100), competitor = await seedCabin(100);
-    const booking = await makeSingleBooking({ cabin: source });
-    const paymentsBefore = await Payment.find({}).lean();
-    const key = idem(`crash-${phase}`);
-    const worker = sourceWorker({
-      bookingId: String(booking._id), targetCabinId: String(target._id), idempotencyKey: key
-    }, false, phase);
-    try {
-      assert.deepEqual(await worker.next(), { ready: true });
-      worker.go();
-      assert.deepEqual(await worker.next(), { paused: phase });
-    } finally {
-      await worker.stop();
-    }
-    const sc = await StayChange.findOne({ idempotencyKey: key }).lean();
-    assert.equal(String((await Booking.findById(booking._id)).rebookSourceOwnerId), String(sc._id));
-    assert.equal(await CabinNightClaim.countDocuments({ stayChangeId: sc._id }), 2);
-    await assert.rejects(() => rebookOk(booking, { cabinId: competitor._id }, idem(`compete-${phase}`)));
-    const resumed = await rebookOk(booking, { cabinId: target._id }, key);
-    assert.equal(resumed.status, 'completed');
-    assert.equal(String(resumed.targetBookingId), String(sc.targetBookingId));
-    assert.equal((await rebookOk(booking, { cabinId: target._id }, key)).status, 'completed');
-    assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 1);
-    assert.equal(await CabinNightClaim.countDocuments({}), 2);
-    assert.equal(await CabinNightClaim.countDocuments({ bookingId: sc.targetBookingId }), 2);
-    assert.deepEqual(await Payment.find({}).lean(), paymentsBefore);
-  });
-}
-
-test('source fence: unambiguous historical completed operation adopts its durable source linkage', async () => {
-  const source = await seedCabin(100), target = await seedCabin(100);
-  const booking = await makeSingleBooking({ cabin: source });
-  const result = await rebookOk(booking, { cabinId: target._id }, idem('historical-complete'));
-  await Booking.updateOne({ _id: booking._id }, { $unset: { rebookSourceOwnerId: '' } });
-  assert.equal((await reconcileRebookStayChange(result.stayChangeId, adminCtx())).status, 'completed');
-  assert.equal(String((await Booking.findById(booking._id)).rebookSourceOwnerId), String(result.stayChangeId));
-});
-
-test('source fence: historical competing replacement/claims block adoption even with failed status', async () => {
-  const source = await seedCabin(100), target = await seedCabin(100);
-  const booking = await makeSingleBooking({ cabin: source });
-  const result = await rebookOk(booking, { cabinId: target._id }, idem('historical-ambiguous'));
-  const completed = await StayChange.findById(result.stayChangeId).lean();
-  const { _id, createdAt, updatedAt, __v, ...historical } = completed;
-  const competingId = new mongoose.Types.ObjectId();
-  // Raw insertion models historical evidence, without invoking modern transition guards.
-  await StayChange.collection.insertOne({
-    ...historical, _id: competingId, status: 'failed', idempotencyKey: idem('historical-loser')
-  });
-  await Booking.updateOne({ _id: booking._id }, { $unset: { rebookSourceOwnerId: '' } });
-  await assert.rejects(() => reconcileRebookStayChange(result.stayChangeId, adminCtx()),
-    error => codeOf(error) === 'SOURCE_OWNERSHIP_CONFLICT');
-  assert.equal((await Booking.findById(booking._id)).rebookSourceOwnerId, null);
-  assert.equal(await CabinNightClaim.countDocuments({}), 2);
-  assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 1);
-});
-
-test('source fence: historical committed recovery adopts before projecting the source', async () => {
-  const source = await seedCabin(100), target = await seedCabin(100);
-  const booking = await makeSingleBooking({ cabin: source });
-  const key = idem('historical-committed');
-  const worker = sourceWorker({
-    bookingId: String(booking._id), targetCabinId: String(target._id), idempotencyKey: key
-  }, false, 'before_source_cas');
-  try {
-    assert.deepEqual(await worker.next(), { ready: true });
-    worker.go();
-    assert.deepEqual(await worker.next(), { paused: 'before_source_cas' });
-  } finally {
-    await worker.stop();
-  }
-  const sc = await StayChange.findOne({ idempotencyKey: key }).lean();
-  await Booking.updateOne({ _id: booking._id }, { $unset: { rebookSourceOwnerId: '' } });
-  assert.equal((await reconcileRebookStayChange(sc._id, adminCtx())).status, 'completed');
-  assert.equal(String((await Booking.findById(booking._id)).rebookSourceOwnerId), String(sc._id));
-  assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 1);
-  assert.equal(await CabinNightClaim.countDocuments({}), 2);
-});
-
-for (const corruption of ['foreign-owner', 'different-replacement', 'missing-source-settlement']) {
-  test(`source fence: completed replay rejects ${corruption} without mutation`, async () => {
-    const source = await seedCabin(100), target = await seedCabin(100);
-    const booking = await makeSingleBooking({ cabin: source });
-    const result = await rebookOk(booking, { cabinId: target._id }, idem(corruption));
-    if (corruption === 'foreign-owner') {
-      await Booking.updateOne({ _id: booking._id }, { $set: { rebookSourceOwnerId: new mongoose.Types.ObjectId() } });
-    } else {
-      await Booking.updateOne({ _id: booking._id }, {
-        $unset: { rebookSourceOwnerId: '' },
-        $set: corruption === 'different-replacement'
-          ? { 'cancellationSettlement.replacementBookingId': new mongoose.Types.ObjectId() }
-          : { status: 'confirmed', cancellationSettlement: null }
-      });
-    }
-    const before = await Booking.findById(booking._id).lean();
-    await assert.rejects(() => reconcileRebookStayChange(result.stayChangeId, adminCtx()),
-      error => codeOf(error) === 'SOURCE_OWNERSHIP_CONFLICT');
-    assert.deepEqual(await Booking.findById(booking._id).lean(), before);
-    assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 1);
-    assert.equal(await CabinNightClaim.countDocuments({}), 2);
-  });
-}
 
 test('S3#39 resume inventory_secured creates Booking once', async () => {
   const a = await seedCabin();
@@ -1514,19 +1118,13 @@ test('S3#53 source CAS failure after target → needs_reconciliation', async () 
   assert.equal(sc.status, 'needs_reconciliation');
   assert.ok(captured);
   assert.ok(await Booking.findById(sc.targetBookingId));
-  assert.equal(String((await Booking.findById(booking._id)).rebookSourceOwnerId), String(sc._id));
-  await assert.rejects(() => reconcileRebookStayChange(sc._id, adminCtx()),
-    error => codeOf(error) === 'NEEDS_RECONCILIATION');
-  const competitor = await seedCabin();
-  await assert.rejects(() => rebookOk(booking, { cabinId: competitor._id }, idem('ambiguous-competitor')));
-  assert.equal(await CabinNightClaim.countDocuments({ stayChangeId: sc._id }), 2);
 });
 
 // =============================================================================
 // Compensation
 // =============================================================================
 
-test('S3#54 Booking save fail retains fenced target claims for safe recovery', async () => {
+test('S3#54 Booking save fail compensates only this StayChange claims', async () => {
   const a = await seedCabin();
   const b = await seedCabin();
   const booking = await makeSingleBooking({ cabin: a });
@@ -1550,13 +1148,11 @@ test('S3#54 Booking save fail retains fenced target claims for safe recovery', a
   }
   const sc = await StayChange.findOne({ idempotencyKey: key });
   assert.ok(sc);
-  assert.equal(await CabinNightClaim.countDocuments({ stayChangeId: sc._id }), 2);
-  assert.equal(sc.status, 'inventory_secured');
-  assert.equal(String((await Booking.findById(booking._id)).rebookSourceOwnerId), String(sc._id));
+  assert.equal(await CabinNightClaim.countDocuments({ stayChangeId: sc._id }), 0);
   assert.equal(await CabinNightClaim.countDocuments({ bookingId: booking._id }), 2);
 });
 
-test('S3#55 after replacement failure, retry same key can complete', async () => {
+test('S3#55 after compensate, retry same key can complete', async () => {
   const a = await seedCabin();
   const b = await seedCabin();
   const booking = await makeSingleBooking({ cabin: a });
@@ -1774,8 +1370,6 @@ for (const [adults, children] of GUEST_COMBOS) {
   test(`S3#guests-${adults}-${children} preserved`, async () => {
     const a = await seedCabin();
     const b = await seedCabin();
-    b.capacity = Math.max(4, adults + children);
-    await b.save();
     const booking = await makeSingleBooking({
       cabin: a,
       extras: { adults, children }
@@ -2283,7 +1877,8 @@ test('S3.1#cabin inserted-this-attempt compensation preserves prior claims', asy
   }
   const sc = await StayChange.findOne({ idempotencyKey: key });
   assert.ok(sc);
-  // Re-seed prior-attempt claims explicitly for inventory_secured recovery:
+  // First attempt compensated its inserts (pending) OR left inventory_secured.
+  // Seed "prior attempt A" claims explicitly for inventory_secured resume path:
   sc.status = 'inventory_secured';
   await sc.save();
   await CabinNightClaim.deleteMany({ bookingId: sc.targetBookingId });
@@ -2382,15 +1977,13 @@ test('S3.1#unit inserted-this-attempt compensation preserves prior claims', asyn
   assert.equal((await StayChange.findById(sc._id)).status, 'inventory_secured');
 });
 
-test('S3.1#replacement failure never attempts uncertain inventory compensation', async () => {
+test('S3.1#compensation failure opens MRI without broad release', async () => {
   const a = await seedCabin();
   const b = await seedCabin();
   const booking = await makeSingleBooking({ cabin: a });
   const key = idem('comp-fail');
   const origCreate = Booking.create.bind(Booking);
-  let compensationAttempted = false;
   _testHooks.compensateInsertedTargetClaims = async () => {
-    compensationAttempted = true;
     throw new Error('forced compensate fail');
   };
   Booking.create = async function failBooking(doc) {
@@ -2409,16 +2002,15 @@ test('S3.1#replacement failure never attempts uncertain inventory compensation',
     _testHooks.compensateInsertedTargetClaims = null;
   }
   const sc = await StayChange.findOne({ idempotencyKey: key });
-  assert.equal(sc.status, 'inventory_secured');
-  assert.equal(compensationAttempted, false);
+  assert.equal(sc.status, 'needs_reconciliation');
   assert.ok(await CabinNightClaim.countDocuments({ bookingId: sc.targetBookingId }) >= 1);
   assert.equal(await CabinNightClaim.countDocuments({ bookingId: booking._id }), 2);
   assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 0);
   const mri = await ManualReviewItem.find({ category: MRI_CATEGORY, entityId: String(sc._id) });
-  assert.equal(mri.length, 0);
+  assert.ok(mri.length >= 1);
 });
 
-test('S3.2#unit incomplete durable claims require reconciliation before replacement', async () => {
+test('S3.2#unit mixed subset compensation deletes only attempt B inserts', async () => {
   const src = await seedTypeWithUnits(1, 100);
   const dst = await seedTypeWithUnits(1, 100);
   const booking = await makeMultiBooking({
@@ -2475,8 +2067,7 @@ test('S3.2#unit incomplete durable claims require reconciliation before replacem
   const left = await UnitNightClaim.find({ bookingId: sc.targetBookingId }).lean();
   assert.equal(left.length, priorCount);
   assert.ok(left.some((c) => dateOnlyFromNightDate(c.night) === priorNight));
-  assert.equal((await StayChange.findById(sc._id)).status, 'needs_reconciliation');
-  assert.equal(await Booking.countDocuments({ 'provenance.source': 'stay_change_rebook' }), 0);
+  assert.equal((await StayChange.findById(sc._id)).status, 'inventory_secured');
 });
 
 test('S3.2#experience extras CAS race keeps target and opens MRI', async () => {
@@ -2792,8 +2383,6 @@ test('S3.1#Booking DB round-trip durable fields', async () => {
 test('S3.1#completion invariant dates and guests via durable reload', async () => {
   const a = await seedCabin();
   const b = await seedCabin();
-  b.capacity = 5;
-  await b.save();
   const booking = await makeSingleBooking({
     cabin: a,
     extras: { adults: 3, children: 2 }

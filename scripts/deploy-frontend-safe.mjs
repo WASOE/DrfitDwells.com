@@ -30,12 +30,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import prerenderContract from '../client/scripts/prerender-contract.cjs';
 import {
   buildRemoteRsyncPhases,
   buildRsyncCommand,
   executeLocalPublish,
-  ensureAvifMimeType,
   listHashedAssets,
   mergeReleaseManifest,
   readReleaseManifest,
@@ -144,12 +142,6 @@ if (!fs.existsSync(path.join(distDir, 'index.html'))) {
 if (!fs.existsSync(assetsDir)) {
   fail('client/dist/assets missing.');
 }
-try {
-  prerenderContract.assertProductionArtifacts(distDir);
-  prerenderContract.validateArtifacts(distDir);
-} catch (error) {
-  fail(`Required prerender output is invalid: ${error.message}`);
-}
 
 // ---------------------------------------------------------------------------
 // Release manifest merge — reads are unconditional; writes respect dryRun
@@ -172,19 +164,12 @@ for (const candidate of previousManifestCandidates) {
   if (previousManifest) break;
 }
 
-const releaseIdentifier = String(process.env.VITE_FRONTEND_RELEASE || process.env.GIT_COMMIT || '').trim();
-if (!/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(releaseIdentifier)) {
-  fail('Set VITE_FRONTEND_RELEASE or GIT_COMMIT to the full release commit SHA before publication.');
-}
 const nextManifest = mergeReleaseManifest(
   previousManifest,
-  {
-    ...(previousManifest || {
-      ok: true,
-      buildTimestamp: new Date().toISOString()
-    }),
-    frontendRelease: releaseIdentifier,
-    applicationCommit: releaseIdentifier
+  previousManifest || {
+    ok: true,
+    frontendRelease: process.env.VITE_FRONTEND_RELEASE || null,
+    buildTimestamp: new Date().toISOString()
   },
   assetFiles
 );
@@ -216,14 +201,8 @@ if (webrootEnv) {
   const result = executeLocalPublish({
     distDir,
     webroot: validation.resolved,
-    uploadsDir: path.join(repoRoot, 'uploads'),
     dryRun
   });
-
-  const avifMimeUpdated = ensureAvifMimeType(validation.resolved, { dryRun });
-  console.log(
-    `[deploy-frontend-safe] avif-mime: ${avifMimeUpdated ? (dryRun ? 'would-update' : 'updated') : 'already-configured'}`
-  );
 
   for (const entry of result.log) {
     console.log(`[deploy-frontend-safe] ${entry.phase}: ${entry.files} files${entry.dryRun ? ' (dry-run)' : ''}`);

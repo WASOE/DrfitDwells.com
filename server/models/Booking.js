@@ -80,14 +80,6 @@ const cancellationSettlementSchema = new mongoose.Schema(
         { _id: false }
       ),
       default: null
-    },
-    /**
-     * SP7: deterministic split installment allocation (stay credit / cash / forfeit / voids).
-     * Stored as Mixed so allocations remain auditable without schema churn.
-     */
-    splitSettlement: {
-      type: mongoose.Schema.Types.Mixed,
-      default: undefined
     }
   },
   { _id: false }
@@ -229,21 +221,6 @@ const bookingSchema = new mongoose.Schema({
       required: false,
       trim: true
     },
-    cancellationPolicyCode: {
-      type: String,
-      required: false,
-      trim: true
-    },
-    cancellationPolicyVersion: {
-      type: Number,
-      required: false,
-      min: 1
-    },
-    cancellationPolicyUrl: {
-      type: String,
-      required: false,
-      trim: true
-    },
     acceptedAt: {
       type: Date,
       required: false
@@ -289,15 +266,6 @@ const bookingSchema = new mongoose.Schema({
       trim: true
     }
   },
-  legalConsentEvidenceStatus: {
-    type: String,
-    enum: ['recorded', 'missing_due_to_checkout_incident'],
-    default: null
-  },
-  legalConsentEvidenceAudit: {
-    type: mongoose.Schema.Types.Mixed,
-    default: null
-  },
   totalPrice: {
     type: Number,
     required: true,
@@ -333,129 +301,6 @@ const bookingSchema = new mongoose.Schema({
     type: Number,
     default: 0,
     min: [0, 'stripePaidAmountCents cannot be negative']
-  },
-  /**
-   * SP5: settlement vs commercial total. Kept separate from booking.status.
-   * - paid_in_full: card (+voucher) covers commercial obligation
-   * - partially_paid: split initial paid; future installments outstanding
-   * - not_required: no card charge (e.g. full voucher)
-   */
-  paymentSettlementStatus: {
-    type: String,
-    enum: ['paid_in_full', 'partially_paid', 'not_required'],
-    default: null
-  },
-  /**
-   * SP5: immutable chosen split schedule (copied from CheckoutSession offer on select).
-   * Absent for full-pay bookings.
-   */
-  chosenPaymentScheduleSnapshot: {
-    type: mongoose.Schema.Types.Mixed,
-    default: null
-  },
-  chosenPaymentScheduleSnapshotHash: {
-    type: String,
-    trim: true,
-    default: null
-  },
-  futureChargeConsent: {
-    type: new mongoose.Schema(
-      {
-        consentVersion: { type: Number, min: 1 },
-        consentHash: { type: String, trim: true },
-        acceptedAt: { type: Date },
-        acceptedLocale: { type: String, trim: true, maxlength: 32 },
-        displayedText: { type: String, trim: true, maxlength: 4000 }
-      },
-      { _id: false }
-    ),
-    default: null
-  },
-  stripeCustomerId: {
-    type: String,
-    trim: true,
-    default: null
-  },
-  stripeReusablePaymentMethodId: {
-    type: String,
-    trim: true,
-    default: null
-  },
-  /**
-   * SP6: ops-only unpaid installment review. Never auto-cancels or releases inventory.
-   */
-  cancellationReview: {
-    type: new mongoose.Schema(
-      {
-        status: {
-          type: String,
-          enum: ['open', 'resolved'],
-          default: 'open'
-        },
-        reason: { type: String, trim: true, default: null },
-        installmentSequence: { type: Number, min: 1, default: null },
-        installmentId: {
-          type: mongoose.Schema.Types.ObjectId,
-          ref: 'BookingInstallment',
-          default: null
-        },
-        openedAt: { type: Date, default: null },
-        resolvedAt: { type: Date, default: null },
-        resolvedNote: { type: String, trim: true, default: null },
-        notes: {
-          type: [
-            new mongoose.Schema(
-              {
-                at: { type: Date, default: Date.now },
-                actorId: { type: String, trim: true, default: null },
-                text: { type: String, trim: true, required: true, maxlength: 2000 }
-              },
-              { _id: false }
-            )
-          ],
-          default: undefined
-        }
-      },
-      { _id: false }
-    ),
-    default: null
-  },
-  /**
-   * SP7: successful date transfers (V1 max one). Append-only history.
-   */
-  dateTransferCount: {
-    type: Number,
-    default: 0,
-    min: 0
-  },
-  dateTransferHistory: {
-    type: [mongoose.Schema.Types.Mixed],
-    default: undefined
-  },
-  /**
-   * SP7B: durable resumable date-transfer operation (prepare → stripe → commit).
-   * Booking dates remain unchanged until status === committed.
-   */
-  dateTransferOperation: {
-    type: mongoose.Schema.Types.Mixed,
-    default: null
-  },
-  /** SP7: stay credit applied at checkout (disables split; reduces card obligation). */
-  stayCreditAppliedCents: {
-    type: Number,
-    default: 0,
-    min: [0, 'stayCreditAppliedCents cannot be negative']
-  },
-  stayCreditId: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'StayCredit',
-    default: null
-  },
-  stayCreditCode: {
-    type: String,
-    trim: true,
-    uppercase: true,
-    default: null
   },
   totalValueCents: {
     type: Number,
@@ -541,28 +386,7 @@ const bookingSchema = new mongoose.Schema({
         intakeRevision: { type: Number, default: 1 },
         lastTransitionAt: { type: Date, default: null },
         lastTransition: { type: String, trim: true, default: null },
-        createdByRoute: { type: String, trim: true, default: null },
-        convertedFromAvailabilityBlockId: {
-          type: mongoose.Schema.Types.ObjectId,
-          ref: 'AvailabilityBlock',
-          default: null
-        },
-        convertedAt: { type: Date, default: null },
-        conversionHooks: {
-          status: {
-            type: String,
-            enum: ['pending', 'processing', 'completed', 'failed'],
-            default: null
-          },
-          attemptCount: { type: Number, default: 0 },
-          processingLeaseAt: { type: Date, default: null },
-          processingOwner: { type: String, trim: true, maxlength: 80, default: null },
-          completedAt: { type: Date, default: null },
-          lastFailureAt: { type: Date, default: null },
-          lastErrorCode: { type: String, trim: true, maxlength: 80, default: null },
-          completedSteps: { type: [String], default: [] },
-          sendGuestConfirmationEmail: { type: Boolean, default: false }
-        }
+        createdByRoute: { type: String, trim: true, default: null }
       },
       { _id: false }
     ),
@@ -571,12 +395,6 @@ const bookingSchema = new mongoose.Schema({
   cancellationSettlement: {
     type: cancellationSettlementSchema,
     default: undefined
-  },
-  /** Permanent source-operation fence: only its REBOOK may consume this booking. */
-  rebookSourceOwnerId: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'StayChange',
-    default: null
   },
   /**
    * REBOOK-S2: replacement Booking → StayChange financial link only.
@@ -665,25 +483,6 @@ const bookingSchema = new mongoose.Schema({
   sendGuestConfirmationEmail: {
     type: Boolean,
     default: null
-  },
-  /**
-   * Arrival Communications V2 automation state (PR2).
-   * scheduleGeneration fences concurrent schedule writers.
-   * communicationRevision is the durable correction identity (not a content hash).
-   */
-  arrivalCommsV2: {
-    type: new mongoose.Schema(
-      {
-        scheduleGeneration: { type: Number, default: 0, min: 0 },
-        communicationRevision: { type: Number, default: 0, min: 0 },
-        lastCommunicatedRevision: { type: Number, default: null },
-        lastCommunicatedStateKey: { type: String, trim: true, default: null },
-        coalesceUntil: { type: Date, default: null },
-        pendingCorrectionRevision: { type: Number, default: null }
-      },
-      { _id: false }
-    ),
-    default: undefined
   },
   /** First-touch marketing params captured on the client (attribution / ads). */
   attribution: {
@@ -806,8 +605,7 @@ const bookingSchema = new mongoose.Schema({
         packageInclusions: { type: mongoose.Schema.Types.Mixed, default: null },
         participants: { type: mongoose.Schema.Types.Mixed, default: null },
         facilitySelections: { type: mongoose.Schema.Types.Mixed, default: null },
-        cancellationPolicy: { type: mongoose.Schema.Types.Mixed, default: null },
-        nightlyPricing: { type: mongoose.Schema.Types.Mixed, default: null }
+        cancellationPolicy: { type: mongoose.Schema.Types.Mixed, default: null }
       },
       { _id: false }
     ),
@@ -821,16 +619,6 @@ const bookingSchema = new mongoose.Schema({
 bookingSchema.index({ cabinId: 1, checkIn: 1, checkOut: 1 });
 bookingSchema.index({ cabinTypeId: 1, checkIn: 1, checkOut: 1 });
 bookingSchema.index({ unitId: 1, checkIn: 1, checkOut: 1 });
-bookingSchema.index(
-  { 'provenance.convertedFromAvailabilityBlockId': 1 },
-  {
-    unique: true,
-    name: 'booking_conversion_source_block_unique_v1',
-    partialFilterExpression: {
-      'provenance.convertedFromAvailabilityBlockId': { $type: 'objectId' }
-    }
-  }
-);
 bookingSchema.index({ status: 1 });
 bookingSchema.index({ 'guestInfo.email': 1 });
 bookingSchema.index(

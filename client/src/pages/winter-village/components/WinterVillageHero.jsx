@@ -8,6 +8,11 @@ import WinterVillageImage from './WinterVillageImage';
 export default function WinterVillageHero({ onViewPackage, onExplorePackages }) {
   const { hero, products, productOrder } = useWinterVillageLocale();
 
+  const ctaForProduct = (product) => {
+    const key = product.heroSelectorCtaKey;
+    return (key && hero[key]) || product.actionLabel || hero.primaryCta;
+  };
+
   return (
     <section className="wv-hero" aria-labelledby="wv-hero-title">
       <div className="wv-hero-media" aria-hidden="true">
@@ -27,7 +32,7 @@ export default function WinterVillageHero({ onViewPackage, onExplorePackages }) 
             <button type="button" className="wv-btn wv-btn--light" onClick={onExplorePackages}>
               {hero.primaryCta}
             </button>
-            <p className="wv-hero-note">{hero.trustLine}</p>
+            <p className="wv-hero-note">{hero.directBookingLine}</p>
           </div>
         </div>
 
@@ -50,17 +55,22 @@ export default function WinterVillageHero({ onViewPackage, onExplorePackages }) 
                       className="wv-btn wv-btn--solid wv-hero-option-cta"
                       onClick={() => onViewPackage(id)}
                     >
-                      {hero.selectorCta}
+                      {ctaForProduct(product)}
                     </button>
                   </li>
                 );
               })}
             </ul>
 
+            <div className="wv-hero-ratings" data-wv-hero-ratings="true">
+              <p className="wv-hero-ratings-line">{hero.trustLine}</p>
+              <p className="wv-hero-ratings-note">{hero.ratingsNote}</p>
+            </div>
+
             <p className="wv-hero-card-footer">{hero.selectorFooter}</p>
           </div>
 
-          <p className="wv-hero-note wv-hero-note--mobile">{hero.trustLine}</p>
+          <p className="wv-hero-note wv-hero-note--mobile">{hero.directBookingLine}</p>
         </div>
       </div>
     </section>

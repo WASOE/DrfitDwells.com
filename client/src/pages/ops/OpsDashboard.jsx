@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChevronRight, CircleAlert } from 'lucide-react';
+import { CircleAlert } from 'lucide-react';
 import { opsReadAPI } from '../../services/opsApi';
 import { formatMoneyFromCents } from '../../utils/formatMoney';
 import ManualReviewResolveAction from '../../components/ops/ManualReviewResolveAction';
@@ -11,10 +11,7 @@ import OpsStatus from '../../ops/primitives/OpsStatus';
 import OpsBanner from '../../ops/primitives/OpsBanner';
 import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 import OpsMetric, { OpsMetricGroup } from '../../ops/primitives/OpsMetric';
-import OpsSurface, { OpsSurfaceHeader, OpsSurfaceTitle } from '../../ops/primitives/OpsSurface';
 import { resolveOpsStatus } from '../../ops/status/opsStatusRegistry';
-import { useOpsSession } from '../../context/OpsSessionContext';
-import { canCreateManualReservation } from './utils/opsReservationPermissions';
 import OpsDashboardPushAttention from './OpsDashboardPushAttention';
 import './OpsDashboard.css';
 
@@ -123,17 +120,6 @@ function formatGrossBooked(value) {
 function formatWebhookLastSeen(value) {
   if (!value) return '—';
   return String(value).slice(0, 19);
-}
-
-function dashboardDate(now = new Date()) {
-  return {
-    dateTime: now.toISOString().slice(0, 10),
-    label: new Intl.DateTimeFormat('en-GB', {
-      weekday: 'long',
-      day: 'numeric',
-      month: 'long'
-    }).format(now)
-  };
 }
 
 function pageHealthState(dashboard, freshness) {
@@ -258,20 +244,10 @@ function AlertRow({ alert, onResolved }) {
 }
 
 function DashboardHeader({ health }) {
-  const date = dashboardDate();
   return (
     <OpsPageHeader
       title="Dashboard"
-      description={
-        <>
-          <time className="ops-dashboard-context-date" dateTime={date.dateTime}>
-            {date.label}
-          </time>
-          <span className="ops-dashboard-context-summary">
-            Who arrives, stays, leaves, and what needs attention.
-          </span>
-        </>
-      }
+      description="Who arrives, stays, leaves, and what needs attention."
       metaPlacement="inline"
       meta={
         health ? (
@@ -291,7 +267,7 @@ function DashboardHeader({ health }) {
   );
 }
 
-function QuickLinks({ canCreate }) {
+function QuickLinks() {
   return (
     <nav className="ops-dashboard-links" aria-label="Dashboard shortcuts">
       <Link className="ops-button ops-button--secondary ops-button--compact ops-dashboard-links__link" to="/ops/reservations">
@@ -303,108 +279,45 @@ function QuickLinks({ canCreate }) {
       <Link className="ops-button ops-button--secondary ops-button--compact ops-dashboard-links__link" to="/ops/payments">
         Payments
       </Link>
-      <Link
-        className="ops-button ops-button--secondary ops-button--compact ops-dashboard-links__link ops-dashboard-links__utility"
-        to="/ops/sync"
-      >
+      <Link className="ops-button ops-button--secondary ops-button--compact ops-dashboard-links__link" to="/ops/sync">
         Sync
       </Link>
-      <Link
-        className="ops-button ops-button--secondary ops-button--compact ops-dashboard-links__link ops-dashboard-links__utility"
-        to={COMMS_HREF}
-      >
+      <Link className="ops-button ops-button--secondary ops-button--compact ops-dashboard-links__link" to={COMMS_HREF}>
         Comms
       </Link>
-      {canCreate ? (
-        <Link
-          className="ops-button ops-button--primary ops-button--compact ops-dashboard-links__link ops-dashboard-links__new-booking"
-          to="/ops/reservations?create=1"
-          data-testid="ops-dashboard-new-booking"
-        >
-          New booking
-        </Link>
-      ) : null}
     </nav>
-  );
-}
-
-function DashboardDisclosure({ title, defaultOpen, className, testId, contentId, children }) {
-  const [open, setOpen] = useState(defaultOpen);
-
-  return (
-    <OpsSurface className={className} data-testid={testId}>
-      <OpsSurfaceHeader
-        as="button"
-        type="button"
-        className={`ops-dashboard-disclosure-header${open ? ' ops-dashboard-disclosure-header--open' : ''}`}
-        aria-expanded={open}
-        aria-controls={contentId}
-        onClick={() => setOpen((current) => !current)}
-      >
-        <OpsSurfaceTitle className="ops-dashboard-surface__title">{title}</OpsSurfaceTitle>
-        <ChevronRight className="ops-dashboard-disclosure-chevron" aria-hidden="true" focusable="false" />
-      </OpsSurfaceHeader>
-      {open ? (
-        <div id={contentId} className="ops-dashboard-disclosure-content">
-          {children}
-        </div>
-      ) : null}
-    </OpsSurface>
   );
 }
 
 function StayPulse({ pulse }) {
   return (
-    <DashboardDisclosure
+    <section
       className="ops-dashboard-surface ops-dashboard-surface--pulse ops-dashboard-surface--stay"
-      testId="ops-dashboard-pulse-stay"
-      title="Stay/business pulse"
-      defaultOpen={false}
-      contentId="ops-dashboard-pulse-stay-content"
+      data-testid="ops-dashboard-pulse-stay"
     >
+      <h2 className="ops-dashboard-surface__title">Stay/business pulse</h2>
       <OpsMetricGroup className="ops-dashboard-metric-group ops-metric-group--display">
-        <OpsMetric
-          label="Bookings MTD"
-          value={pulse?.bookingsMTD ?? 0}
-          className="ops-dashboard-business-metric ops-dashboard-business-metric--bookings"
-        />
+        <OpsMetric label="Bookings MTD" value={pulse?.bookingsMTD ?? 0} />
         <OpsMetric
           label="Gross booked MTD"
           value={formatGrossBooked(pulse?.grossBookedMTD ?? pulse?.bookingValueMTD ?? 0)}
-          className="ops-dashboard-business-metric ops-dashboard-business-metric--gross"
         />
-        <OpsMetric
-          label="Paid active stays"
-          value={pulse?.activePaidCount ?? 0}
-          className="ops-dashboard-business-metric ops-dashboard-business-metric--paid"
-        />
-        <OpsMetric
-          label="Open payment active stays"
-          value={pulse?.activeUnpaidCount ?? 0}
-          className="ops-dashboard-business-metric ops-dashboard-business-metric--open"
-        />
-        <OpsMetric
-          label="Cancellations MTD"
-          value={pulse?.cancellationsMTD ?? 0}
-          className="ops-dashboard-business-metric ops-dashboard-business-metric--cancelled"
-        />
-        <OpsMetric
-          label="Refunds MTD"
-          value={pulse?.refundsMTD ?? 0}
-          className="ops-dashboard-business-metric ops-dashboard-business-metric--refunds"
-        />
+        <OpsMetric label="Paid active stays" value={pulse?.activePaidCount ?? 0} />
+        <OpsMetric label="Open payment active stays" value={pulse?.activeUnpaidCount ?? 0} />
+        <OpsMetric label="Cancellations MTD" value={pulse?.cancellationsMTD ?? 0} />
+        <OpsMetric label="Refunds MTD" value={pulse?.refundsMTD ?? 0} />
       </OpsMetricGroup>
-    </DashboardDisclosure>
+    </section>
   );
 }
 
 function CashPulse({ pulse }) {
   return (
-    <OpsSurface
+    <section
       className="ops-dashboard-surface ops-dashboard-surface--pulse ops-dashboard-surface--cash"
       data-testid="ops-dashboard-pulse-cash"
     >
-      <OpsSurfaceTitle className="ops-dashboard-surface__title">Gift vouchers &amp; cash</OpsSurfaceTitle>
+      <h2 className="ops-dashboard-surface__title">Gift vouchers &amp; cash</h2>
       <OpsMetricGroup className="ops-dashboard-metric-group ops-dashboard-cash-metrics ops-metric-group--display">
         <OpsMetric
           label="Gift voucher sales MTD"
@@ -436,12 +349,11 @@ function CashPulse({ pulse }) {
       <p className="ops-dashboard-note">
         Gift voucher sales are prepaid credit. Gross booked stays and cash collected are shown separately.
       </p>
-    </OpsSurface>
+    </section>
   );
 }
 
 export default function OpsDashboard() {
-  const session = useOpsSession();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -478,7 +390,7 @@ export default function OpsDashboard() {
       <div className="ops-dashboard-intro">
         <DashboardHeader health={health} />
         <OpsDashboardPushAttention />
-        <QuickLinks canCreate={canCreateManualReservation(session)} />
+        <QuickLinks />
       </div>
 
       {loading ? (
@@ -489,15 +401,13 @@ export default function OpsDashboard() {
         <p className="ops-dashboard-missing">No dashboard data.</p>
       ) : (
         <div className="ops-dashboard-main">
-          <DashboardDisclosure
+          <section
             className={`ops-dashboard-surface ops-dashboard-surface--alerts${
               criticalAlerts.length === 0 ? ' ops-dashboard-surface--alerts-empty' : ''
             }`}
-            testId="ops-dashboard-alerts"
-            title="Critical alerts"
-            defaultOpen={false}
-            contentId="ops-dashboard-alerts-content"
+            data-testid="ops-dashboard-alerts"
           >
+            <h2 className="ops-dashboard-surface__title">Critical alerts</h2>
             {criticalAlerts.length === 0 ? (
               <p className="ops-dashboard-empty">No critical alerts.</p>
             ) : (
@@ -507,15 +417,10 @@ export default function OpsDashboard() {
                 ))}
               </div>
             )}
-          </DashboardDisclosure>
+          </section>
 
-          <DashboardDisclosure
-            className="ops-dashboard-surface ops-dashboard-surface--today"
-            testId="ops-dashboard-today"
-            title="Today operations"
-            defaultOpen
-            contentId="ops-dashboard-today-content"
-          >
+          <section className="ops-dashboard-surface ops-dashboard-surface--today" data-testid="ops-dashboard-today">
+            <h2 className="ops-dashboard-surface__title">Today operations</h2>
             <div className="ops-dashboard-lanes">
               <Lane
                 title="Arriving today"
@@ -539,15 +444,15 @@ export default function OpsDashboard() {
                 testId="ops-dashboard-lane-leaving"
               />
             </div>
-          </DashboardDisclosure>
+          </section>
 
-          <OpsSurface className="ops-dashboard-surface ops-dashboard-surface--upcoming" data-testid="ops-dashboard-upcoming">
-            <OpsSurfaceHeader className="ops-dashboard-surface__head">
-              <OpsSurfaceTitle className="ops-dashboard-surface__title">Upcoming operations</OpsSurfaceTitle>
+          <section className="ops-dashboard-surface ops-dashboard-surface--upcoming" data-testid="ops-dashboard-upcoming">
+            <div className="ops-dashboard-surface__head">
+              <h2 className="ops-dashboard-surface__title">Upcoming operations</h2>
               <p className="ops-dashboard-surface__meta">
                 Next 14 days: {d.upcoming?.next14DaysArrivalCount || 0}
               </p>
-            </OpsSurfaceHeader>
+            </div>
             {(d.upcoming?.nextArrivals || []).length > 0 ? (
               <div className="ops-dashboard-rows">
                 {(d.upcoming?.nextArrivals || []).map((row) => (
@@ -557,7 +462,7 @@ export default function OpsDashboard() {
             ) : (
               <p className="ops-dashboard-empty">No upcoming arrivals.</p>
             )}
-          </OpsSurface>
+          </section>
 
           <StayPulse pulse={d.pulse} />
           <CashPulse pulse={d.pulse} />

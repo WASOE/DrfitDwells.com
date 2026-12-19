@@ -139,11 +139,9 @@
     "priceDetails": "Details",
     "priceWas": "Was €{{amount}}",
     "promoDiscount": "Promo −€{{amount}}",
-    "bookingConsentBefore": "By completing your booking, you agree to our ",
-    "bookingConsentMiddle": " and ",
-    "bookingConsentAfter": ".",
-    "termsLink": "Terms",
-    "cancellationPolicyLink": "Cancellation Policy",
+    "freeCancellationTitle": "Free cancellation",
+    "freeCancellationBody": "Cancel before {{date}} for a full refund.",
+    "fullPolicyLink": "Full policy",
     "paymentTitle": "Payment",
     "guestFavorite": "Guest favorite",
     "cabinFallback": "Cabin",
@@ -174,11 +172,7 @@
     "bookingCompletedNoConfirmation": "Booking completed but could not retrieve confirmation",
     "bookingFailed": "Booking failed",
     "couldNotCompleteBooking": "Could not complete booking",
-    "paymentSetupFailed": "Payment setup failed",
-    "paymentUnavailableTitle": "Secure payment is temporarily unavailable",
-    "paymentUnavailableBody": "We couldn't load the secure card form. Please retry, or contact us for help with your booking. Do not submit another payment if you have already paid.",
-    "paymentUnavailableRetry": "Retry secure payment",
-    "paymentUnavailableContact": "Contact support"
+    "paymentSetupFailed": "Payment setup failed"
   },
   "success": {
     "seoLoadingTitle": "Booking confirmation | Drift & Dwells",
@@ -388,3 +382,4 @@
     "addExperiences": "Add experiences"
   }
 }
+

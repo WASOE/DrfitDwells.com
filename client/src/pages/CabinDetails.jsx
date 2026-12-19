@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import '../i18n/ns/booking';
 import { useSiteLanguage } from '../hooks/useSiteLanguage';
-import { cabinAPI, bookingAPI, availabilityAPI } from '../services/api';
+import { cabinAPI, bookingAPI } from '../services/api';
 import { useBookingContext } from '../context/BookingContext';
 import { useBookingSearch } from '../context/BookingSearchContext';
 import { useBookingNavigation } from '../hooks/useBookingNavigation';
@@ -26,11 +26,7 @@ import {
   buildStayLodgingJsonLd
 } from '../utils/staySeo';
 import { resolveStayAmenities, resolveStayHighlights } from '../utils/stayPageContent';
-import {
-  calculateBaseLodgingPrice,
-  calculateNightlyLodgingRate,
-  effectiveDisplayNightlyFromStayTotal
-} from '../utils/lodgingPrice';
+import { calculateBaseLodgingPrice, calculateNightlyLodgingRate } from '../utils/lodgingPrice';
 import { isStayBookingHash, scrollToVisibleBookingAnchor } from '../utils/stayBookingHashScroll';
 
 // Constants
@@ -42,218 +38,7 @@ const DEFAULT_EXPERIENCES = [
   { key: 'jeep_transfer', name: 'Jeep transfer', price: 60, currency: 'BGN', unit: 'flat_per_stay', active: true, sortOrder: 2 },
 ];
 
-
-/** Request key so availability pricing is never reused across dates/guests/locale. */
-/** Normalize promo for request identity — empty/whitespace → '' (omit from API). */
-export function normalizeCabinDetailsPromoCode(promoCode) {
-  return String(promoCode ?? '').trim().toUpperCase();
-}
-
-export function buildCabinAvailabilityRequestKey({
-  cabinId,
-  checkIn,
-  checkOut,
-  adults,
-  children,
-  locale,
-  promoCode = ''
-}) {
-  return [
-    String(cabinId || ''),
-    String(checkIn || ''),
-    String(checkOut || ''),
-    String(Number(adults) || 0),
-    String(Number(children) || 0),
-    String(locale || 'en'),
-    normalizeCabinDetailsPromoCode(promoCode)
-  ].join('|');
-}
-
-function isNonNegativeFiniteNumber(value) {
-  if (value == null || value === '') return false;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0;
-}
-
-function isPositiveIntegerNights(value) {
-  const n = Number(value);
-  return Number.isInteger(n) && n > 0;
-}
-
-export function SplitPaymentPreviewNote({ preview, className = '' }) {
-  if (!preview || !Number.isInteger(preview.initialAmountCents) || preview.initialAmountCents < 1) {
-    return null;
-  }
-  const percentage = Number.isInteger(preview.initialPercentBps)
-    ? preview.initialPercentBps / 100
-    : null;
-  const lead = percentage != null
-    ? `Reserve with ${percentage.toLocaleString(undefined, { maximumFractionDigits: 2 })}% today`
-    : `Reserve with €${(preview.initialAmountCents / 100).toLocaleString(undefined, {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2
-      })} today`;
-  return (
-    <div className={`mt-2 text-xs leading-relaxed text-sage-dark ${className}`} data-testid="split-payment-preview">
-      <p className="font-medium">{lead}</p>
-      {Number.isInteger(preview.balanceDueOffsetDays) && preview.balanceDueOffsetDays > 0 ? (
-        <p className="text-gray-500">Pay the rest {preview.balanceDueOffsetDays} days before arrival.</p>
-      ) : null}
-    </div>
-  );
-}
-
-/**
- * CabinDetails lodging display authority for the current exact request.
- * Display-only — never used for quoting, checkout, or PaymentIntents.
- *
- * Order:
- * 1. Successful server quote total
- * 2. Exact-request availability RatePlan total
- * 3. Exact-request availability entity total (explicit entity only)
- * 4. Neutral price-unavailable (never rebuild RatePlan stays from entity nightly)
- */
-export function resolveCabinDetailsLodgingPresentation({
-  quoteTotal = null,
-  quoteBaseLodgingPrice = null,
-  experienceTotal = 0,
-  entityLodgingTotal = null,
-  entityNightly = null,
-  entityTotalNights = null,
-  availability = null,
-  availabilityRequestKey = null,
-  currentRequestKey = null
-}) {
-  const experiences = Number(experienceTotal) || 0;
-  const availabilityMatches =
-    Boolean(availability) &&
-    availabilityRequestKey != null &&
-    currentRequestKey != null &&
-    availabilityRequestKey === currentRequestKey;
-
-  const stayUnavailable = availabilityMatches && availability?.available === false;
-  const bookingDisabled = stayUnavailable;
-
-  const withExperiences = (lodgingTotal) => {
-    const lodging = Number(lodgingTotal);
-    if (!Number.isFinite(lodging)) return null;
-    return Math.round((lodging + experiences) * 100) / 100;
-  };
-
-  // 1) Successful quote
-  if (quoteTotal != null && isNonNegativeFiniteNumber(quoteTotal)) {
-    const quoteUsesNonEntity =
-      entityLodgingTotal != null &&
-      Math.abs(Number(quoteTotal) - Number(entityLodgingTotal)) > 0.005;
-    const lodgingTotal =
-      quoteBaseLodgingPrice != null
-        ? Number(quoteBaseLodgingPrice)
-        : Number(quoteTotal) - experiences;
-    const nights = isPositiveIntegerNights(entityTotalNights)
-      ? Number(entityTotalNights)
-      : null;
-    const displayNightly = quoteUsesNonEntity
-      ? effectiveDisplayNightlyFromStayTotal(lodgingTotal, nights)
-      : entityNightly;
-    return {
-      lodgingTotal: Number(lodgingTotal),
-      displayGrandTotal: Number(quoteTotal),
-      displayNightly,
-      displayNights: nights,
-      pricingSource: quoteUsesNonEntity ? 'rate_plan' : 'entity',
-      usesNonEntityLodging: quoteUsesNonEntity,
-      stayUnavailable,
-      bookingDisabled,
-      authority: 'quote'
-    };
-  }
-
-  // 2–3) Exact-request availability (never stale)
-  if (availabilityMatches) {
-    const source = availability.pricingSource;
-    const totalPrice = availability.totalPrice;
-    const totalNights = availability.totalNights;
-
-    if (source === 'rate_plan') {
-      if (isNonNegativeFiniteNumber(totalPrice) && isPositiveIntegerNights(totalNights)) {
-        const lodgingTotal = Number(totalPrice);
-        return {
-          lodgingTotal,
-          displayGrandTotal: withExperiences(lodgingTotal),
-          displayNightly: effectiveDisplayNightlyFromStayTotal(lodgingTotal, totalNights),
-          displayNights: Number(totalNights),
-          pricingSource: 'rate_plan',
-          usesNonEntityLodging: true,
-          stayUnavailable,
-          bookingDisabled,
-          authority: 'availability_rate_plan'
-        };
-      }
-      // Malformed RatePlan availability: fail closed — never entity nightly for this request
-      return {
-        lodgingTotal: null,
-        displayGrandTotal: null,
-        displayNightly: null,
-        displayNights: isPositiveIntegerNights(entityTotalNights)
-          ? Number(entityTotalNights)
-          : null,
-        pricingSource: 'rate_plan',
-        usesNonEntityLodging: true,
-        stayUnavailable,
-        bookingDisabled,
-        authority: 'unavailable_neutral'
-      };
-    }
-
-    if (source === 'entity') {
-      if (isNonNegativeFiniteNumber(totalPrice) && isPositiveIntegerNights(totalNights)) {
-        const lodgingTotal = Number(totalPrice);
-        return {
-          lodgingTotal,
-          displayGrandTotal: withExperiences(lodgingTotal),
-          displayNightly: entityNightly,
-          displayNights: Number(totalNights),
-          pricingSource: 'entity',
-          usesNonEntityLodging: false,
-          stayUnavailable,
-          bookingDisabled,
-          authority: 'availability_entity'
-        };
-      }
-      return {
-        lodgingTotal: null,
-        displayGrandTotal: null,
-        displayNightly: null,
-        displayNights: isPositiveIntegerNights(entityTotalNights)
-          ? Number(entityTotalNights)
-          : null,
-        pricingSource: 'entity',
-        usesNonEntityLodging: false,
-        stayUnavailable,
-        bookingDisabled,
-        authority: 'unavailable_neutral'
-      };
-    }
-  }
-
-  // 4) Neutral — do not invent a winter price from entity nightly when quote/availability
-  //    did not authorize an entity total for this exact request.
-  return {
-    lodgingTotal: null,
-    displayGrandTotal: null,
-    displayNightly: null,
-    displayNights: isPositiveIntegerNights(entityTotalNights)
-      ? Number(entityTotalNights)
-      : null,
-    pricingSource: null,
-    usesNonEntityLodging: false,
-    stayUnavailable,
-    bookingDisabled,
-    authority: 'neutral'
-  };
-}
-
-const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFallback }) => {
+const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp }) => {
   // ===== A) Router & Context hooks (always first) =====
   const { id: routeId } = useParams();
   const id = cabinIdProp || routeId;
@@ -279,10 +64,6 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
   const [isSaved, setIsSaved] = useState(false);
   const [selectedExpKeys, setSelectedExpKeys] = useState(new Set());
   const [cabinQuote, setCabinQuote] = useState(null);
-  /** Exact-request availability row for this cabin (never reuse across requests). */
-  const [stayAvailability, setStayAvailability] = useState(null);
-  const [stayAvailabilityKey, setStayAvailabilityKey] = useState(null);
-  const [stayAvailabilityLoading, setStayAvailabilityLoading] = useState(false);
 
   // ===== C) All Refs (declare ALL unconditionally) =====
   const lightboxCloseBtnRef = useRef(null);
@@ -447,8 +228,11 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
       name: cabin?.name || '',
       description: cabin?.description || '',
       location: cabin?.location || '',
+      pricePerNight: cabin?.pricePerNight,
       images: cabin?.images,
       imageUrl: cabin?.imageUrl,
+      averageRating: cabin?.averageRating,
+      reviewsCount: cabin?.reviewsCount,
       slug: effectiveStaySlug,
       language: siteLanguage
     });
@@ -582,84 +366,6 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
     experienceKeysSorted
   ]);
 
-  const availabilityRequestKey = useMemo(
-    () =>
-      cabin?._id && searchCriteria.checkIn && searchCriteria.checkOut
-        ? buildCabinAvailabilityRequestKey({
-            cabinId: cabin._id,
-            checkIn: searchCriteria.checkIn,
-            checkOut: searchCriteria.checkOut,
-            adults: searchCriteria.adults,
-            children: searchCriteria.children,
-            locale: siteLanguage,
-            promoCode: searchCriteria.promoCode
-          })
-        : null,
-    [
-      cabin?._id,
-      searchCriteria.checkIn,
-      searchCriteria.checkOut,
-      searchCriteria.adults,
-      searchCriteria.children,
-      searchCriteria.promoCode,
-      siteLanguage
-    ]
-  );
-
-  // Exact-request availability for display authority when quote is unavailable.
-  useEffect(() => {
-    if (!availabilityRequestKey || !cabin?._id) {
-      setStayAvailability(null);
-      setStayAvailabilityKey(null);
-      setStayAvailabilityLoading(false);
-      return;
-    }
-    let cancelled = false;
-    const requestKey = availabilityRequestKey;
-    setStayAvailabilityLoading(true);
-    (async () => {
-      try {
-        const availabilityQuery = {
-          checkIn: searchCriteria.checkIn,
-          checkOut: searchCriteria.checkOut,
-          adults: searchCriteria.adults,
-          children: searchCriteria.children,
-          pets: 0
-        };
-        // Same normalized promo as quote — omit when empty/whitespace.
-        if (searchCriteria.promoCode) {
-          availabilityQuery.promoCode = searchCriteria.promoCode;
-        }
-        const res = await availabilityAPI.search(availabilityQuery);
-        if (cancelled) return;
-        const cabins = res?.data?.data?.cabins || res?.data?.cabins || [];
-        const row = Array.isArray(cabins)
-          ? cabins.find((c) => String(c?._id) === String(cabin._id))
-          : null;
-        setStayAvailability(row || null);
-        setStayAvailabilityKey(requestKey);
-      } catch {
-        if (!cancelled) {
-          setStayAvailability(null);
-          setStayAvailabilityKey(requestKey);
-        }
-      } finally {
-        if (!cancelled) setStayAvailabilityLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    availabilityRequestKey,
-    cabin?._id,
-    searchCriteria.checkIn,
-    searchCriteria.checkOut,
-    searchCriteria.adults,
-    searchCriteria.children,
-    searchCriteria.promoCode
-  ]);
-
   // Calculate pricing - memoized
   const pricing = useMemo(() => {
     if (!cabin || !searchCriteria.checkIn || !searchCriteria.checkOut || !cabin.pricePerNight) {
@@ -712,38 +418,19 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
         })
       : null;
 
-  const lodgingPresentation = useMemo(
-    () =>
-      resolveCabinDetailsLodgingPresentation({
-        quoteTotal: cabinQuote?.totalPrice,
-        quoteBaseLodgingPrice: cabinQuote?.baseLodgingPrice,
-        experienceTotal: experienceTotal || 0,
-        entityLodgingTotal: pricing?.totalPrice,
-        entityNightly: effectiveNightlyRate,
-        entityTotalNights: pricing?.totalNights,
-        availability: stayAvailability,
-        availabilityRequestKey: stayAvailabilityKey,
-        currentRequestKey: availabilityRequestKey
-      }),
-    [
-      cabinQuote?.totalPrice,
-      cabinQuote?.baseLodgingPrice,
-      experienceTotal,
-      pricing?.totalPrice,
-      pricing?.totalNights,
-      effectiveNightlyRate,
-      stayAvailability,
-      stayAvailabilityKey,
-      availabilityRequestKey
-    ]
-  );
+  const displayGrandTotal =
+    cabinQuote?.totalPrice != null
+      ? cabinQuote.totalPrice
+      : pricing
+        ? pricing.totalPrice + (experienceTotal || 0)
+        : null;
 
-  const displayGrandTotal = lodgingPresentation.displayGrandTotal;
-  const displayNightlyRate = lodgingPresentation.displayNightly;
-  const displayStayNights = lodgingPresentation.displayNights ?? pricing?.totalNights ?? null;
-  const quoteUsesNonEntityLodging = lodgingPresentation.usesNonEntityLodging;
-  const stayRequestUnavailable = lodgingPresentation.stayUnavailable;
-  const bookingActionDisabled = lodgingPresentation.bookingDisabled;
+  // When the server quote diverges from client entity lodging (e.g. active seasonal
+  // RatePlan), never present entity pricePerNight as the applicable winter rate.
+  const quoteUsesNonEntityLodging =
+    cabinQuote?.totalPrice != null &&
+    pricing?.totalPrice != null &&
+    Math.abs(Number(cabinQuote.totalPrice) - Number(pricing.totalPrice)) > 0.005;
 
   const quoteGrandBeforePromo =
     !cabinQuote?.promo?.invalidReason &&
@@ -1264,7 +951,6 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
 
   // ===== H) Early returns (ONLY after ALL hooks are declared) =====
   if (loading) {
-    if (loadingFallback) return loadingFallback;
     return (
       <div className="min-h-screen bg-white">
         <div className="cabin-container py-20">
@@ -1487,9 +1173,6 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
         {/* Quick Book Strip — mobile only; desktop has single booking card on right */}
         <div
           data-booking-anchor
-          data-stay-unavailable={stayRequestUnavailable ? 'true' : 'false'}
-          data-pricing-source={lodgingPresentation.pricingSource || ''}
-          data-availability-loading={stayAvailabilityLoading ? 'true' : 'false'}
           className="mt-6 p-4 md:p-5 bg-gradient-to-br from-sage/10 via-white to-sage/5 border border-sage/20 rounded-xl shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 lg:hidden scroll-mt-[var(--header-offset,5.5rem)]"
         >
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-6">
@@ -1519,27 +1202,20 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
                       pricing ? (
                         <div className="mt-0.5 space-y-0.5">
                           <p className="text-sm text-gray-500">
-                            {t('modal.nights', { count: displayStayNights })}
-                            {displayNightlyRate != null &&
-                              ` · ${t('search.pricePerNight', { price: Number(displayNightlyRate).toLocaleString() })}`}
+                            {t('modal.nights', { count: pricing.totalNights })}
+                            {!quoteUsesNonEntityLodging && effectiveNightlyRate != null
+                              ? ` · ${t('search.pricePerNight', { price: Number(effectiveNightlyRate).toLocaleString() })}`
+                              : quoteUsesNonEntityLodging
+                                ? ` · ${t('search.exactStayPriceHint', { defaultValue: 'Exact total for your selected dates and guests' })}`
+                                : null}
                           </p>
-                          {basePlusExtraHint && !quoteUsesNonEntityLodging && (
+                          {basePlusExtraHint && (
                             <p className="text-xs text-gray-500">{basePlusExtraHint}</p>
                           )}
                         </div>
                       ) : null
                     }
                   />
-                  <SplitPaymentPreviewNote preview={cabinQuote?.splitPaymentPreview} />
-                </div>
-              ) : pricing ? (
-                <div className="mt-0.5" data-testid="cabin-details-pricing-unavailable-mobile">
-                  <p className="text-sm text-stone-600">
-                    {t('search.pricingUnavailable', {
-                      defaultValue:
-                        'Price unavailable for these dates. Try different dates or contact us.'
-                    })}
-                  </p>
                 </div>
               ) : cabin.pricePerNight ? (
                 <div className="mt-0.5">
@@ -1567,21 +1243,12 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
           <div className="flex-shrink-0">
             <button
               type="button"
-              onClick={bookingActionDisabled ? undefined : goToConfirmOrOpenDates}
-              disabled={bookingActionDisabled}
-              data-testid="cabin-details-booking-cta-mobile"
-              aria-disabled={bookingActionDisabled ? 'true' : 'false'}
-              className={`w-full sm:w-auto px-6 py-3 rounded-xl bg-[#81887A] text-white font-semibold text-sm transition-all shadow-sm min-h-[44px] touch-manipulation ${
-                bookingActionDisabled
-                  ? 'opacity-50 cursor-not-allowed'
-                  : 'hover:opacity-95 hover:shadow-md'
-              }`}
+              onClick={goToConfirmOrOpenDates}
+              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-[#81887A] text-white font-semibold text-sm hover:opacity-95 transition-all shadow-sm hover:shadow-md min-h-[44px] touch-manipulation"
             >
-              {bookingActionDisabled
-                ? t('search.unavailableForDates')
-                : searchCriteria.checkIn && searchCriteria.checkOut
-                  ? t('details.continueToPayment')
-                  : t('modal.footerSelectDates')}
+              {searchCriteria.checkIn && searchCriteria.checkOut
+                ? t('details.continueToPayment')
+                : t('modal.footerSelectDates')}
             </button>
           </div>
         </div>
@@ -1678,15 +1345,12 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
         {/* RIGHT: booking card — starts below gallery, aligns with content row (desktop only) */}
         <aside
           data-booking-anchor
-          data-stay-unavailable={stayRequestUnavailable ? 'true' : 'false'}
-          data-pricing-source={lodgingPresentation.pricingSource || ''}
-          data-availability-loading={stayAvailabilityLoading ? 'true' : 'false'}
           className="cabin-hero-right hidden lg:block scroll-mt-[var(--header-offset,5.5rem)]"
           aria-label="Reservation"
         >
           <div className="booking-card-compact rounded-2xl border border-gray-200/80 shadow-sm bg-white p-5">
             {/* Price as anchor — not "Booking Summary" */}
-            {pricing && displayGrandTotal != null ? (
+            {pricing ? (
               <>
                 <div className="mb-4">
                   <StayLodgingPriceBlock
@@ -1709,17 +1373,19 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
                     footnote={
                       <div className="mt-0.5 space-y-0.5">
                         <p className="text-sm text-gray-500">
-                          {t('modal.nights', { count: displayStayNights })}
-                          {displayNightlyRate != null &&
-                              ` · ${t('search.pricePerNight', { price: Number(displayNightlyRate).toLocaleString() })}`}
+                          {t('modal.nights', { count: pricing.totalNights })}
+                            {!quoteUsesNonEntityLodging && effectiveNightlyRate != null
+                              ? ` · ${t('search.pricePerNight', { price: Number(effectiveNightlyRate).toLocaleString() })}`
+                              : quoteUsesNonEntityLodging
+                                ? ` · ${t('search.exactStayPriceHint', { defaultValue: 'Exact total for your selected dates and guests' })}`
+                                : null}
                         </p>
-                        {basePlusExtraHint && !quoteUsesNonEntityLodging && (
+                        {basePlusExtraHint && (
                           <p className="text-xs text-gray-500">{basePlusExtraHint}</p>
                         )}
                       </div>
                     }
                   />
-                  <SplitPaymentPreviewNote preview={cabinQuote?.splitPaymentPreview} />
                 </div>
 
                 <div className="space-y-2 text-sm border-t border-gray-100 pt-4">
@@ -1818,43 +1484,12 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
                 <button
                   type="button"
                   data-booking-primary-cta="true"
-                  data-testid="cabin-details-booking-cta"
-                  onClick={bookingActionDisabled ? undefined : goToConfirmOrOpenDates}
-                  disabled={bookingActionDisabled}
-                  aria-disabled={bookingActionDisabled ? 'true' : 'false'}
-                  className={`w-full mt-5 py-3.5 rounded-xl bg-[#81887A] text-white font-semibold text-sm transition-all shadow-sm ${
-                    bookingActionDisabled
-                      ? 'opacity-50 cursor-not-allowed'
-                      : 'hover:opacity-95'
-                  }`}
+                  onClick={goToConfirmOrOpenDates}
+                  className="w-full mt-5 py-3.5 rounded-xl bg-[#81887A] text-white font-semibold text-sm hover:opacity-95 transition-all shadow-sm"
                 >
-                  {bookingActionDisabled
-                    ? t('search.unavailableForDates')
-                    : !searchCriteria.checkIn || !searchCriteria.checkOut
-                      ? t('modal.footerSelectDates')
-                      : t('details.continueToPaymentShort')}
-                </button>
-              </>
-            ) : pricing ? (
-              <>
-                <p className="text-sm text-stone-600 mb-4" data-testid="cabin-details-pricing-unavailable">
-                  {t('search.pricingUnavailable', {
-                    defaultValue:
-                      'Price unavailable for these dates. Try different dates or contact us.'
-                  })}
-                </p>
-                <button
-                  type="button"
-                  data-testid="cabin-details-booking-cta"
-                  disabled={bookingActionDisabled}
-                  onClick={bookingActionDisabled ? undefined : goToConfirmOrOpenDates}
-                  className={`w-full mt-5 py-3.5 rounded-xl bg-[#81887A] text-white font-semibold text-sm transition-all shadow-sm ${
-                    bookingActionDisabled ? 'opacity-50 cursor-not-allowed' : 'hover:opacity-95'
-                  }`}
-                >
-                  {bookingActionDisabled
-                    ? t('search.unavailableForDates')
-                    : t('modal.footerSelectDates')}
+                  {!searchCriteria.checkIn || !searchCriteria.checkOut
+                    ? t('modal.footerSelectDates')
+                    : t('details.continueToPaymentShort')}
                 </button>
               </>
             ) : (
@@ -2273,28 +1908,19 @@ const CabinDetails = ({ cabinId: cabinIdProp, staySlug: staySlugProp, loadingFal
       <StickyBookingBar
         className="lg:hidden"
         label={
-          displayGrandTotal != null
+          pricing
             ? t('details.stickyGrandTotal', { amount: displayGrandTotal.toLocaleString() })
             : t('details.selectDatesToSeePricing')
         }
         subLabel={
-          displayStayNights != null
-            ? `${t('modal.nights', { count: displayStayNights })}${
-                displayNightlyRate != null
-                  ? ` · ${t('search.pricePerNight', { price: Number(displayNightlyRate).toLocaleString() })}`
-                  : ''
-              }`
-            : undefined
+          pricing ? t('modal.nights', { count: pricing.totalNights }) : undefined
         }
         buttonLabel={
-          bookingActionDisabled
-            ? t('search.unavailableForDates')
-            : searchCriteria.checkIn && searchCriteria.checkOut
-              ? t('details.continueToPaymentShort')
-              : t('modal.footerSelectDates')
+          searchCriteria.checkIn && searchCriteria.checkOut
+            ? t('details.continueToPaymentShort')
+            : t('modal.footerSelectDates')
         }
-        buttonDisabled={bookingActionDisabled}
-        onButtonClick={bookingActionDisabled ? undefined : goToConfirmOrOpenDates}
+        onButtonClick={goToConfirmOrOpenDates}
       />
     </div>
   );

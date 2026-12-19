@@ -13,11 +13,7 @@ const {
 const { guestFacingCabinMatch } = require('../utils/fixtureExclusion');
 const { localizeCabinContent, normalizeContentLocale } = require('../utils/cabinLocalization');
 const promoService = require('../services/promoService');
-const {
-  pricePublicStayLodging,
-  availabilityPriceFieldsFromResult,
-  defaultLoadActiveSeasonalRatePlans
-} = require('../services/publicAvailabilityPricingService');
+const { calculateBaseLodgingPrice } = require('../services/pricingService');
 const { findNextSameLengthAvailability } = require('../services/availabilitySuggestionService');
 
 const router = express.Router();
@@ -80,15 +76,6 @@ router.get('/', [
       });
     }
 
-    // Load active seasonal plans once per search (same loader as booking quotes).
-    let cachedSeasonalPlans = null;
-    const loadActiveSeasonalRatePlans = async () => {
-      if (cachedSeasonalPlans == null) {
-        cachedSeasonalPlans = await defaultLoadActiveSeasonalRatePlans();
-      }
-      return cachedSeasonalPlans;
-    };
-
     // Guest-facing cabins only (exclude validation fixture names)
     const allCabins = await Cabin.find({ ...guestFacingCabinMatch(), inventoryType: { $ne: 'multi' } });
 
@@ -99,32 +86,25 @@ router.get('/', [
       const capacity = cabin.capacity;
       const minNights = cabin.minNights || 1;
 
-      const priced = await pricePublicStayLodging({
-        entity: cabin,
+      let totalPrice = calculateBaseLodgingPrice(
+        cabin,
         checkInDate,
         checkOutDate,
         adults,
-        children,
-        promoDoc: promoDocForSearch,
-        loadActiveSeasonalRatePlans
-      });
-      const priceFields = availabilityPriceFieldsFromResult(priced);
+        children
+      );
+      const lodgingSubtotalBeforePromo = totalPrice;
+      if (promoDocForSearch) {
+        const { displayPrice } = promoService.applyValidatedDocToLodging(totalPrice, promoDocForSearch);
+        totalPrice = displayPrice;
+      }
 
       const baseRow = {
         ...localizeCabinContent(cabin, contentLocale),
         totalNights,
-        ...priceFields
+        totalPrice,
+        lodgingSubtotalBeforePromo
       };
-
-      if (!priced.ok) {
-        cabinResults.push({
-          ...baseRow,
-          available: false,
-          unavailabilityReason: 'pricing',
-          unavailabilityDetail: { code: priced.code }
-        });
-        continue;
-      }
 
       if (totalGuests < minGuests) {
         cabinResults.push({
@@ -185,22 +165,24 @@ router.get('/', [
         const minNights = cabinType.minNights || 1;
         const totalNights = moment(checkOutDate).diff(moment(checkInDate), 'days');
 
-        const pricedMulti = await pricePublicStayLodging({
-          entity: cabinType,
-          entityType: 'cabinType',
+        let totalPrice = calculateBaseLodgingPrice(
+          cabinType,
           checkInDate,
           checkOutDate,
           adults,
-          children,
-          promoDoc: promoDocForSearch,
-          loadActiveSeasonalRatePlans
-        });
-        const priceFieldsMulti = availabilityPriceFieldsFromResult(pricedMulti);
+          children
+        );
+        const lodgingSubtotalBeforePromo = totalPrice;
+        if (promoDocForSearch) {
+          const { displayPrice } = promoService.applyValidatedDocToLodging(totalPrice, promoDocForSearch);
+          totalPrice = displayPrice;
+        }
 
         const baseMulti = {
           ...localizeCabinContent(cabinType, contentLocale),
           totalNights,
-          ...priceFieldsMulti,
+          totalPrice,
+          lodgingSubtotalBeforePromo,
           inventoryMode: 'multi',
           inventoryType: 'multi',
           cabinTypeId: cabinType._id,
@@ -208,16 +190,6 @@ router.get('/', [
           unitsAvailable: 0,
           unitsTotal: 0
         };
-
-        if (!pricedMulti.ok) {
-          cabinResults.push({
-            ...baseMulti,
-            available: false,
-            unavailabilityReason: 'pricing',
-            unavailabilityDetail: { code: pricedMulti.code }
-          });
-          continue;
-        }
 
         if (totalGuests < minGuests) {
           cabinResults.push({
@@ -426,17 +398,20 @@ router.get('/cabin-type/:slug', [
 
     const isAvailable = availabilitySummary.availableUnits.length > 0;
 
+    // Calculate total price
     const totalNights = moment(checkOutDate).diff(moment(checkInDate), 'days');
-    const pricedType = await pricePublicStayLodging({
-      entity: cabinType,
+    let totalPrice = calculateBaseLodgingPrice(
+      cabinType,
       checkInDate,
       checkOutDate,
       adults,
-      children,
-      promoDoc: promoDocForType
-    });
-    const priceFieldsType = availabilityPriceFieldsFromResult(pricedType);
-    const bookable = isAvailable && pricedType.ok;
+      children
+    );
+    const lodgingSubtotalBeforePromo = totalPrice;
+    if (promoDocForType) {
+      const { displayPrice } = promoService.applyValidatedDocToLodging(totalPrice, promoDocForType);
+      totalPrice = displayPrice;
+    }
 
     res.json({
       success: true,
@@ -444,16 +419,11 @@ router.get('/cabin-type/:slug', [
         cabinType: {
           ...localizeCabinContent(cabinType, normalizeContentLocale(req.query.locale)),
           totalNights,
-          ...priceFieldsType,
-          available: bookable,
+          totalPrice,
+          lodgingSubtotalBeforePromo,
+          available: isAvailable,
           availableUnitsCount: availabilitySummary.availableUnits.length,
-          totalUnitsCount: availabilitySummary.totalUnits,
-          ...(pricedType.ok
-            ? {}
-            : {
-                unavailabilityReason: 'pricing',
-                unavailabilityDetail: { code: pricedType.code }
-              })
+          totalUnitsCount: availabilitySummary.totalUnits
         },
         availabilitySummary,
         promo: promoTypeResponse,

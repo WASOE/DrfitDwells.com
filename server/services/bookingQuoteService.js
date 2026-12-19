@@ -4,7 +4,7 @@
  *
  * B3: automatic seasonal RatePlan selection for normal accommodation quotes.
  * Fixed packages are never selected on this live path.
- * Client ratePlan / package / price fields are never authoritative.
+ * Client winterVillage / ratePlan / package / price fields are never authoritative.
  */
 const moment = require('moment');
 const Cabin = require('../models/Cabin');
@@ -45,7 +45,6 @@ const {
 const {
   applyCancellationPolicyToQuote
 } = require('./cancellationPolicyService');
-const { loadNightlyRateOverrides } = require('./nightlyRateOverrideService');
 
 function roundMoney(value) {
   return Math.round(Number(value) * 100) / 100;
@@ -288,24 +287,6 @@ async function computeQuoteFromEntity(
     { transportMethod, romanticSetup }
   );
 
-  let nightlyRateOverrides = [];
-  if (resolvedRatePlan && ['nightly_per_unit', 'nightly_base_plus_extra_guest'].includes(
-    resolvedRatePlan.pricing?.pricingMethod
-  )) {
-    const mongoose = require('mongoose');
-    const loadOverrides = deps.loadNightlyRateOverrides ||
-      (mongoose.connection.readyState === 1 ? loadNightlyRateOverrides : null);
-    if (loadOverrides) {
-      nightlyRateOverrides = await loadOverrides({
-        ratePlanCode: resolvedRatePlan.code,
-        ratePlanVersion: resolvedRatePlan.version,
-        entityType: resolvedRatePlan.accommodation?.entityType || 'cabin',
-        accommodationKey: resolvedRatePlan.accommodation?.accommodationKey,
-        checkIn: resolvedRatePlan.dates.checkIn,
-        checkOut: resolvedRatePlan.dates.checkOut
-      });
-    }
-  }
   const authoritative = pricingService.calculateAuthoritativePriceBreakdown({
     entity,
     checkIn: checkInDate,
@@ -314,8 +295,7 @@ async function computeQuoteFromEntity(
     children,
     experienceKeys,
     opts: { transportMethod, romanticSetup },
-    resolvedRatePlan,
-    nightlyRateOverrides
+    resolvedRatePlan
   });
 
   const canonical = toCanonicalLodgingBreakdown({
@@ -330,7 +310,6 @@ async function computeQuoteFromEntity(
     ...withPromo,
     extraGuestLodgingPrice: canonical.extraGuestLodgingPrice,
     ratePlanPricingBreakdown: canonical.ratePlanPricingBreakdown,
-    nightlyPricing: canonical.ratePlanPricingBreakdown?.nightlyPricing || null,
     totalNights: canonical.totalNights,
     experienceKeysUsed: canonical.experienceKeysUsed
   };
@@ -353,10 +332,7 @@ async function buildQuoteForResolvedEntity(
     transportMethod,
     romanticSetup,
     promoCode,
-    voucherCode,
-    checkoutId = null,
-    stayCreditCode = null,
-    guestEmail = null
+    voucherCode
   },
   deps = {}
 ) {
@@ -416,8 +392,7 @@ async function buildQuoteForResolvedEntity(
     const previewVoucher = deps.previewVoucherApplication || previewVoucherApplication;
     const voucherPreview = await previewVoucher({
       voucherCode: codeToPreview,
-      totalValueCents: Math.round(quote.totalPrice * 100),
-      checkoutId
+      totalValueCents: Math.round(quote.totalPrice * 100)
     });
     voucherAppliedCents = Number(voucherPreview.voucherAppliedCents || 0);
     remainingDueCents =
@@ -432,61 +407,6 @@ async function buildQuoteForResolvedEntity(
         internalCode: voucherPreviewInternalCode,
         voucherCode: codeToPreview.trim().toUpperCase()
       });
-    }
-  }
-
-  // SP7: stay credit reduces card obligation after voucher; disables split via remaining/applied cents.
-  let stayCreditAppliedCents = 0;
-  let stayCreditCodeOut = null;
-  let stayCreditPreviewError = null;
-  const stayCodeRaw =
-    typeof stayCreditCode === 'string' && stayCreditCode.trim()
-      ? stayCreditCode.trim().toUpperCase()
-      : null;
-  // Prefer explicit stayCreditCode; also accept SC-* entered in voucherCode when not a gift voucher hit.
-  const stayCodeCandidate =
-    stayCodeRaw ||
-    (codeToPreview &&
-    String(codeToPreview).trim().toUpperCase().startsWith('SC-') &&
-    voucherAppliedCents === 0
-      ? String(codeToPreview).trim().toUpperCase()
-      : null);
-  if (stayCodeCandidate && remainingDueCents > 0) {
-    try {
-      const StayCredit = require('../models/StayCredit');
-      const {
-        computeCardObligationAfterStayCredit
-      } = require('./stayCreditService');
-      const credit = await StayCredit.findOne({
-        code: stayCodeCandidate,
-        status: { $in: ['active', 'partially_redeemed'] }
-      }).lean();
-      if (!credit) {
-        stayCreditPreviewError = 'This stay credit cannot be used.';
-      } else {
-        const email =
-          typeof guestEmail === 'string' ? guestEmail.trim().toLowerCase() : null;
-        if (
-          email &&
-          credit.guestEmail &&
-          String(credit.guestEmail).toLowerCase() !== email
-        ) {
-          stayCreditPreviewError = 'This stay credit does not match the guest email.';
-        } else {
-          const obligation = computeCardObligationAfterStayCredit({
-            totalCents: remainingDueCents,
-            stayCreditRemainingCents: credit.remainingCents
-          });
-          stayCreditAppliedCents = obligation.appliedCents;
-          stayCreditCodeOut = stayCodeCandidate;
-          remainingDueCents = obligation.cardObligationCents;
-          if (remainingDueCents === 0 && voucherAppliedCents === 0) {
-            fullVoucherCoverage = stayCreditAppliedCents > 0;
-          }
-        }
-      }
-    } catch (err) {
-      stayCreditPreviewError = err.message || 'This stay credit cannot be used.';
     }
   }
 
@@ -506,10 +426,7 @@ async function buildQuoteForResolvedEntity(
     voucherAppliedCents,
     remainingDueCents,
     fullVoucherCoverage,
-    voucherPreviewError,
-    stayCreditAppliedCents,
-    stayCreditCode: stayCreditCodeOut,
-    stayCreditPreviewError
+    voucherPreviewError
   };
 
   if (seasonal.resolved) {
@@ -519,12 +436,6 @@ async function buildQuoteForResolvedEntity(
       type: seasonal.resolved.type,
       currency: seasonal.resolved.currency
     };
-    if (result.nightlyPricing) {
-      result.nightlyPricing = result.nightlyPricing.map((night) => ({
-        date: night.date,
-        effectiveBaseNightlyAmount: night.effectiveBaseNightlyAmount
-      }));
-    }
   }
 
   // Keep unused stay inputs referenced for callers that pass original strings.
@@ -552,6 +463,7 @@ async function buildPublicBookingQuote(body, deps = {}) {
   }
 
   // Experimental / client-owned pricing blobs are never authoritative on this path.
+  void body.winterVillage;
   void body.package;
   void body.ratePlan;
   void body.ratePlanSnapshot;
@@ -682,10 +594,7 @@ async function buildPublicBookingQuote(body, deps = {}) {
       transportMethod,
       romanticSetup,
       promoCode,
-      voucherCode: body.voucherCode,
-      checkoutId: body.checkoutId || null,
-      stayCreditCode: body.stayCreditCode || null,
-      guestEmail: body.guestEmail || body.email || null
+      voucherCode: body.voucherCode
     },
     deps
   );

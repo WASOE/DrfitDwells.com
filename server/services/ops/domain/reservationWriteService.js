@@ -50,7 +50,6 @@ const {
 const { expandOccupiedSofiaNightDateOnlys } = require('../reporting/stayNights');
 const { processMetaPurchaseAfterConfirm } = require('../../bookingPurchaseTracking');
 const CabinType = require('../../../models/CabinType');
-const Unit = require('../../../models/Unit');
 const bookingLifecycleEmailService = require('../../bookingLifecycleEmailService');
 const { sendCancellationStayCreditEmail } = require('../../cancellationStayCreditEmailService');
 const {
@@ -86,26 +85,6 @@ function notifyMessageOrchestratorSafely(method, args) {
       JSON.stringify({
         source: 'message-orchestrator',
         phase: `${method}_require_error`,
-        error: err?.message || String(err)
-      })
-    );
-  }
-  // PR2: arrival automation is independent of MESSAGE_ORCHESTRATOR_ENABLED.
-  if (args?.bookingId) {
-    notifyArrivalAutomationSafely(args.bookingId, method);
-  }
-}
-
-/** PR2: Arrival automation sync — independent of MESSAGE_ORCHESTRATOR_ENABLED. */
-function notifyArrivalAutomationSafely(bookingId, reason) {
-  try {
-    const { fireAndForgetSync } = require('../../messaging/arrival/arrivalAutomationScheduler');
-    fireAndForgetSync(bookingId, reason);
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        source: 'arrival-automation-v2',
-        phase: 'notify_require_error',
         error: err?.message || String(err)
       })
     );
@@ -277,55 +256,6 @@ function normalizeTrimmedReason(reason) {
   return value || null;
 }
 
-function validateManualReservationInput({ guestInfo, adults, children, initialStatus }) {
-  const fieldErrors = {};
-  const stringFields = [
-    ['firstName', 50],
-    ['lastName', 50],
-    ['email', 254],
-    ['phone', 40]
-  ];
-  for (const [field, maxLength] of stringFields) {
-    const value = guestInfo?.[field];
-    const normalized = value == null ? '' : String(value).trim();
-    if (!normalized) fieldErrors[`guestInfo.${field}`] = 'required';
-    else if (normalized.length > maxLength) fieldErrors[`guestInfo.${field}`] = `max_${maxLength}`;
-    else if (field === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
-      fieldErrors['guestInfo.email'] = 'invalid_email';
-    }
-  }
-  const countValue = (value) =>
-    typeof value === 'number'
-      ? value
-      : typeof value === 'string' && value.trim()
-        ? Number(value)
-        : Number.NaN;
-  const adultCount = countValue(adults);
-  const childCount = countValue(children);
-  if (!Number.isInteger(adultCount) || adultCount < 1 || adultCount > 10) {
-    fieldErrors.adults = 'must_be_integer_1_to_10';
-  }
-  if (!Number.isInteger(childCount) || childCount < 0 || childCount > 10) {
-    fieldErrors.children = 'must_be_integer_0_to_10';
-  }
-  const phone = String(guestInfo?.phone || '').trim();
-  if (phone.length < 5 || !/\d/.test(phone)) {
-    fieldErrors['guestInfo.phone'] = 'invalid_phone';
-  }
-  if (!['pending', 'confirmed'].includes(initialStatus)) {
-    fieldErrors.initialStatus = 'unsupported_status';
-  }
-  if (Object.keys(fieldErrors).length) {
-    throw createDomainError(
-      'validation',
-      'Manual reservation details are invalid',
-      { code: 'INVALID_MANUAL_RESERVATION', fields: fieldErrors },
-      400
-    );
-  }
-  return { adults: adultCount, children: childCount };
-}
-
 function deriveCancelRecipientEmail(settlement, booking) {
   if (settlement && typeof settlement === 'object' && settlement.recipientEmail != null) {
     const fromSettlement = String(settlement.recipientEmail).trim().toLowerCase();
@@ -478,76 +408,6 @@ function bookingHasRecordedCashPayment(booking) {
   return Number.isFinite(booking?.stripePaidAmountCents) && Number(booking.stripePaidAmountCents) > 0;
 }
 
-/**
- * SP7B: authoritative max cash refundable from card cash only.
- * StayCredit / accommodation voucher / other non-cash credits are never cash-convertible.
- * Prefer reject over silent clamp when amount exceeds the cap.
- */
-function computeMaxCashRefundableCents(booking) {
-  const cardPaid = Math.max(0, Math.trunc(Number(booking?.stripePaidAmountCents) || 0));
-  // Explicit non-cash provenance (must never inflate cash refundability).
-  const stayCreditApplied = Math.max(0, Math.trunc(Number(booking?.stayCreditAppliedCents) || 0));
-  const voucherApplied = Math.max(0, Math.trunc(Number(booking?.giftVoucherAppliedCents) || 0));
-  void stayCreditApplied;
-  void voucherApplied;
-
-  let alreadyRefunded = 0;
-  const cs = booking?.cancellationSettlement;
-  if (cs && typeof cs === 'object') {
-    if (String(cs.outcome) === 'cash_refunded') {
-      alreadyRefunded = Math.max(
-        0,
-        Math.trunc(
-          Number(cs.cashRefundEvidence?.amountCents ?? cs.cashRefundAmountCents) || 0
-        )
-      );
-    }
-  }
-
-  let maxFromCard = Math.max(0, cardPaid - alreadyRefunded);
-
-  // Respect frozen split entitlement when present (lower bound of card cash and policy cash).
-  if (cs?.splitSettlement && Number.isFinite(cs.splitSettlement.cashRefundCents)) {
-    const entitled = Math.max(0, Math.trunc(Number(cs.splitSettlement.cashRefundCents)));
-    const priorEvidence =
-      String(cs.outcome) === 'cash_refunded'
-        ? alreadyRefunded
-        : 0;
-    maxFromCard = Math.min(maxFromCard, Math.max(0, entitled - priorEvidence));
-  } else if (
-    cs &&
-    String(cs.outcome) === 'cash_refund_pending' &&
-    Number.isFinite(cs.cashRefundAmountCents)
-  ) {
-    maxFromCard = Math.min(maxFromCard, Math.max(0, Math.trunc(Number(cs.cashRefundAmountCents))));
-  }
-
-  return maxFromCard;
-}
-
-function assertCashRefundWithinAuthoritativeCap(amountCents, booking, { field = 'cashRefundAmountCents' } = {}) {
-  const max = computeMaxCashRefundableCents(booking);
-  const amount = Math.trunc(Number(amountCents));
-  if (!Number.isInteger(amount) || amount <= 0) {
-    return amount;
-  }
-  if (amount > max) {
-    throw createDomainError(
-      'validation',
-      `${field} exceeds authoritative refundable card cash`,
-      {
-        [field]: amount,
-        maxCashRefundableCents: max,
-        stripePaidAmountCents: Number(booking?.stripePaidAmountCents) || 0,
-        stayCreditAppliedCents: Number(booking?.stayCreditAppliedCents) || 0,
-        giftVoucherAppliedCents: Number(booking?.giftVoucherAppliedCents) || 0
-      },
-      400
-    );
-  }
-  return amount;
-}
-
 function extractCashRefundAmountRaw(settlement) {
   if (!settlement || typeof settlement !== 'object') return null;
   if (settlement.cashRefundAmountCents != null) return settlement.cashRefundAmountCents;
@@ -589,9 +449,7 @@ function parseCashRefundAmountCents(settlement, booking, { required, outcome }) 
       400
     );
   }
-  return assertCashRefundWithinAuthoritativeCap(raw, booking, {
-    field: 'cashRefundAmountCents'
-  });
+  return raw;
 }
 
 function parseCashRefundNote(settlement) {
@@ -682,9 +540,6 @@ function buildCashRefundedCancellationSettlement({
       400
     );
   }
-  assertCashRefundWithinAuthoritativeCap(amountRaw, booking, {
-    field: 'cashRefundEvidence.amountCents'
-  });
 
   const methodRaw = evidenceInput.method != null ? String(evidenceInput.method).trim() : '';
   if (!methodRaw || !CASH_REFUND_METHODS.has(methodRaw)) {
@@ -837,32 +692,6 @@ async function buildCreditsIssuedCancellationSettlement({
 }
 
 async function normalizeCancelSettlement({ settlement, reason, actorId, recordedAt, booking, ctx }) {
-  // SP7: split bookings use deterministic installment allocation (stay credit / policy / forfeit).
-  const BookingInstallment = require('../../../models/BookingInstallment');
-  const installmentCount = await BookingInstallment.countDocuments({ bookingId: booking._id });
-  if (installmentCount > 0) {
-    const {
-      settleSplitBookingCancellation
-    } = require('../../splitCancellationSettlementService');
-    const stripe = ctx?.stripe || null;
-    const split = await settleSplitBookingCancellation({
-      booking,
-      reason,
-      actorId,
-      now: recordedAt,
-      stripe
-    });
-    if (split.skipped) {
-      // fall through to manual settlement
-    } else {
-      return {
-        cancellationSettlement: split.cancellationSettlement,
-        compensationVoucher: null,
-        stayCredits: split.stayCredits || []
-      };
-    }
-  }
-
   const outcomeRaw = settlement && typeof settlement === 'object' ? settlement.outcome : null;
   const outcome = typeof outcomeRaw === 'string' ? outcomeRaw.trim() : '';
   const effectiveOutcome = outcome || 'resolution_pending';
@@ -1222,20 +1051,6 @@ async function resolveCancellationSettlement({ bookingId, reason, settlement, ct
       missingReasonMessage: 'reason is required when recording cash refunded on resolve'
     });
     cancellationSettlement = built.cancellationSettlement;
-    // Preserve SP7 split allocation evidence; mark cash component complete.
-    const priorSplit = booking.cancellationSettlement?.splitSettlement;
-    if (priorSplit && typeof priorSplit === 'object') {
-      cancellationSettlement.splitSettlement = {
-        ...priorSplit,
-        cashRefundStatus: 'completed',
-        settledAt: settlementRecordedAt,
-        settlementCompletionStatus: 'complete'
-      };
-      if (booking.cancellationSettlement.creditAmountCents != null) {
-        cancellationSettlement.creditAmountCents =
-          booking.cancellationSettlement.creditAmountCents;
-      }
-    }
   } else {
     throw createDomainError(
       'validation',
@@ -2148,8 +1963,6 @@ async function editGuestContact({ bookingId, firstName, lastName, email, phone, 
 
 async function createManualReservation({
   cabinId,
-  unitId = null,
-  cabinTypeId = null,
   checkInDate,
   checkOutDate,
   adults = 2,
@@ -2161,11 +1974,6 @@ async function createManualReservation({
   paymentPlaceholderNote = null,
   manualReservationPurpose = null,
   sendGuestConfirmationEmail = null,
-  excludeAvailabilityBlockId = null,
-  convertedFromAvailabilityBlockId = null,
-  deferPostCreateHooks = false,
-  conversionHooksPending = false,
-  skipIdempotencyCache = false,
   reason = null,
   ctx = {}
 }) {
@@ -2177,27 +1985,27 @@ async function createManualReservation({
   if (!cabinId) {
     throw createDomainError('validation', 'cabinId is required');
   }
-  const validatedInput = validateManualReservationInput({ guestInfo, adults, children, initialStatus });
+  if (!guestInfo || !guestInfo.firstName || !guestInfo.lastName || !guestInfo.email || !guestInfo.phone) {
+    throw createDomainError('validation', 'guestInfo must include firstName, lastName, email, and phone');
+  }
+
+  const allowedInitial = ['pending', 'confirmed'];
+  if (!allowedInitial.includes(initialStatus)) {
+    throw createDomainError('validation', 'initialStatus must be pending or confirmed');
+  }
 
   const normalized = normalizeExclusiveDateRange(checkInDate, checkOutDate);
-  const today = formatSofiaDateOnly(new Date());
-  const checkInDay = formatSofiaDateOnly(normalized.startDate);
-  if (!checkInDay || checkInDay < today) {
-    throw createDomainError('validation', 'Check-in date must be today or in the future', {
-      checkInDate: 'must_be_today_or_future'
-    }, 400);
-  }
+  const fingerprint = `${cabinId}:${normalized.startDate.toISOString()}:${normalized.endDate.toISOString()}:${String(guestInfo.email).toLowerCase()}`;
+  const idemKey = getIdempotencyFromContext(ctx, ACTIONS.OPS_RESERVATION_MANUAL_CREATE, fingerprint);
+  const remembered = getRememberedResult(idemKey);
+  if (remembered) return remembered;
+
   const cabin = await Cabin.findById(cabinId).lean();
   if (!cabin) {
     throw createDomainError('validation', 'Cabin not found', { cabinId }, 404);
   }
   if (cabin.archivedAt) {
     throw createDomainError('validation', 'Cabin is archived', { cabinId }, 409);
-  }
-  if (cabin.inventoryType === 'multi' && !unitId) {
-    throw createDomainError('validation', 'Choose a physical unit for this multi-unit accommodation', {
-      cabinId: String(cabinId)
-    }, 400);
   }
 
   if (isFixtureCabinName(cabin.name)) {
@@ -2213,57 +2021,11 @@ async function createManualReservation({
     }
   }
 
-  let targetUnit = null;
-  if (unitId || cabinTypeId) {
-    if (!unitId || !cabinTypeId) {
-      throw createDomainError('validation', 'Allocated manual reservations require a physical unit');
-    }
-    const parent = await Cabin.findById(cabinId).select('inventoryType cabinTypeId cabinTypeRef').lean();
-    const parentTypeId = parent?.cabinTypeId || parent?.cabinTypeRef || null;
-    if (parent?.inventoryType !== 'multi' || String(parentTypeId) !== String(cabinTypeId)) {
-      throw createDomainError('validation', 'Unit does not belong to the selected multi-unit accommodation', {
-        cabinId: String(cabinId),
-        cabinTypeId: String(cabinTypeId)
-      }, 400);
-    }
-    targetUnit = await Unit.findById(unitId).select('_id cabinTypeId isActive').lean();
-    if (
-      !targetUnit ||
-      targetUnit.isActive === false ||
-      String(targetUnit.cabinTypeId) !== String(cabinTypeId)
-    ) {
-      throw createDomainError('validation', 'Unit is inactive or does not belong to this cabin type', {
-        unitId: String(unitId),
-        cabinTypeId: String(cabinTypeId)
-      });
-    }
-  }
-
-  const inventoryTarget = targetUnit
-    ? `unit:${targetUnit.cabinTypeId}:${targetUnit._id}`
-    : `cabin:${cabin._id}`;
-  const fingerprint = `${inventoryTarget}:${normalized.startDate.toISOString()}:${normalized.endDate.toISOString()}:${String(guestInfo.email).toLowerCase()}`;
-  const idemKey = getIdempotencyFromContext(ctx, ACTIONS.OPS_RESERVATION_MANUAL_CREATE, fingerprint);
-  if (!skipIdempotencyCache) {
-    const remembered = getRememberedResult(idemKey);
-    if (remembered) return remembered;
-  }
-
-  const check = targetUnit
-    ? await evaluateTargetConflicts({
-        cabinId,
-        unitId: targetUnit._id,
-        cabinTypeId: targetUnit.cabinTypeId,
-        startDate: normalized.startDate,
-        endDate: normalized.endDate,
-        excludeAvailabilityBlockId
-      })
-    : await evaluateCabinConflicts({
-        cabinId,
-        startDate: normalized.startDate,
-        endDate: normalized.endDate,
-        excludeAvailabilityBlockId
-      });
+  const check = await evaluateCabinConflicts({
+    cabinId,
+    startDate: normalized.startDate,
+    endDate: normalized.endDate
+  });
   if (check.hasHardConflicts) {
     throw createDomainError(
       'conflict',
@@ -2299,12 +2061,11 @@ async function createManualReservation({
 
   const booking = new Booking({
     _id: new mongoose.Types.ObjectId(),
-    cabinId: targetUnit ? null : cabinId,
-    ...(targetUnit ? { cabinTypeId: targetUnit.cabinTypeId, unitId: targetUnit._id } : {}),
+    cabinId,
     checkIn: normalized.startDate,
     checkOut: normalized.endDate,
-    adults: validatedInput.adults,
-    children: validatedInput.children,
+    adults: Math.max(1, parseInt(adults, 10) || 1),
+    children: Math.max(0, parseInt(children, 10) || 0),
     guestInfo: {
       firstName: String(guestInfo.firstName).trim(),
       lastName: String(guestInfo.lastName).trim(),
@@ -2320,28 +2081,7 @@ async function createManualReservation({
       source: provenanceSource,
       channel: 'staff',
       intakeRevision: 1,
-      createdByRoute: ctx.route || null,
-      ...(convertedFromAvailabilityBlockId
-        ? {
-            convertedFromAvailabilityBlockId,
-            convertedAt: new Date(),
-            ...(conversionHooksPending
-              ? {
-                  conversionHooks: {
-                    status: 'pending',
-                    attemptCount: 0,
-                    processingLeaseAt: null,
-                    processingOwner: null,
-                    completedAt: null,
-                    lastFailureAt: null,
-                    lastErrorCode: null,
-                    completedSteps: [],
-                    sendGuestConfirmationEmail: resolvedSendGuestConfirmationEmail === true
-                  }
-                }
-              : {})
-          }
-        : {})
+      createdByRoute: ctx.route || null
     },
     manualReservationPurpose: normalizedPurpose,
     sendGuestConfirmationEmail: resolvedSendGuestConfirmationEmail
@@ -2378,31 +2118,6 @@ async function createManualReservation({
   // S1.7 §24.44.10: internal claim authority before canonical persistence.
   // External hold acknowledgement above never bypasses this barrier.
   let cabinPreClaimAttempt = null;
-  let unitClaimAcquired = false;
-  if (targetUnit) {
-    try {
-      await claimUnitNights({
-        bookingId: booking._id,
-        unitId: targetUnit._id,
-        checkIn: normalized.startDate,
-        checkOut: normalized.endDate,
-        source: convertedFromAvailabilityBlockId
-          ? 'ops_manual_block_conversion'
-          : 'ops_manual_reservation'
-      });
-      unitClaimAcquired = true;
-    } catch (claimErr) {
-      if (claimErr?.code === CLAIM_ERR.FOREIGN_OWNER || claimErr?.code === CLAIM_ERR.INDEX_MISSING) {
-        throw createDomainError(
-          'conflict',
-          'The selected unit is no longer available',
-          { code: claimErr.code, hardConflicts: claimErr.details?.conflicts || [] },
-          409
-        );
-      }
-      throw claimErr;
-    }
-  }
   const usesCabinAuthority =
     isCabinNightClaimAuthoritativeEnabled() &&
     bookingQualifiesForSingleCabinAuthority(booking);
@@ -2443,9 +2158,6 @@ async function createManualReservation({
   try {
     await booking.save({ validateBeforeSave: false });
   } catch (saveErr) {
-    if (unitClaimAcquired) {
-      await releaseUnitNights({ bookingId: booking._id, unitId: targetUnit._id });
-    }
     if (cabinPreClaimAttempt && !cabinPreClaimAttempt.skipped) {
       await compensateCreateAttemptClaims({
         attempt: cabinPreClaimAttempt,
@@ -2458,48 +2170,19 @@ async function createManualReservation({
     throw saveErr;
   }
 
-  const postSaveConflicts = targetUnit
-    ? await evaluateTargetConflicts({
-        cabinId,
-        unitId: targetUnit._id,
-        cabinTypeId: targetUnit.cabinTypeId,
-        startDate: normalized.startDate,
-        endDate: normalized.endDate,
-        excludeReservationId: booking._id,
-        excludeAvailabilityBlockId
-      })
-    : excludeAvailabilityBlockId
-      ? await evaluateCabinConflicts({
-          cabinId,
-          startDate: normalized.startDate,
-          endDate: normalized.endDate,
-          excludeReservationId: booking._id,
-          excludeAvailabilityBlockId
-        })
-      : null;
-  const overlaps = postSaveConflicts
-    ? postSaveConflicts.hardConflicts.filter((entry) => entry.kind === 'reservation').length +
-      postSaveConflicts.hardConflicts.filter(
-        (entry) => entry.kind !== 'reservation' && entry.kind !== 'availability_block'
-      ).length
-    : await Booking.countDocuments({
-        cabinId,
-        _id: { $ne: booking._id },
-        status: { $in: BLOCKING_BOOKING_STATUSES },
-        isTest: { $ne: true },
-        $or: [{ archivedAt: null }, { archivedAt: { $exists: false } }],
-        checkIn: { $lt: normalized.endDate },
-        checkOut: { $gt: normalized.startDate }
-      });
-  const blockRace = postSaveConflicts
-    ? postSaveConflicts.hardConflicts.filter((entry) => entry.kind === 'availability_block').length
-    : await countBlockingBlocksForSingleCabin(cabinId, normalized.startDate, normalized.endDate);
+  const overlaps = await Booking.countDocuments({
+    cabinId,
+    _id: { $ne: booking._id },
+    status: { $in: BLOCKING_BOOKING_STATUSES },
+    isTest: { $ne: true },
+    $or: [{ archivedAt: null }, { archivedAt: { $exists: false } }],
+    checkIn: { $lt: normalized.endDate },
+    checkOut: { $gt: normalized.startDate }
+  });
+  const blockRace = await countBlockingBlocksForSingleCabin(cabinId, normalized.startDate, normalized.endDate);
   if (overlaps > 0 || blockRace > 0) {
     // Canonical record must stop blocking BEFORE owner claims are released.
     await Booking.deleteOne({ _id: booking._id });
-    if (unitClaimAcquired) {
-      await releaseUnitNights({ bookingId: booking._id, unitId: targetUnit._id });
-    }
     await releaseCabinNightsAfterCanonicalNonOwning({
       bookingId: booking._id,
       lifecycleSource: 'manual_create_rollback',
@@ -2524,27 +2207,6 @@ async function createManualReservation({
     /* cabin shadow must not alter manual create outcome */
   }
 
-  const result = {
-    reservationId: String(booking._id),
-    status: booking.status,
-    cabinId: String(booking.cabinId),
-    provenanceSource,
-    manualReservationPurpose: booking.manualReservationPurpose || null,
-    sendGuestConfirmationEmail: booking.sendGuestConfirmationEmail ?? null
-  };
-  if (targetUnit) {
-    result.cabinId = String(cabinId);
-    result.cabinTypeId = String(booking.cabinTypeId);
-    result.unitId = String(booking.unitId);
-  }
-  if (!deferPostCreateHooks) {
-    await runManualReservationPostCreateHooks({ booking, cabin, note, initialStatus, ctx });
-  }
-  if (!skipIdempotencyCache) rememberResult(idemKey, result);
-  return result;
-}
-
-async function runManualReservationPostCreateHooks({ booking, cabin, note, initialStatus, ctx = {} }) {
   await Guest.findOneAndUpdate(
     { email: booking.guestInfo.email },
     {
@@ -2634,6 +2296,17 @@ async function runManualReservationPostCreateHooks({ booking, cabin, note, initi
   scheduleOpsPushSafely('scheduleOpsPushForBooking', {
     bookingId: booking._id
   });
+
+  const result = {
+    reservationId: String(booking._id),
+    status: booking.status,
+    cabinId: String(booking.cabinId),
+    provenanceSource,
+    manualReservationPurpose: booking.manualReservationPurpose || null,
+    sendGuestConfirmationEmail: booking.sendGuestConfirmationEmail ?? null
+  };
+  rememberResult(idemKey, result);
+  return result;
 }
 
 async function addReservationNote({ bookingId, content, metadata = {}, ctx = {} }) {
@@ -2706,10 +2379,7 @@ module.exports = {
   editGuestContact,
   addReservationNote,
   createManualReservation,
-  runManualReservationPostCreateHooks,
   // Test / diagnostics
   DATE_EDIT_CANONICAL_MRI_CATEGORY,
-  DATE_EDIT_ALLOWED_STATUSES,
-  computeMaxCashRefundableCents,
-  assertCashRefundWithinAuthoritativeCap
+  DATE_EDIT_ALLOWED_STATUSES
 };

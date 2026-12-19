@@ -79,7 +79,7 @@ export default function PaidTrafficFooter() {
           className="font-['Montserrat'] text-[#111] text-center sm:text-left mt-8 pt-6 border-t border-[rgba(0,0,0,0.08)]"
           style={{ fontSize: '11px', opacity: 0.6 }}
         >
-          {tc('footer.legalLine')}
+          {tc('footer.legalLine', { year: new Date().getFullYear() })}
         </p>
       </div>
     </footer>

@@ -8,15 +8,6 @@ const {
   assertSessionUsable,
   normalizeCheckoutSessionInput
 } = require('./checkoutSessionService');
-const {
-  getPaymentChoice,
-  resolveExpectedChargeCents,
-  buildPaymentIdentityKey,
-  assertSplitConsentOnSession,
-  setCheckoutPaymentChoice,
-  toCheckoutSessionError,
-  SplitPaymentChoiceError
-} = require('../splitPaymentChoiceService');
 
 const CANCELLABLE_PAYMENT_INTENT_STATUSES = new Set([
   'requires_payment_method',
@@ -32,7 +23,6 @@ const REUSABLE_PAYMENT_INTENT_STATUSES = new Set([
 ]);
 
 const TERMINAL_NON_CANCEL_PI_STATUSES = new Set(['processing', 'succeeded']);
-const REUSABLE_OFF_SESSION_PM_TYPES = new Set(['card']);
 
 function defaultCurrency() {
   return (process.env.STRIPE_CURRENCY || 'eur').toLowerCase();
@@ -53,16 +43,10 @@ function buildPaymentIntentMetadata({
   snapshot,
   redemptionId = null,
   giftVoucherId = null,
-  reservationKey = null,
-  chargeAmountCents = null
+  reservationKey = null
 }) {
   const checkInDate = snapshot.checkInISO ? new Date(snapshot.checkInISO) : null;
   const checkOutDate = snapshot.checkOutISO ? new Date(snapshot.checkOutISO) : null;
-  const charge =
-    chargeAmountCents != null
-      ? Number(chargeAmountCents)
-      : resolveExpectedChargeCents(session);
-  const choice = getPaymentChoice(session);
   return {
     flowVersion: session.flowVersion || 'v2',
     checkoutId: session.checkoutId,
@@ -72,12 +56,8 @@ function buildPaymentIntentMetadata({
     cabinTypeId: snapshot.cabinTypeId || '',
     checkIn: checkInDate ? checkInDate.toISOString() : '',
     checkOut: checkOutDate ? checkOutDate.toISOString() : '',
-    amountCents: String(charge),
-    stripeAmountCents: String(session.stripeAmountCents || 0),
-    chargeAmountCents: String(charge),
-    paymentChoice: choice,
-    splitOfferSnapshotHash:
-      choice === 'split' ? String(session.splitPaymentOfferSnapshotHash || '') : '',
+    amountCents: String(snapshot.stripeAmountCents || 0),
+    stripeAmountCents: String(snapshot.stripeAmountCents || 0),
     experienceKeys: JSON.stringify(snapshot.experienceKeys || []),
     transportMethod: String(snapshot.transportMethod || ''),
     romanticSetup: String(!!snapshot.romanticSetup),
@@ -89,7 +69,19 @@ function buildPaymentIntentMetadata({
     redemptionId: redemptionId ? String(redemptionId) : '',
     giftVoucherId: giftVoucherId ? String(giftVoucherId) : '',
     reservationKey: reservationKey ? String(reservationKey) : '',
-    finalizeIntentHash: session.finalizeIntentHash || ''
+    finalizeIntentHash: session.finalizeIntentHash || '',
+    ...(snapshot.winterVillage?.productId
+      ? {
+          winterVillageProductId: String(snapshot.winterVillage.productId),
+          winterVillageAccommodationId: String(snapshot.winterVillage.accommodationId || ''),
+          winterVillageWellness: String(!!snapshot.winterVillage.wellnessSelected),
+          winterVillageTotalCents: String(
+            snapshot.winterVillage.totalCents != null
+              ? snapshot.winterVillage.totalCents
+              : snapshot.totalValueCents || 0
+          )
+        }
+      : {})
   };
 }
 
@@ -153,7 +145,6 @@ async function supersedeCanonicalPaymentIntent({ session, reason = null, stripe 
   const cancelResult = await tryCancelPaymentIntent(stripe, paymentIntentId, existingPi);
   appendSupersededId(session, paymentIntentId);
   session.canonicalPaymentIntentId = null;
-  session.paymentIntentGeneration = (Number(session.paymentIntentGeneration) || 0) + 1;
   if (session.status === 'pi_active') {
     session.status = session.quoteSnapshot?.fullVoucherCoverage
       ? 'voucher_only_reserved'
@@ -177,58 +168,17 @@ function paymentIntentMatchesSession(pi, session, redemptionId = null) {
   if (!pi || !snapshot) {
     return { ok: false, message: 'missing_payment_intent_or_snapshot' };
   }
-  let chargeAmountCents;
-  try {
-    chargeAmountCents = resolveExpectedChargeCents(session);
-  } catch (err) {
-    return { ok: false, message: err.code || 'charge_amount_unresolved' };
-  }
-  if (Number(pi.amount) !== Number(chargeAmountCents)) {
-    return { ok: false, message: 'amount_mismatch' };
-  }
-
-  const meta = pi.metadata || {};
-  if (Number(meta.voucherAppliedCents || 0) !== Number(snapshot.voucherAppliedCents || 0)) {
-    return { ok: false, message: 'voucher_applied_mismatch' };
-  }
-  const redId = redemptionId || session.voucherRedemptionId;
-  if (redId != null && String(redId) !== '') {
-    if (String(meta.redemptionId || '') !== String(redId)) {
-      return { ok: false, message: 'redemption_id_mismatch' };
-    }
-  }
-
-  // Promo code identity still required; amount-vs-full-total check is skipped for split
-  // because charge amount is the installment, not the commercial total.
   const quote = buildQuoteFromSnapshot(snapshot);
-  const metaPromo = String(meta.promoCode || '').trim().toUpperCase();
-  const applied = String(quote.appliedPromoCode || '').trim().toUpperCase();
-  if (metaPromo !== applied) {
-    return { ok: false, message: 'promo_mismatch' };
-  }
-
-  const metaChoice = String(pi.metadata?.paymentChoice || 'full');
-  const sessionChoice = getPaymentChoice(session);
-  if (metaChoice !== sessionChoice) {
-    return { ok: false, message: 'payment_choice_mismatch' };
-  }
-  if (sessionChoice === 'split') {
-    const metaOffer = String(pi.metadata?.splitOfferSnapshotHash || '');
-    if (!metaOffer || metaOffer !== String(session.splitPaymentOfferSnapshotHash || '')) {
-      return { ok: false, message: 'split_offer_hash_mismatch' };
-    }
-  }
-  return { ok: true };
+  return bookingQuoteService.paymentIntentMatchesVoucherCheckout(pi, {
+    quote,
+    stripeAmountCents: session.stripeAmountCents,
+    voucherAppliedCents: snapshot.voucherAppliedCents,
+    redemptionId: redemptionId || session.voucherRedemptionId
+  });
 }
 
 function buildEnsureDto(session, extras = {}) {
   const snapshot = session.quoteSnapshot || {};
-  let chargeAmountCents = Number(session.stripeAmountCents) || 0;
-  try {
-    chargeAmountCents = resolveExpectedChargeCents(session);
-  } catch {
-    chargeAmountCents = Number(session.stripeAmountCents) || 0;
-  }
   return {
     checkoutId: session.checkoutId,
     flowVersion: session.flowVersion,
@@ -239,10 +189,7 @@ function buildEnsureDto(session, extras = {}) {
     finalizeIntentHash: session.finalizeIntentHash || null,
     canonicalPaymentIntentId: session.canonicalPaymentIntentId || null,
     clientSecret: extras.clientSecret ?? null,
-    stripeAmountCents: chargeAmountCents,
-    fullCardObligationCents: Number(session.stripeAmountCents) || 0,
-    chargeAmountCents,
-    paymentChoice: getPaymentChoice(session),
+    stripeAmountCents: session.stripeAmountCents,
     giftVoucherAppliedCents: session.giftVoucherAppliedCents,
     fullVoucherCoverage: Boolean(snapshot.fullVoucherCoverage),
     voucherRedemptionId: session.voucherRedemptionId ? String(session.voucherRedemptionId) : null,
@@ -250,15 +197,7 @@ function buildEnsureDto(session, extras = {}) {
     supersededPaymentIntentIds: [...(session.supersededPaymentIntentIds || [])],
     requiresPaymentIntentRefresh: Boolean(extras.requiresPaymentIntentRefresh),
     noPaymentRequired: Boolean(extras.noPaymentRequired),
-    canonicalPaymentIntentSucceeded: Boolean(extras.canonicalPaymentIntentSucceeded),
-    splitPaymentOffer: (() => {
-      try {
-        const { formatPublicSplitOffer } = require('../splitPaymentChoiceService');
-        return formatPublicSplitOffer(session);
-      } catch {
-        return null;
-      }
-    })()
+    canonicalPaymentIntentSucceeded: Boolean(extras.canonicalPaymentIntentSucceeded)
   };
 }
 
@@ -338,69 +277,16 @@ async function completeCanonicalClaimReturn({
   return { session, pi, idempotentReplay };
 }
 
-function buildPaymentIntentIdempotencyKey(
-  checkoutId,
-  quoteSnapshotHash,
-  generation = null,
-  paymentIdentity = 'full'
-) {
-  const identity = paymentIdentity == null || paymentIdentity === '' ? 'full' : String(paymentIdentity);
+function buildPaymentIntentIdempotencyKey(checkoutId, quoteSnapshotHash, generation = null) {
   if (generation != null && Number.isInteger(Number(generation))) {
-    return `checkout-session:${checkoutId}:pi:${quoteSnapshotHash}:pay:${identity}:gen:${generation}`;
+    return `checkout-session:${checkoutId}:pi:${quoteSnapshotHash}:gen:${generation}`;
   }
-  return `checkout-session:${checkoutId}:pi:${quoteSnapshotHash}:pay:${identity}`;
-}
-
-async function ensureStripeCustomerForSplit({ stripe, session }) {
-  if (session.stripeCustomerId) {
-    return String(session.stripeCustomerId);
-  }
-  const email =
-    (session.finalizeIntent &&
-      session.finalizeIntent.guestInfo &&
-      session.finalizeIntent.guestInfo.email) ||
-    session.guestEmail ||
-    null;
-  if (!email) {
-    throw new CheckoutSessionError(
-      CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_INVALID,
-      'Guest email is required to create a Stripe Customer for split payment',
-      { checkoutId: session.checkoutId, field: 'guestInfo.email' }
-    );
-  }
-  if (!stripe?.customers?.create) {
-    throw new Error('Stripe customers.create is not available');
-  }
-  const idempotencyKey = `checkout-session:${session.checkoutId}:customer`;
-  const customer = await stripe.customers.create(
-    {
-      email: String(email).trim().toLowerCase(),
-      metadata: {
-        checkoutId: String(session.checkoutId),
-        flowVersion: session.flowVersion || 'v2'
-      }
-    },
-    { idempotencyKey }
-  );
-  session.stripeCustomerId = String(customer.id);
-  await saveSession(session);
-  return String(customer.id);
+  return `checkout-session:${checkoutId}:pi:${quoteSnapshotHash}`;
 }
 
 async function createStripePaymentIntent(
   stripe,
-  {
-    amountCents,
-    currency,
-    metadata,
-    checkoutId,
-    quoteSnapshotHash,
-    leaseGeneration = null,
-    paymentIntentGeneration = null,
-    paymentIdentity = 'full',
-    customerId = null,
-    setupFutureUsage = null
-  }
+  { amountCents, currency, metadata, checkoutId, quoteSnapshotHash, leaseGeneration = null }
 ) {
   if (!stripe?.paymentIntents?.create) {
     throw new Error('Stripe paymentIntents.create is not available');
@@ -408,108 +294,19 @@ async function createStripePaymentIntent(
   const idempotencyKey = buildPaymentIntentIdempotencyKey(
     checkoutId,
     quoteSnapshotHash,
-    leaseGeneration,
-    paymentIdentity
+    leaseGeneration
   );
-  const economicKey =
-    paymentIntentGeneration != null && Number(paymentIntentGeneration) > 0
-      ? `${idempotencyKey}:economic:${Number(paymentIntentGeneration)}`
-      : idempotencyKey;
-  const params = {
-    amount: amountCents,
-    currency,
-    metadata
-  };
-  if (customerId) {
-    params.customer = String(customerId);
-  }
-  // Split/off-session PIs must be cards-only — automatic_payment_methods can
-  // expose non-reusable methods we cannot authoritatively charge off-session.
-  if (setupFutureUsage) {
-    params.setup_future_usage = setupFutureUsage;
-    params.payment_method_types = Array.from(REUSABLE_OFF_SESSION_PM_TYPES);
-  } else {
-    params.automatic_payment_methods = { enabled: true };
-  }
   // DB claim prevents two canonicals on the session document.
   // Stripe idempotency key prevents two real Stripe PIs when concurrent callers race before DB claim completes.
-  return stripe.paymentIntents.create(params, { idempotencyKey: economicKey });
-}
-
-/**
- * Apply explicit payment choice from ensure input before PI create/reuse.
- * Default remains full when omitted.
- */
-async function applyPaymentChoiceFromEnsureInput(session, input = {}) {
-  const rawChoice =
-    input.paymentChoice != null
-      ? input.paymentChoice
-      : input.payment_option != null
-        ? input.payment_option
-        : null;
-  if (rawChoice == null || rawChoice === '') {
-    // Full is the protocol default. Do not persist it during payment
-    // preparation; quote/finalize synchronization may have just advanced the
-    // session version and a redundant write can self-conflict.
-    return session;
-  }
-
-  try {
-    await setCheckoutPaymentChoice({
-      session,
-      choice: rawChoice,
-      splitOfferSnapshotHash: input.splitOfferSnapshotHash || input.offerSnapshotHash || null,
-      consent: input.futureChargeConsent || input.splitPaymentConsent || null,
-      // The client version was checked before quote/finalize/lease mutations.
-      // Continue with the version produced by those server-owned writes.
-      expectedSessionVersion: session.sessionVersion,
-      save: true
-    });
-  } catch (err) {
-    throw toCheckoutSessionError(err);
-  }
-  return loadSessionOrThrow(session.checkoutId);
-}
-
-async function buildSplitAwarePaymentIntentCreateArgs(session, snapshot, {
-  redemptionId = null,
-  giftVoucherId = null,
-  reservationKey = null,
-  leaseGeneration = null,
-  paymentIntentGeneration = null,
-  stripe
-} = {}) {
-  const choice = getPaymentChoice(session);
-  if (choice === 'split') {
-    assertSplitConsentOnSession(session);
-  }
-  const chargeAmountCents = resolveExpectedChargeCents(session);
-  const paymentIdentity = buildPaymentIdentityKey(session);
-  let customerId = null;
-  let setupFutureUsage = null;
-  if (choice === 'split') {
-    customerId = await ensureStripeCustomerForSplit({ stripe, session });
-    setupFutureUsage = 'off_session';
-  }
-  return {
-    amountCents: chargeAmountCents,
-    currency: defaultCurrency(),
-    metadata: buildPaymentIntentMetadata({
-      session,
-      snapshot,
-      redemptionId,
-      giftVoucherId,
-      reservationKey,
-      chargeAmountCents
-    }),
-    checkoutId: session.checkoutId,
-    quoteSnapshotHash: session.quoteSnapshotHash,
-    leaseGeneration,
-    paymentIntentGeneration,
-    paymentIdentity,
-    customerId,
-    setupFutureUsage
-  };
+  return stripe.paymentIntents.create(
+    {
+      amount: amountCents,
+      currency,
+      automatic_payment_methods: { enabled: true },
+      metadata
+    },
+    { idempotencyKey }
+  );
 }
 
 async function reconcileOrphanCreatedPaymentIntent({ session, stripe, createdPi, winnerCanonicalId }) {
@@ -665,12 +462,6 @@ async function defaultVoucherAdapter({ voucherCode, checkoutId, totalValueCents 
   } = require('../bookings/bookingVoucherRedemptionService');
 
   await releaseExpiredVoucherReservations({ now: new Date(), limit: 25 });
-  try {
-    const { releaseExpiredStayCreditReservations } = require('../stayCreditService');
-    await releaseExpiredStayCreditReservations({ now: new Date(), limit: 25 });
-  } catch {
-    // non-fatal alongside voucher expiry sweep
-  }
   const holdExpiry = new Date(Date.now() + 30 * 60 * 1000);
   return reserveVoucherForCheckout({
     voucherCode: normalized,
@@ -717,9 +508,7 @@ async function syncVoucherReservation({
   return reservation;
 }
 
-async function ensureSessionFromQuote({
-  checkoutId, input, quote, metadata, expectedSessionVersion = null
-}) {
+async function ensureSessionFromQuote({ checkoutId, input, quote, metadata }) {
   if (!checkoutId) {
     return createCheckoutSession({ input, quote, metadata });
   }
@@ -734,7 +523,7 @@ async function ensureSessionFromQuote({
     return createCheckoutSession({ input, quote, metadata, checkoutId });
   }
 
-  return refreshCheckoutSessionQuote({ checkoutId, input, quote, expectedSessionVersion });
+  return refreshCheckoutSessionQuote({ checkoutId, input, quote });
 }
 
 async function clearCanonicalForNoPayment({ session, stripe }) {
@@ -850,12 +639,7 @@ async function ensureCanonicalPaymentIntentLegacy({
     }
   }
 
-  let sessionResult = await ensureSessionFromQuote({
-    checkoutId, input, quote, metadata,
-    expectedSessionVersion: clientExpectedRaw != null && clientExpectedRaw !== ''
-      ? versionBeforeQuoteSync
-      : null
-  });
+  let sessionResult = await ensureSessionFromQuote({ checkoutId, input, quote, metadata });
   let session = sessionResult.session;
   assertSessionUsable(session);
 
@@ -936,8 +720,6 @@ async function ensureCanonicalPaymentIntentLegacy({
   });
   session = finalizePrep.session || session;
 
-  session = await applyPaymentChoiceFromEnsureInput(session, input);
-
   const snapshot = session.quoteSnapshot || {};
   const needsCard = session.stripeAmountCents > 0;
   const noPaymentRequired =
@@ -973,7 +755,7 @@ async function ensureCanonicalPaymentIntentLegacy({
     }
     if (terminalPi && TERMINAL_NON_CANCEL_PI_STATUSES.has(terminalPi.status)) {
       const match = paymentIntentMatchesSession(terminalPi, session, redemptionId);
-      if (terminalPi.status === 'canceled' || !match.ok) {
+      if (!match.ok) {
         throw new CheckoutSessionError(
           CHECKOUT_SESSION_ERROR_CODES.CANONICAL_PAYMENT_INTENT_MISMATCH,
           'Paid payment intent does not match the current voucher reservation or quote',
@@ -1057,16 +839,19 @@ async function ensureCanonicalPaymentIntentLegacy({
   assertFinalizeIntentAvailableForPi(session);
 
   const versionForClaim = session.sessionVersion;
-  const pi = await createStripePaymentIntent(
-    stripe,
-    await buildSplitAwarePaymentIntentCreateArgs(session, snapshot, {
+  const pi = await createStripePaymentIntent(stripe, {
+    amountCents: session.stripeAmountCents,
+    currency: defaultCurrency(),
+    metadata: buildPaymentIntentMetadata({
+      session,
+      snapshot,
       redemptionId,
       giftVoucherId,
-      reservationKey,
-      stripe,
-      paymentIntentGeneration: session.paymentIntentGeneration
-    })
-  );
+      reservationKey
+    }),
+    checkoutId: session.checkoutId,
+    quoteSnapshotHash: session.quoteSnapshotHash
+  });
 
   const claimResult = await claimCreatedPaymentIntentOrReuseWinner({
     session,
@@ -1379,12 +1164,7 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
     }
   }
 
-  let sessionResult = await ensureSessionFromQuote({
-    checkoutId, input, quote, metadata,
-    expectedSessionVersion: clientExpectedRaw != null && clientExpectedRaw !== ''
-      ? versionBeforeQuoteSync
-      : null
-  });
+  let sessionResult = await ensureSessionFromQuote({ checkoutId, input, quote, metadata });
   let session = sessionResult.session;
   assertSessionUsable(session);
 
@@ -1438,38 +1218,6 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
   }
 
   const snapshot = session.quoteSnapshot || {};
-  // Apply choice before card/no-card branching so split consent is validated early.
-  session = await applyPaymentChoiceFromEnsureInput(session, input);
-
-  // A user can switch payment terms after a full-payment PI was prepared.
-  // That PI cannot be rebound to the split identity (or vice versa), so
-  // supersede only the mismatching, still-cancellable canonical PI and clear
-  // its lease reference before creating the new identity.
-  if (session.canonicalPaymentIntentId && session.resourceLease?.paymentIntentId) {
-    const existingPi = await stripe.paymentIntents.retrieve(
-      String(session.canonicalPaymentIntentId)
-    );
-    const match = paymentIntentMatchesSession(existingPi, session);
-    if (!match.ok) {
-      if (TERMINAL_NON_CANCEL_PI_STATUSES.has(existingPi.status)) {
-        throw new CheckoutSessionError(
-          CHECKOUT_SESSION_ERROR_CODES.CANONICAL_PAYMENT_INTENT_MISMATCH,
-          'Paid payment intent does not match the current payment choice',
-          { checkoutId: session.checkoutId, reason: match.message }
-        );
-      }
-      await supersedeCanonicalPaymentIntent({
-        session,
-        reason: 'payment_choice_changed',
-        stripe
-      });
-      session = await loadSessionOrThrow(session.checkoutId);
-      session.resourceLease.paymentIntentId = null;
-      await saveSession(session);
-      session = await loadSessionOrThrow(session.checkoutId);
-    }
-  }
-
   const needsCard = Number(session.stripeAmountCents || 0) > 0;
   const fullVoucher =
     Boolean(snapshot.fullVoucherCoverage) &&
@@ -1552,14 +1300,6 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
       });
     }
     if (reuseResult?.succeeded || reuseResult?.processing) {
-      const match = paymentIntentMatchesSession(reuseResult.pi, session, redemptionId);
-      if (!match.ok) {
-        throw new CheckoutSessionError(
-          CHECKOUT_SESSION_ERROR_CODES.CANONICAL_PAYMENT_INTENT_MISMATCH,
-          'Terminal PaymentIntent does not match the current checkout payment identity',
-          { checkoutId: session.checkoutId, reason: match.message }
-        );
-      }
       session = await loadSessionOrThrow(session.checkoutId);
       await leaseService.verifyActiveResourceLeaseForPayment(
         {
@@ -1602,34 +1342,28 @@ async function ensureCanonicalPaymentIntentWithResourceLease({
     deps
   );
 
+  const versionForClaim = Number(session.sessionVersion);
   const leaseGeneration = Number(leaseProof.generation);
-  const createArgs = await buildSplitAwarePaymentIntentCreateArgs(session, snapshot, {
+  const piMetadata = buildPaymentIntentMetadata({
+    session,
+    snapshot,
     redemptionId,
     giftVoucherId,
-    reservationKey,
-    leaseGeneration,
-    paymentIntentGeneration: session.paymentIntentGeneration,
-    stripe
+    reservationKey
   });
-  createArgs.metadata.resourceLeaseGeneration = String(leaseGeneration);
-  createArgs.metadata.resourceLeaseValidUntil = new Date(leaseProof.validUntil).toISOString();
-
-  // Split preparation may persist a newly-created Stripe Customer before the
-  // PaymentIntent is created. Refresh the CAS version after that persistence so
-  // the bind claims the current session rather than self-conflicting.
-  session = await loadSessionOrThrow(session.checkoutId);
-  const versionForClaim = Number(session.sessionVersion);
-  leaseProof = await leaseService.verifyActiveResourceLeaseForPayment(
-    {
-      session,
-      requireMinRemainingMs: leaseService.DEFAULT_RESOURCE_LEASE_MINIMUM_REMAINING_MS
-    },
-    deps
-  );
+  piMetadata.resourceLeaseGeneration = String(leaseGeneration);
+  piMetadata.resourceLeaseValidUntil = new Date(leaseProof.validUntil).toISOString();
 
   let pi;
   try {
-    pi = await createStripePaymentIntent(stripe, createArgs);
+    pi = await createStripePaymentIntent(stripe, {
+      amountCents: session.stripeAmountCents,
+      currency: defaultCurrency(),
+      metadata: piMetadata,
+      checkoutId: session.checkoutId,
+      quoteSnapshotHash: session.quoteSnapshotHash,
+      leaseGeneration
+    });
   } catch (createErr) {
     const known =
       createErr?.type === 'StripeCardError' ||
@@ -1744,7 +1478,6 @@ async function assertCanonicalPaymentIntentForSession({
 module.exports = {
   CANCELLABLE_PAYMENT_INTENT_STATUSES,
   REUSABLE_PAYMENT_INTENT_STATUSES,
-  REUSABLE_OFF_SESSION_PM_TYPES,
   buildPaymentIntentIdempotencyKey,
   buildPaymentIntentMetadata,
   buildQuoteFromSnapshot,
@@ -1758,12 +1491,6 @@ module.exports = {
   claimCanonicalPaymentIntent,
   claimCreatedPaymentIntentOrReuseWinner,
   attachCanonicalPaymentIntentToVoucher,
-  applyPaymentChoiceFromEnsureInput,
-  buildSplitAwarePaymentIntentCreateArgs,
-  createStripePaymentIntent,
-  ensureStripeCustomerForSplit,
-  resolveExpectedChargeCents,
-  getPaymentChoice,
   defaultVoucherAdapter,
   defaultAttachPaymentIntent
 };

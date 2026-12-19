@@ -1,0 +1,25 @@
+DirectAdmin username,Customer name,Domain(s),WHMCS customer ID,WHMCS service ID,Package name,Expected recurring amount,Currency,Billing cycle,WHMCS service status,Invoice sent?,Paid manually?,Customer departed?,Unresponsive?,Amount actually owed,Follow-up action
+annemarie,Annemarie Van Maurik,annemarievanmaurik.nl,31,6,PERSONAL XS,5.75,EUR,Monthly,Active,,,,,,
+annemarie,Annemarie Van Maurik,annemarievanmaurik.nl,31,7,Wordpres Webbeheer & Onderhoud,20.00,EUR,Monthly,Active,,,,,,
+backstage,Astrid Springintveld,backstage-hairfashion.nl,8,19,STARTER S,6.99,EUR,Monthly,Pending,,,,,,
+backstage,Astrid Springintveld,backstage-hairfashion.nl,45,43,Wordpres Webbeheer & Onderhoud,20.00,EUR,Monthly,Active,,,,,,
+bhomegein,Miranda Muit,beautyhome-nieuwegein.nl,123,101,PERSONAL XS,69.00,EUR,Annually,Active,,,,,,
+colombiacu,Michele Zijlstra,colombiacultural.nl,15,"26; 27",STARTER S,"6.99 each",EUR,Monthly,Pending,,,,,,"Verify whether either blank-domain service belongs to this hosting account"
+dagverzo,B. Bakker,dagverzorgingmena.nl,79,122,Wordpres Webbeheer & Onderhoud,20.00,EUR,Monthly,Active,,,,,,
+dagverzo,B. Bakker,dagverzorgingmena.nl,79,123,PERSONAL XS,5.75,EUR,Monthly,Active,,,,,,
+evert,Evert van de Lustgraaf,opticlimasales.nl,112,91,PERSONAL XS,69.00,EUR,Annually,Active,,,,,,
+fadejong,Rene de Jong,fadejong.nl,66,63,PERSONAL XS,5.75,EUR,Monthly,Active,,,,,,
+flifinesse,Petra Flipsen,flipsenfinesse.nl,4,13,PERSONAL XS,5.75,EUR,Monthly,Active,,,,,,
+flifinesse,Petra Flipsen,flipsenfinesse.nl,4,14,Wordpres Webbeheer & Onderhoud,20.00,EUR,Monthly,Active,,,,,,
+flowerxl,Louise Van der Ven,flowerxl.nl,2,11,PERSONAL XS,5.75,EUR,Free Account,Active,,,,,,"Verify expected amount because WHMCS cycle is Free Account while amount is 5.75"
+flowerxl,Louise Van der Ven,flowerxl.nl,2,12,Wordpres Webbeheer & Onderhoud,20.00,EUR,Monthly,Active,,,,,,
+goeieman,Coen Coen,goeiemannen.nl,140,121,PERSONAL XS,5.75,EUR,Monthly,Active,,,,,,
+groenehart,Ron 't Hart,hetgroenehartverzekeringen.nl,57,46,PERSONAL XS,5.75,EUR,Monthly,Active,,,,,,
+groenehart,Ron 't Hart,hetgroenehartverzekeringen.nl,57,48,Wordpres Webbeheer & Onderhoud,20.00,EUR,Monthly,Active,,,,,,
+heijink,Brigitte Heijink,heijink-psycholoog.nl,106,120,STARTER S,6.99,EUR,Monthly,Pending,,,,,,
+josephine,Josephine Bosma,salonjosephine.nl,117,96,PERSONAL XS,69.00,EUR,Annually,Active,,,,,,"Verify why DirectAdmin account is suspended"
+koudijs,Danny Koudijs,koudijsafbouw.nl,109,88,PERSONAL XS,69.00,EUR,Annually,Active,,,,,,"Verify departure/migration because DNS points elsewhere"
+kramer,Albert Kramer,kramer-kunstwerken.nl,40,35,STARTER S,6.99,EUR,Monthly,Active,,,,,,
+marope,Jeroen Hoppen,marope.nl,99,81,PERSONAL XS,69.00,EUR,Annually,Active,,,,,,
+mulderhek,Indira Mulder,mulderhekwerk.nl,42,40,PERSONAL XS,5.75,EUR,Monthly,Cancelled,,,,,,"Live hosting remains although service is cancelled; do not infer amount owed"
+salondanie,Daniella Heus,schoonheidssalondaniella.nl,108,87,PERSONAL XS,69.00,EUR,Annually,Active,,,,,,

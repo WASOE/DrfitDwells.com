@@ -19,6 +19,8 @@ const NotFoundLayout = lazy(() => import('./layouts/NotFoundLayout'))
 
 const Home = lazy(() => import('./pages/Home'))
 const SearchResults = lazy(() => import('./pages/SearchResults'))
+const CabinDetails = lazy(() => import('./pages/CabinDetails'))
+const AFrameDetails = lazy(() => import('./pages/AFrameDetails'))
 const StayDetails = lazy(() => import('./pages/StayDetails'))
 const CabinIdRedirect = lazy(() => import('./pages/CabinIdRedirect'))
 const BookingSuccess = lazy(() => import('./pages/BookingSuccess'))
@@ -57,9 +59,6 @@ const OpsReservationDetail = lazy(() => import('./pages/ops/OpsReservationDetail
 const OpsPayments = lazy(() => import('./pages/ops/OpsPayments'))
 const OpsSyncCenter = lazy(() => import('./pages/ops/OpsSyncCenter'))
 const OpsPromoCodes = lazy(() => import('./pages/ops/OpsPromoCodes'))
-const OpsRatePlans = lazy(() => import('./pages/ops/OpsRatePlans'))
-const OpsPaymentTerms = lazy(() => import('./pages/ops/OpsPaymentTerms'))
-const OpsPricingCalendar = lazy(() => import('./pages/ops/OpsPricingCalendar'))
 const OpsCreatorPartners = lazy(() => import('./pages/ops/OpsCreatorPartners'))
 const OpsCabinsDetail = lazy(() => import('./pages/ops/OpsCabins'))
 const OpsCabinsList = lazy(() => import('./pages/ops/OpsCabinsList'))
@@ -78,8 +77,6 @@ const OpsInsights = lazy(() => import('./pages/ops/OpsInsights'))
 const OpsInsightsPerformance = lazy(() => import('./pages/ops/OpsInsightsPerformance'))
 const OpsConversion = lazy(() => import('./pages/ops/OpsConversion'))
 const OpsConversionRecovery = lazy(() => import('./pages/ops/OpsConversionRecovery'))
-const OpsBuildEnquiries = lazy(() => import('./pages/ops/OpsBuildEnquiries'))
-const OpsBuildEnquiryDetail = lazy(() => import('./pages/ops/OpsBuildEnquiryDetail'))
 const MaintenanceHome = lazy(() => import('./pages/maintenance/MaintenanceHome'))
 const MaintenanceCabins = lazy(() => import('./pages/maintenance/MaintenanceCabins'))
 const MaintenanceReservations = lazy(() => import('./pages/maintenance/MaintenanceReservations'))
@@ -96,11 +93,16 @@ const GiftVoucherSuccess = lazy(() => import('./pages/GiftVoucherSuccess'))
 const GiftVoucherRedeem = lazy(() => import('./pages/GiftVoucherRedeem'))
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage'))
 
+const OffGridCabinsBulgaria = lazy(() => import('./pages/seo/OffGridCabinsBulgaria'))
 const RhodopesCabinRetreat = lazy(() => import('./pages/seo/RhodopesCabinRetreat'))
 const BanskoRemoteWorkRetreat = lazy(() => import('./pages/seo/BanskoRemoteWorkRetreat'))
 const RetreatVenueBulgaria = lazy(() => import('./pages/seo/RetreatVenueBulgaria'))
+const ForestCabinForTwo = lazy(() => import('./pages/seo/ForestCabinForTwo'))
+const RomanticMountainGetaway = lazy(() => import('./pages/seo/RomanticMountainGetaway'))
+const RhodopeMountainCabins = lazy(() => import('./pages/seo/RhodopeMountainCabins'))
+const AFrameCabinsBulgaria = lazy(() => import('./pages/seo/AFrameCabinsBulgaria'))
+const RomanticCabinNearBansko = lazy(() => import('./pages/seo/RomanticCabinNearBansko'))
 const OffGridStaysBulgaria = lazy(() => import('./pages/seo/OffGridStaysBulgaria'))
-const DigitalDetoxBulgaria = lazy(() => import('./pages/seo/DigitalDetoxBulgaria'))
 const Enduro = lazy(() => import('./pages/seo/Enduro'))
 const WinterVillagePage = lazy(() => import('./pages/winter-village/WinterVillagePage'))
 const CreatorPortal = lazy(() => import('./pages/creator/CreatorPortal'))
@@ -185,18 +187,26 @@ function App() {
               <Route path="/guides/cabin/:slug" element={<Navigate to="/guides/the-valley" replace />} />
 
               {/* SEO landing pages */}
-              <Route path="/off-grid-cabins-bulgaria" element={<OffGridStaysBulgaria />} />
-              <Route path="/bg/off-grid-cabins-bulgaria" element={<OffGridStaysBulgaria />} />
+              <Route path="/off-grid-cabins-bulgaria" element={<OffGridCabinsBulgaria />} />
+              <Route path="/bg/off-grid-cabins-bulgaria" element={<OffGridCabinsBulgaria />} />
               <Route path="/rhodopes-cabin-retreat" element={<RhodopesCabinRetreat />} />
               <Route path="/bg/rhodopes-cabin-retreat" element={<RhodopesCabinRetreat />} />
               <Route path="/bansko-remote-work-retreat" element={<BanskoRemoteWorkRetreat />} />
               <Route path="/bg/bansko-remote-work-retreat" element={<BanskoRemoteWorkRetreat />} />
               <Route path="/retreat-venue-bulgaria" element={<RetreatVenueBulgaria />} />
               <Route path="/bg/retreat-venue-bulgaria" element={<RetreatVenueBulgaria />} />
-              <Route path="/off-grid-stays-bulgaria" element={<Navigate to="/off-grid-cabins-bulgaria/" replace />} />
-              <Route path="/bg/off-grid-stays-bulgaria" element={<Navigate to="/bg/off-grid-cabins-bulgaria/" replace />} />
-              <Route path="/digital-detox-bulgaria" element={<DigitalDetoxBulgaria />} />
-              <Route path="/bg/digital-detox-bulgaria" element={<DigitalDetoxBulgaria />} />
+              <Route path="/forest-cabin-for-two-bulgaria" element={<ForestCabinForTwo />} />
+              <Route path="/bg/forest-cabin-for-two-bulgaria" element={<ForestCabinForTwo />} />
+              <Route path="/romantic-mountain-getaway-bulgaria" element={<RomanticMountainGetaway />} />
+              <Route path="/bg/romantic-mountain-getaway-bulgaria" element={<RomanticMountainGetaway />} />
+              <Route path="/rhodope-mountain-cabins" element={<RhodopeMountainCabins />} />
+              <Route path="/bg/rhodope-mountain-cabins" element={<RhodopeMountainCabins />} />
+              <Route path="/a-frame-cabins-bulgaria" element={<AFrameCabinsBulgaria />} />
+              <Route path="/bg/a-frame-cabins-bulgaria" element={<AFrameCabinsBulgaria />} />
+              <Route path="/romantic-cabin-near-bansko" element={<RomanticCabinNearBansko />} />
+              <Route path="/bg/romantic-cabin-near-bansko" element={<RomanticCabinNearBansko />} />
+              <Route path="/off-grid-stays-bulgaria" element={<OffGridStaysBulgaria />} />
+              <Route path="/bg/off-grid-stays-bulgaria" element={<OffGridStaysBulgaria />} />
               <Route path="/enduro" element={<Enduro />} />
               <Route path="/bg/enduro" element={<Enduro />} />
               <Route path="/winter-village" element={<WinterVillagePage />} />
@@ -261,9 +271,6 @@ function App() {
               <Route path="/ops/reservations/:id" element={<OpsReservationDetail />} />
               <Route path="/ops/payments" element={<OpsPayments />} />
               <Route path="/ops/promo-codes" element={<OpsPromoCodes />} />
-              <Route path="/ops/rate-plans" element={<OpsRatePlans />} />
-              <Route path="/ops/payment-terms" element={<OpsPaymentTerms />} />
-              <Route path="/ops/pricing-calendar" element={<OpsPricingCalendar />} />
               <Route path="/ops/creator-partners" element={<OpsCreatorPartners />} />
               <Route path="/ops/sync" element={<OpsSyncCenter />} />
               <Route path="/ops/cabins" element={<OpsCabinsList />} />
@@ -278,8 +285,6 @@ function App() {
               <Route path="/ops/insights/performance" element={<OpsInsightsPerformance />} />
               <Route path="/ops/conversion" element={<OpsConversion />} />
               <Route path="/ops/conversion/recovery" element={<OpsConversionRecovery />} />
-              <Route path="/ops/build-enquiries" element={<OpsBuildEnquiries />} />
-              <Route path="/ops/build-enquiries/:id" element={<OpsBuildEnquiryDetail />} />
               <Route path="/ops/readiness" element={<OpsReadiness />} />
               <Route path="/ops/cleaning" element={<OpsCleaningCalendar />} />
               <Route path="/ops/settings/cleaning" element={<OpsCleaningSettings />} />

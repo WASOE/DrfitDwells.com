@@ -4,6 +4,15 @@ import {
   calculateWinterVillageTotal,
   formatEuro
 } from '../winterVillageCalculator';
+import { WINTER_VILLAGE_DATE_WINDOWS } from '../winterVillageConfig';
+
+function nightsFromWindow(dateId) {
+  const window = dateId ? WINTER_VILLAGE_DATE_WINDOWS[dateId] : null;
+  if (!window) return null;
+  const a = new Date(`${window.checkIn}T12:00:00Z`);
+  const b = new Date(`${window.checkOut}T12:00:00Z`);
+  return Math.round((b - a) / 86400000);
+}
 
 function Stepper({ id, label, value, min, max, onChange, disabled }) {
   const labelId = `${id}-label`;
@@ -78,17 +87,21 @@ export default function WinterVillageProductSelector({
   selectedProductId,
   onSelectProduct,
   sectionRef,
-  onRequestReserve
+  onRequestReserve,
+  selectedDateId = null,
+  checkInDate = null,
+  onCheckInDateChange
 }) {
   const {
     accommodations,
     calculator,
-    deposit,
+    payment,
     products,
     productOrder,
     ui,
     getProduct
   } = useWinterVillageLocale();
+  const payCopy = payment;
   const baseId = useId();
   const tabRefs = useRef({});
   const sectionNodeRef = useRef(null);
@@ -104,7 +117,8 @@ export default function WinterVillageProductSelector({
 
   useEffect(() => {
     const next = getProduct(selectedProductId);
-    setNights(next.defaultNights);
+    const windowNights = nightsFromWindow(selectedDateId);
+    setNights(windowNights != null ? windowNights : next.defaultNights);
     setWellnessSelected(false);
     setAccommodationId((current) => {
       if (current === 'stone-house') {
@@ -116,7 +130,7 @@ export default function WinterVillageProductSelector({
       }
       return current;
     });
-  }, [selectedProductId]);
+  }, [selectedProductId, selectedDateId, getProduct]);
 
   const quote = useMemo(
     () =>
@@ -145,7 +159,8 @@ export default function WinterVillageProductSelector({
   const unit = product.pricing.units[accommodationId];
   const isStone = accommodationId === 'stone-house';
   const isStay = product.pricing.type === 'per-night';
-  const nightsLocked = product.nightsFixed != null;
+  const fixedDateWindow = selectedDateId ? WINTER_VILLAGE_DATE_WINDOWS[selectedDateId] : null;
+  const nightsLocked = product.nightsFixed != null || Boolean(fixedDateWindow);
   const accommodation = accommodations.find((item) => item.id === accommodationId);
   const nightsLabel = nightsLocked
     ? product.durationLabel
@@ -281,14 +296,26 @@ export default function WinterVillageProductSelector({
 
             <div className="wv-config-controls">
               {isStay && !nightsLocked ? (
-                <Stepper
-                  id={`${baseId}-nights`}
-                  label={ui.nights}
-                  value={quote.normalised.nights}
-                  min={product.minNights}
-                  max={21}
-                  onChange={setNights}
-                />
+                <>
+                  <label className="wv-date-field">
+                    <span className="wv-stepper-label">{calculator.checkInLabel || 'Check-in'}</span>
+                    <input
+                      type="date"
+                      min="2026-12-01"
+                      max="2027-03-30"
+                      value={checkInDate || '2026-12-01'}
+                      onChange={(event) => onCheckInDateChange?.(event.target.value)}
+                    />
+                  </label>
+                  <Stepper
+                    id={`${baseId}-nights`}
+                    label={ui.nights}
+                    value={quote.normalised.nights}
+                    min={product.minNights}
+                    max={21}
+                    onChange={setNights}
+                  />
+                </>
               ) : (
                 <div className="wv-stepper-row">
                   <span className="wv-stepper-label">{ui.duration}</span>
@@ -380,15 +407,9 @@ export default function WinterVillageProductSelector({
             </div>
 
             <div className="wv-terms">
-              <h3 className="wv-field-label">{deposit.termsHeading}</h3>
-              <p className="wv-terms-note">{deposit.termsBody}</p>
-              <p className="wv-terms-line">{deposit.depositLabel}</p>
-              <p className="wv-terms-line">
-                {product.depositRule === 'christmas'
-                  ? deposit.christmasBalanceLabel
-                  : deposit.stayBalanceLabel}
-              </p>
-              <p className="wv-terms-note">{deposit.previewNote}</p>
+              <h3 className="wv-field-label">{payCopy.termsHeading}</h3>
+              <p className="wv-terms-note">{payCopy.termsBody}</p>
+              <p className="wv-terms-note">{payCopy.checkoutSummary}</p>
             </div>
           </aside>
         </div>
@@ -418,8 +439,28 @@ export default function WinterVillageProductSelector({
               <strong>{formatEuro(quote.total)}</strong>
             </p>
           </div>
-          <button type="button" className="wv-btn wv-btn--light" onClick={onRequestReserve}>
-            {product.actionLabel}
+          <button
+            type="button"
+            className="wv-btn wv-btn--light"
+            onClick={() =>
+              onRequestReserve({
+                productId: selectedProductId,
+                accommodationId,
+                nights: quote.normalised.nights,
+                guests: quote.normalised.guests,
+                adults: quote.normalised.adults,
+                children4to12: quote.normalised.children4to12,
+                under4: quote.normalised.under4,
+                wellnessSelected: quote.normalised.wellnessSelected,
+                quote,
+                dateId: selectedDateId,
+                checkIn: checkInDate,
+                dateLabel: null,
+                arrivalIso: checkInDate
+              })
+            }
+          >
+            {`${payCopy.bookAndPayPrefix} ${formatEuro(quote.total)}`.toUpperCase()}
           </button>
         </div>
       </div>

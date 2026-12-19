@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "note": "Requires CHECKOUT_SESSION_V2=1 (production path). Legacy create-PI does not write CheckoutSession.",
+  "create": {
+    "checkoutId": "37995028-0e8b-4538-99fe-fc7e2607870c",
+    "canonicalPaymentIntentId": "pi_3Tu8Q6ITK7w1tlgb1VjPEQrd",
+    "stripeAmountCents": 17000,
+    "guestEmail": "ops.abandoned.proof@example.com",
+    "paymentIntentStatus": "requires_payment_method"
+  },
+  "abandonedListHit": true,
+  "remainingAfterMarkedPaid": 0
+}

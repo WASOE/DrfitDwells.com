@@ -1,0 +1,8 @@
+{
+  "id": 3,
+  "title": "Slow 9s / escalate 15s",
+  "ok": true,
+  "hasSlowAt9s": true,
+  "hasEscalateAt15s": true,
+  "hasTryAgain": true
+}

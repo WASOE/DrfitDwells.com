@@ -1,0 +1,12 @@
+{
+  "note": "V2 create-payment-intent reports fullVoucherCoverage=true and applies voucher cents, but still creates a Stripe PI with non-zero stripeAmountCents / noPaymentRequired=false. Legacy batch7 expected zero PI.",
+  "checkoutId": "chk_core_full_vouch_1",
+  "fullVoucherCoverage": true,
+  "giftVoucherAppliedCents": 44000,
+  "stripeAmountCents": 44000,
+  "noPaymentRequired": false,
+  "voucherRedemptionId": "6a6bae559d4cf08befcece11",
+  "piCreated": true,
+  "zeroCardDue": false,
+  "v2FullCoveragePiDivergence": true
+}

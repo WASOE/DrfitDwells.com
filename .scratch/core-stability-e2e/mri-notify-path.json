@@ -1,0 +1,14 @@
+{
+  "manualReviewItemId": "6ae1aa3331022362daa4f2e4",
+  "pushCalls": [
+    {
+      "role": "admin",
+      "title": "Manual review required",
+      "body": "Category: payment_finalization_failure · Invariant: core_stability_probe · Ref: chk_core_mri_notify_1",
+      "url": "/ops/manual-review",
+      "tag": "manual-review-opened",
+      "dedupeKey": "manual_review:6ae1aa3331022362daa4f2e4",
+      "source": "manual_review_opened"
+    }
+  ]
+}

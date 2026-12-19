@@ -13,52 +13,6 @@
 module.exports = {
   apps: [
     {
-      name: 'driftdwells-checkout-finalization-worker',
-      cwd: __dirname,
-      script: 'server/scripts/runCheckoutFinalizationWorker.js',
-      interpreter: 'node',
-      instances: 1,
-      exec_mode: 'fork',
-      autorestart: true,
-      restart_delay: 5000,
-      max_restarts: 20,
-      min_uptime: '10s',
-      kill_timeout: 10000,
-      env: {
-        NODE_ENV: 'development',
-        FINALIZE_JOB_EXECUTE: '0',
-        FINALIZE_WORKER_SEND_CONFIRMATION: '0'
-      },
-      env_production: {
-        NODE_ENV: 'production',
-        FINALIZE_JOB_EXECUTE: '1',
-        FINALIZE_WORKER_SEND_CONFIRMATION: '0'
-      }
-    },
-    {
-      name: 'driftdwells-paid-checkout-reconciler',
-      cwd: __dirname,
-      script: 'server/scripts/runPaidCheckoutReconciler.js',
-      interpreter: 'node',
-      instances: 1,
-      exec_mode: 'fork',
-      autorestart: true,
-      restart_delay: 5000,
-      max_restarts: 20,
-      min_uptime: '10s',
-      kill_timeout: 10000,
-      env: {
-        NODE_ENV: 'development',
-        PAID_CHECKOUT_RECONCILE_TICK_MS: '60000',
-        PAID_CHECKOUT_RECONCILE_BATCH_SIZE: '50'
-      },
-      env_production: {
-        NODE_ENV: 'production',
-        PAID_CHECKOUT_RECONCILE_TICK_MS: '60000',
-        PAID_CHECKOUT_RECONCILE_BATCH_SIZE: '50'
-      }
-    },
-    {
       name: 'driftdwells-confirmation-worker',
       cwd: __dirname,
       script: 'server/scripts/runBookingConfirmationDeliveryWorker.js',
@@ -102,71 +56,6 @@ module.exports = {
         NODE_ENV: 'production',
         // Disabled until production index ensure + explicit ops enablement.
         ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE: '0'
-      }
-    },
-    {
-      name: 'driftdwells-build-enquiry-email-worker',
-      cwd: __dirname,
-      script: 'server/scripts/runBuildEnquiryEmailWorker.js',
-      interpreter: 'node',
-      instances: 1,
-      exec_mode: 'fork',
-      autorestart: true,
-      restart_delay: 5000,
-      max_restarts: 20,
-      min_uptime: '10s',
-      kill_timeout: 15000,
-      env: {
-        NODE_ENV: 'development',
-        BUILD_ENQUIRY_EMAIL_WORKER_ENABLED: '0'
-      },
-      env_production: {
-        NODE_ENV: 'production',
-        // Keep 0 until cutover: enable explicitly after indexes + SMTP verify.
-        BUILD_ENQUIRY_EMAIL_WORKER_ENABLED: '0'
-      }
-    },
-    {
-      // Dedicated Arrival Automation V2 worker (PR2).
-      // Keep MESSAGE_SCHEDULER_WORKER_ENABLED=0 until owner-approved staff test
-      // or guest enablement. API process must keep scheduler + dispatcher off.
-      // Staff test: set EMAIL_ALLOWLIST to jose@driftdwells.com and start with
-      // MESSAGE_SCHEDULER_WORKER_ENABLED=1 via pm2 env override — never flip
-      // shared server/.env scheduler flag for the API.
-      name: 'driftdwells-arrival-automation-worker',
-      cwd: __dirname,
-      script: 'server/scripts/runArrivalAutomationWorker.js',
-      interpreter: 'node',
-      instances: 1,
-      exec_mode: 'fork',
-      autorestart: true,
-      // 78 = permanent config refusal (do not thrash).
-      stop_exit_codes: [0, 78],
-      restart_delay: 10000,
-      exp_backoff_restart_delay: 1000,
-      max_restarts: 10,
-      min_uptime: '10s',
-      kill_timeout: 15000,
-      env: {
-        NODE_ENV: 'development',
-        ARRIVAL_EMAIL_V2: '1',
-        ARRIVAL_AUTOMATION_V2: '1',
-        ARRIVAL_AUTOMATION_WORKER_MODE: '1',
-        MESSAGE_SCHEDULER_WORKER_ENABLED: '0',
-        MESSAGE_DISPATCHER_ENABLED: '0',
-        MESSAGE_ORCHESTRATOR_ENABLED: '0',
-        ARRIVAL_AUTOMATION_WORKER_EMAIL_ALLOWLIST: 'jose@driftdwells.com'
-      },
-      env_production: {
-        NODE_ENV: 'production',
-        ARRIVAL_EMAIL_V2: '1',
-        ARRIVAL_AUTOMATION_V2: '1',
-        ARRIVAL_AUTOMATION_WORKER_MODE: '1',
-        // Disabled until explicit staff-test / guest cutover.
-        MESSAGE_SCHEDULER_WORKER_ENABLED: '0',
-        MESSAGE_DISPATCHER_ENABLED: '0',
-        MESSAGE_ORCHESTRATOR_ENABLED: '0',
-        ARRIVAL_AUTOMATION_WORKER_EMAIL_ALLOWLIST: 'jose@driftdwells.com'
       }
     }
   ]

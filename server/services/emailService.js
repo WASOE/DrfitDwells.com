@@ -848,9 +848,13 @@ ${guestEmailFooterText()}
     const checkIn = new Date(booking.checkIn);
     const checkOut = new Date(booking.checkOut);
     const nights = Math.ceil((checkOut - checkIn) / (1000 * 3600 * 24));
+    const winterVillage = booking.craft?.extras?.winterVillage || null;
 
     const confirmedDetailRows = [
       { label: 'Cabin', valueHtml: `${htmlEscape(cabin.name)} • ${htmlEscape(cabin.location)}` },
+      ...(winterVillage?.productName
+        ? [{ label: 'Winter Village package', valueHtml: htmlEscape(winterVillage.productName) }]
+        : []),
       {
         label: 'Check-in',
         valueHtml: `${htmlEscape(formatSofiaDisplayDate(checkIn, 'en-GB'))} (${htmlEscape(cabin.arrivalWindowDefault || 'TBD')})`
@@ -860,68 +864,67 @@ ${guestEmailFooterText()}
         label: 'Duration',
         valueHtml: htmlEscape(`${nights} night${nights !== 1 ? 's' : ''}`)
       },
+      ...(winterVillage
+        ? [
+            {
+              label: 'Guests',
+              valueHtml: htmlEscape(
+                [
+                  `${winterVillage.adults || booking.adults || 0} adult${
+                    Number(winterVillage.adults || booking.adults || 0) === 1 ? '' : 's'
+                  }`,
+                  winterVillage.children4to12
+                    ? `${winterVillage.children4to12} child${
+                        Number(winterVillage.children4to12) === 1 ? '' : 'ren'
+                      } aged 4–12`
+                    : null,
+                  winterVillage.under4
+                    ? `${winterVillage.under4} under 4`
+                    : null
+                ]
+                  .filter(Boolean)
+                  .join(', ')
+              )
+            },
+            {
+              label: 'Sauna & hot tubs',
+              valueHtml: htmlEscape(
+                winterVillage.wellnessSelected || winterVillage.wellnessIncluded
+                  ? 'Scheduled sauna and hot-tub session included'
+                  : 'Not selected'
+              )
+            }
+          ]
+        : []),
       {
-        label: 'Total',
+        label: 'Total paid',
         valueHtml: `<span class="total-accent">€${htmlEscape(String(booking.totalPrice))}</span>`
-      }
+      },
+      ...(booking.bookingReference || booking.confirmationCode
+        ? [
+            {
+              label: 'Booking reference',
+              valueHtml: htmlEscape(
+                String(booking.bookingReference || booking.confirmationCode)
+              )
+            }
+          ]
+        : [])
     ];
-
-    const splitSchedule = booking.chosenPaymentScheduleSnapshot;
-    const isSplit =
-      String(booking.paymentSettlementStatus || '') === 'partially_paid' &&
-      splitSchedule &&
-      Array.isArray(splitSchedule.installments) &&
-      splitSchedule.installments.length > 1;
-
-    let splitPaymentHtml = '';
-    let splitPaymentText = '';
-    if (isSplit) {
-      const paidCents = Math.trunc(Number(booking.stripePaidAmountCents) || 0);
-      const totalCents =
-        Math.trunc(Number(splitSchedule.totalCents)) ||
-        Math.round(Number(booking.totalPrice || 0) * 100);
-      const remainingCents = Math.max(0, totalCents - paidCents);
-      const future = splitSchedule.installments.filter((i) => Number(i.sequence) > 1);
-      confirmedDetailRows.push(
-        {
-          label: 'Paid today',
-          valueHtml: htmlEscape(`€${(paidCents / 100).toFixed(2)}`)
-        },
-        {
-          label: 'Remaining balance',
-          valueHtml: htmlEscape(`€${(remainingCents / 100).toFixed(2)}`)
-        }
-      );
-      const scheduleLinesHtml = future
-        .map((inst) => {
-          const amt = (Math.trunc(Number(inst.amountCents) || 0) / 100).toFixed(2);
-          return `<li>€${htmlEscape(amt)} on ${htmlEscape(String(inst.dueAtDateOnly))} (automatic charge to your saved card)</li>`;
-        })
-        .join('');
-      const scheduleLinesText = future
-        .map((inst) => {
-          const amt = (Math.trunc(Number(inst.amountCents) || 0) / 100).toFixed(2);
-          return `- €${amt} on ${inst.dueAtDateOnly} (automatic charge to your saved card)`;
-        })
-        .join('\n');
-      splitPaymentHtml = `
-            <div class="booking-details">
-              <h3>Payment schedule</h3>
-              <p>Your reservation payment is protected as future stay credit if your plans change within the cancellation window.</p>
-              <p>Remaining installments will be charged automatically to your saved card:</p>
-              <ul>${scheduleLinesHtml}</ul>
-            </div>`;
-      splitPaymentText = `
-PAYMENT SCHEDULE:
-Paid today: €${(paidCents / 100).toFixed(2)}
-Remaining balance: €${(remainingCents / 100).toFixed(2)}
-Your reservation payment is protected as future stay credit if your plans change within the cancellation window.
-Remaining installments will be charged automatically to your saved card:
-${scheduleLinesText}
-`;
-    }
-
     const confirmedDetailsTable = buildDetailRowsTable(confirmedDetailRows);
+
+    const inclusionsHtml =
+      winterVillage && Array.isArray(winterVillage.inclusions) && winterVillage.inclusions.length
+        ? `<ul>${winterVillage.inclusions
+            .map((item) => `<li>${htmlEscape(String(item))}</li>`)
+            .join('')}</ul>`
+        : '';
+
+    const transferNote =
+      winterVillage &&
+      (winterVillage.productId === 'parent-child' || winterVillage.productId === 'christmas')
+        ? '<p>Your hosted package includes the return mountain transfer between the designated parking area and The Valley. Practical arrival details will follow before travel.</p>'
+        : '<p>We\'ll send practical arrival instructions and local notes a few days before you travel.</p>';
 
     const bodyHtml = `
             <div class="confirmed-badge" role="status">Booking confirmed</div>
@@ -932,10 +935,14 @@ ${scheduleLinesText}
             <div class="booking-details">
               <h3>Confirmed stay</h3>
               ${confirmedDetailsTable}
+              ${
+                inclusionsHtml
+                  ? `<h3>Confirmed inclusions</h3>${inclusionsHtml}`
+                  : ''
+              }
             </div>
-            ${splitPaymentHtml}
 
-            <p>We'll send practical arrival instructions and local notes a few days before you travel.</p>
+            ${transferNote}
 
             <p>Reply to this email any time if you have questions or special requests.</p>
 
@@ -958,6 +965,18 @@ ${scheduleLinesText}
       footerHtml: guestEmailFooterHtml()
     });
 
+    const textGuests = winterVillage
+      ? [
+          `${winterVillage.adults || booking.adults || 0} adult(s)`,
+          winterVillage.children4to12
+            ? `${winterVillage.children4to12} child(ren) aged 4–12`
+            : null,
+          winterVillage.under4 ? `${winterVillage.under4} under 4` : null
+        ]
+          .filter(Boolean)
+          .join(', ')
+      : null;
+
     const text = `
 Drift & Dwells — Booking confirmed
 
@@ -969,12 +988,33 @@ Your stay at ${cabin.name} is confirmed. We're glad you'll be with us for a quie
 
 CONFIRMED STAY:
 - Cabin: ${cabin.name} • ${cabin.location}
-- Check-in: ${formatSofiaDisplayDate(checkIn, 'en-GB')} (${cabin?.arrivalWindowDefault || 'TBD'})
+${winterVillage?.productName ? `- Winter Village package: ${winterVillage.productName}\n` : ''}- Check-in: ${formatSofiaDisplayDate(checkIn, 'en-GB')} (${cabin?.arrivalWindowDefault || 'TBD'})
 - Check-out: ${formatSofiaDisplayDate(checkOut, 'en-GB')}
 - Duration: ${nights} night${nights !== 1 ? 's' : ''}
-- Total: €${booking.totalPrice}
-${splitPaymentText}
-We'll send practical arrival instructions and local notes a few days before you travel.
+${textGuests ? `- Guests: ${textGuests}\n` : ''}${
+      winterVillage
+        ? `- Sauna & hot tubs: ${
+            winterVillage.wellnessSelected || winterVillage.wellnessIncluded
+              ? 'Scheduled sauna and hot-tub session included'
+              : 'Not selected'
+          }\n`
+        : ''
+    }- Total paid: €${booking.totalPrice}
+${
+  booking.bookingReference || booking.confirmationCode
+    ? `- Booking reference: ${booking.bookingReference || booking.confirmationCode}\n`
+    : ''
+}
+${
+  winterVillage && Array.isArray(winterVillage.inclusions) && winterVillage.inclusions.length
+    ? `INCLUSIONS:\n${winterVillage.inclusions.map((item) => `- ${item}`).join('\n')}\n\n`
+    : ''
+}${
+      winterVillage &&
+      (winterVillage.productId === 'parent-child' || winterVillage.productId === 'christmas')
+        ? 'Your hosted package includes the return mountain transfer between the designated parking area and The Valley. Practical arrival details will follow before travel.'
+        : "We'll send practical arrival instructions and local notes a few days before you travel."
+    }
 
 Questions? Reply to this email or ${SUPPORT_CONTACT_EMAIL}
 

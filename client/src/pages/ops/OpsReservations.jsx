@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { opsReadAPI, opsWriteAPI } from '../../services/opsApi';
 import { exportToCSV } from '../../utils/csvExport';
@@ -23,7 +23,6 @@ import OpsInlineError from '../../ops/primitives/OpsInlineError';
 import OpsPagination from '../../ops/primitives/OpsPagination';
 import OpsModal from '../../ops/primitives/OpsModal';
 import OpsFilterBar from '../../ops/primitives/OpsFilterBar';
-import OpsRecord from '../../ops/primitives/OpsRecord';
 import OpsTable, {
   OpsTableBody,
   OpsTableCell,
@@ -32,15 +31,10 @@ import OpsTable, {
   OpsTableRow
 } from '../../ops/primitives/OpsTable';
 import { resolveOpsStatus } from '../../ops/status/opsStatusRegistry';
-import { useOpsSession } from '../../context/OpsSessionContext';
-import { canCreateManualReservation } from './utils/opsReservationPermissions';
-import useManualReservationInventory from './utils/useManualReservationInventory';
 import './OpsReservations.css';
 
 const EMPTY_CREATE_FORM = {
   cabinId: '',
-  cabinTypeId: '',
-  unitId: '',
   checkIn: '',
   checkOut: '',
   firstName: '',
@@ -164,7 +158,7 @@ function ReservationStatuses({ row }) {
 function ReservationStructuredRow({ row }) {
   const href = `/ops/reservations/${row.reservationId}`;
   return (
-    <OpsRecord as={Link} className="ops-reservations-row" to={href} data-testid="ops-reservation-row">
+    <Link className="ops-reservations-row" to={href} data-testid="ops-reservation-row">
       <div className="ops-reservations-row__top">
         <div className="ops-reservations-guest">
           <p className="ops-reservations-guest__name">{guestName(row)}</p>
@@ -196,45 +190,23 @@ function ReservationStructuredRow({ row }) {
         </div>
       </div>
       <ReservationStatuses row={row} />
-    </OpsRecord>
+    </Link>
   );
 }
 
 export default function OpsReservations() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const session = useOpsSession();
-  const openedCreateFromQuery = useRef(false);
   const [data, setData] = useState(null);
   const [cabins, setCabins] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
-  const createInFlight = useRef(false);
   const [createError, setCreateError] = useState('');
   const [form, setForm] = useState(copyEmptyCreateForm);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState('');
-  const canCreate = canCreateManualReservation(session);
-  const inventory = useManualReservationInventory(createOpen, form);
-  const calendarUnitContext = Boolean(searchParams.get('unitId') && searchParams.get('cabinTypeId'));
-
-  useEffect(() => {
-    if (openedCreateFromQuery.current || !canCreate || searchParams.get('create') !== '1') return;
-    openedCreateFromQuery.current = true;
-    setForm({
-      ...copyEmptyCreateForm(),
-      cabinId: searchParams.get('cabinId') || '',
-      cabinTypeId: searchParams.get('cabinTypeId') || '',
-      unitId: searchParams.get('unitId') || '',
-      unitLabel: searchParams.get('unitLabel') || '',
-      checkIn: searchParams.get('checkIn') || '',
-      checkOut: searchParams.get('checkOut') || ''
-    });
-    setCreateError('');
-    setCreateOpen(true);
-  }, [canCreate, searchParams]);
 
   const filters = useMemo(
     () => ({
@@ -274,6 +246,11 @@ export default function OpsReservations() {
       cancelled = true;
     };
   }, [filters]);
+
+  const singleCabins = useMemo(
+    () => (cabins || []).filter((c) => c.kind === 'single_cabin'),
+    [cabins]
+  );
 
   const updateFilter = (key, value) => {
     const next = new URLSearchParams(searchParams);
@@ -318,16 +295,11 @@ export default function OpsReservations() {
 
   const submitCreate = async (e) => {
     e.preventDefault();
-    if (createInFlight.current || !inventory.ready) return;
-    createInFlight.current = true;
     setCreateBusy(true);
     setCreateError('');
     try {
       const res = await opsWriteAPI.createManualReservation({
         cabinId: form.cabinId,
-        ...(form.unitId && form.cabinTypeId
-          ? { unitId: form.unitId, cabinTypeId: form.cabinTypeId }
-          : {}),
         checkIn: form.checkIn,
         checkOut: form.checkOut,
         adults: parseInt(form.adults, 10) || 2,
@@ -357,7 +329,6 @@ export default function OpsReservations() {
           : 'Could not create reservation');
       setCreateError(typeof msg === 'string' ? msg : 'Could not create reservation');
     } finally {
-      createInFlight.current = false;
       setCreateBusy(false);
     }
   };
@@ -365,9 +336,7 @@ export default function OpsReservations() {
   const items = data?.items || [];
   const pagination = data?.pagination || {};
   const totalPages = pagination.totalPages || 1;
-  const queryHasFilters = [...searchParams.keys()].some(
-    (key) => key !== 'page' && key !== 'limit' && key !== 'create'
-  );
+  const queryHasFilters = [...searchParams.keys()].some((key) => key !== 'page' && key !== 'limit');
   const emptyCatalog = Boolean(data) && items.length === 0 && !queryHasFilters;
   const emptyFiltered = Boolean(data) && items.length === 0 && queryHasFilters;
 
@@ -388,16 +357,14 @@ export default function OpsReservations() {
               >
                 Export CSV
               </OpsButton>
-              {canCreate ? (
-                <OpsButton
-                  onClick={() => {
-                    setCreateError('');
-                    setCreateOpen(true);
-                  }}
-                >
-                  Create reservation
-                </OpsButton>
-              ) : null}
+              <OpsButton
+                onClick={() => {
+                  setCreateError('');
+                  setCreateOpen(true);
+                }}
+              >
+                Create reservation
+              </OpsButton>
             </>
           }
         />
@@ -594,7 +561,7 @@ export default function OpsReservations() {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         title="Manual reservation"
-        description="Guest stays create canonical Bookings. Allocated stays require the selected physical unit. Dates use the property calendar (check-out is exclusive)."
+        description="Single-cabin stays only. Dates use the property calendar (check-out is exclusive). Overlaps are rejected unless you acknowledge external channel holds."
         footer={
           <>
             <OpsButton variant="secondary" onClick={() => setCreateOpen(false)} disabled={createBusy}>
@@ -605,7 +572,7 @@ export default function OpsReservations() {
               form="ops-reservations-create-form"
               loading={createBusy}
               loadingLabel="Creating…"
-              disabled={createBusy || !inventory.ready}
+              disabled={singleCabins.length === 0}
             >
               Create
             </OpsButton>
@@ -614,59 +581,24 @@ export default function OpsReservations() {
       >
         <form id="ops-reservations-create-form" className="ops-reservations-form" onSubmit={submitCreate}>
           {createError ? <OpsInlineError>{createError}</OpsInlineError> : null}
-          {inventory.error ? (
-            <OpsInlineError>
-              {inventory.error}{' '}
-              <OpsButton variant="secondary" onClick={inventory.reload} disabled={createBusy}>Retry availability</OpsButton>
-            </OpsInlineError>
-          ) : null}
-          {inventory.loading ? <p role="status">Loading accommodations and unit availability…</p> : null}
-          {calendarUnitContext ? (
+          <OpsSelect
+            label="Cabin"
+            required
+            value={form.cabinId}
+            onChange={(e) => setForm((f) => ({ ...f, cabinId: e.target.value }))}
+            disabled={createBusy}
+          >
+            <option value="">Select cabin</option>
+            {singleCabins.map((c) => (
+              <option key={c.cabinId} value={c.cabinId}>
+                {c.name}
+              </option>
+            ))}
+          </OpsSelect>
+          {singleCabins.length === 0 ? (
             <p className="ops-reservations-form__note">
-              Accommodation: {inventory.selected?.name || 'Selected multi-unit accommodation'}
-              {' · '}Physical unit: {form.unitLabel || 'Selected A-frame'}
+              No bookable single cabins in ops list (multi-unit types need another flow).
             </p>
-          ) : (
-            <OpsSelect
-              label="Cabin"
-              required
-              value={form.cabinId}
-              onChange={(e) => {
-                const cabin = inventory.catalog?.find((item) => String(item._id) === e.target.value);
-                const type = cabin?.cabinTypeId || cabin?.cabinTypeRef;
-                setForm((f) => ({
-                  ...f, cabinId: e.target.value, unitId: '',
-                  cabinTypeId: cabin?.inventoryType === 'multi' ? String(type?._id || type || '') : ''
-                }));
-              }}
-              disabled={createBusy || !inventory.catalog}
-            >
-              <option value="">Select cabin</option>
-              {(inventory.catalog || []).map((c) => (
-                <option key={c._id} value={c._id}>
-                  {c.name}
-                </option>
-              ))}
-            </OpsSelect>
-          )}
-          {inventory.isMulti ? (
-            <OpsSelect
-              label="Physical unit"
-              required
-              value={form.unitId}
-              disabled={createBusy || inventory.loading || Boolean(inventory.error) || calendarUnitContext}
-              hint="Choose dates to check availability. The server rechecks availability when creating the reservation."
-              onChange={(e) => setForm((f) => ({
-                ...f, unitId: e.target.value, cabinTypeId: String(inventory.typeId)
-              }))}
-            >
-              <option value="">Select physical unit</option>
-              {inventory.units.map((unit) => (
-                <option key={unit._id} value={unit._id} disabled={unit.availability !== 'Available'}>
-                  {unit.displayName || unit.unitNumber} — {unit.availability}
-                </option>
-              ))}
-            </OpsSelect>
           ) : null}
           <div className="ops-reservations-form__split">
             <OpsTextField

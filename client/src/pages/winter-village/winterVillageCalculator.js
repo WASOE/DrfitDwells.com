@@ -1,36 +1,11 @@
 /**
  * Pure Winter Village price calculator.
- * Uses proposed seasonal rates from winterVillageConfig — never live listing prices.
+ * Display totals only — server recalculates the payable amount independently.
  */
 import {
   CHILD_AGE_RULES,
-  WINTER_VILLAGE_DEPOSIT,
   getWinterVillageProduct
 } from './winterVillageConfig';
-
-/**
- * @typedef {object} CalculatorInput
- * @property {string} productId
- * @property {string} accommodationId
- * @property {number} [nights]
- * @property {number} [guests] — stay / stone-house total guests
- * @property {number} [adults]
- * @property {number} [children4to12]
- * @property {number} [under4]
- * @property {boolean} [wellnessSelected]
- */
-
-/**
- * @typedef {object} CalculatorResult
- * @property {number} total
- * @property {number} deposit
- * @property {number} balance
- * @property {string} depositLabel
- * @property {string} balanceLabel
- * @property {Array<{label: string, amount: number}>} lines
- * @property {string[]} warnings
- * @property {object} normalised
- */
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -44,7 +19,6 @@ function toNonNegInt(value, fallback = 0) {
 
 /**
  * Normalise guest / night inputs against product + accommodation rules.
- * @param {CalculatorInput} input
  */
 export function normaliseWinterVillageSelection(input) {
   const product = getWinterVillageProduct(input.productId);
@@ -67,17 +41,22 @@ export function normaliseWinterVillageSelection(input) {
   let under4 = toNonNegInt(input.under4, unit?.defaultUnder4 ?? 0);
 
   if (accommodationId === 'a-frame' || accommodationId === 'lux-cabin') {
-    guests = unit?.guestsFixed ?? 2;
-    adults = guests;
-    children4to12 = 0;
-    under4 = 0;
+    if (product.pricing.type === 'package') {
+      adults = 1;
+      children4to12 = 1;
+      under4 = 0;
+      guests = 2;
+    } else {
+      guests = unit?.guestsFixed ?? 2;
+      adults = guests;
+      children4to12 = 0;
+      under4 = 0;
+    }
   }
 
   if (accommodationId === 'stone-house') {
-    const min =
-      unit?.minGuests ?? unit?.minOccupancy ?? 3;
-    const max =
-      unit?.maxGuests ?? unit?.maxOccupancy ?? 6;
+    const min = unit?.minGuests ?? unit?.minOccupancy ?? 3;
+    const max = unit?.maxGuests ?? unit?.maxOccupancy ?? 6;
 
     if (product.pricing.type === 'per-night') {
       if (guests < min) {
@@ -134,8 +113,7 @@ export function normaliseWinterVillageSelection(input) {
 }
 
 /**
- * @param {CalculatorInput} input
- * @returns {CalculatorResult}
+ * @returns {{ total: number, totalCents: number, lines: array, warnings: string[], normalised: object }}
  */
 export function calculateWinterVillageTotal(input) {
   const normalised = normaliseWinterVillageSelection(input);
@@ -147,10 +125,7 @@ export function calculateWinterVillageTotal(input) {
   if (!unit) {
     return {
       total: 0,
-      deposit: 0,
-      balance: 0,
-      depositLabel: WINTER_VILLAGE_DEPOSIT.depositLabel,
-      balanceLabel: WINTER_VILLAGE_DEPOSIT.stayBalanceLabel,
+      totalCents: 0,
       lines: [],
       warnings: [...normalised.warnings, 'Unknown accommodation option.'],
       normalised
@@ -213,19 +188,11 @@ export function calculateWinterVillageTotal(input) {
     }
   }
 
-  const depositPercent = WINTER_VILLAGE_DEPOSIT.depositPercent / 100;
-  const deposit = Math.round(total * depositPercent);
-  const balance = total - deposit;
-  const isChristmas = product.depositRule === 'christmas';
+  const totalCents = Math.round(Number(total) * 100);
 
   return {
     total,
-    deposit,
-    balance,
-    depositLabel: WINTER_VILLAGE_DEPOSIT.depositLabel,
-    balanceLabel: isChristmas
-      ? WINTER_VILLAGE_DEPOSIT.christmasBalanceLabel
-      : WINTER_VILLAGE_DEPOSIT.stayBalanceLabel,
+    totalCents,
     lines,
     warnings: normalised.warnings,
     normalised
@@ -233,10 +200,12 @@ export function calculateWinterVillageTotal(input) {
 }
 
 export function formatEuro(amount) {
-  return `€${Number(amount).toLocaleString('en-GB')}`;
+  const n = Number(amount);
+  if (!Number.isFinite(n)) return '€0';
+  if (Number.isInteger(n)) return `€${n.toLocaleString('en-GB')}`;
+  return `€${n.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-/** Helper for UI steppers — apply clamp without mutating calculator output. */
 export function clampStoneHouseOccupancy(adults, children4to12, under4, min, max) {
   let a = toNonNegInt(adults);
   let c = toNonNegInt(children4to12);

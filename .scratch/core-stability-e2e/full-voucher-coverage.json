@@ -1,0 +1,9 @@
+{
+  "checkoutId": "chk_core_full_vouch_1",
+  "fullVoucherCoverage": true,
+  "giftVoucherAppliedCents": 44000,
+  "stripeAmountCents": 0,
+  "noPaymentRequired": true,
+  "voucherRedemptionId": "6ae1aa3381de3999acd0c743",
+  "piCreated": false
+}

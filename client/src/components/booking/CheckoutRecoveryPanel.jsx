@@ -17,7 +17,7 @@ export default function CheckoutRecoveryPanel({
   const isFailed = phase === 'payment_failed';
 
   let title = 'Confirming your reservation';
-  let body = 'Your payment has been received. We are now confirming your stay.';
+  let body = 'Your payment was successful. We are confirming your booking now.';
   let important = 'Please keep this page open and do not make another payment.';
   let secondary = null;
 

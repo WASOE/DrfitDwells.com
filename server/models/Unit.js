@@ -50,6 +50,25 @@ const unitSchema = new mongoose.Schema({
     type: Boolean,
     default: true
   },
+  /**
+   * Sales / operational readiness for future inventory (B5).
+   * - ready: currently sellable (subject to sellableFrom)
+   * - planned: not yet built/opened but may be sold for arrivals on/after sellableFrom
+   * - disabled / maintenance / retired: not sellable
+   */
+  salesStatus: {
+    type: String,
+    enum: ['ready', 'planned', 'disabled', 'maintenance', 'retired'],
+    default: 'ready'
+  },
+  /**
+   * Earliest package/stay arrival date this unit may be sold for (YYYY-MM-DD / Date).
+   * null = no extra date gate beyond salesStatus/isActive.
+   */
+  sellableFrom: {
+    type: Date,
+    default: null
+  },
   // Optional: Unit-specific location coordinates if they differ from type
   geoLocation: {
     latitude: { type: Number },
@@ -63,6 +82,7 @@ const unitSchema = new mongoose.Schema({
 unitSchema.index({ cabinTypeId: 1, unitNumber: 1 }, { unique: true });
 unitSchema.index({ isActive: 1 });
 unitSchema.index({ cabinTypeId: 1, isActive: 1 });
+unitSchema.index({ salesStatus: 1, sellableFrom: 1 });
 
 // Virtual for full unit identifier (e.g., "AF-01")
 unitSchema.virtual('fullIdentifier').get(function() {

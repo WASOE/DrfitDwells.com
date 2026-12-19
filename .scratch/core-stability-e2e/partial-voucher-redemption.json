@@ -1,0 +1,8 @@
+{
+  "checkoutId": "chk_core_partial_vouch_1",
+  "body": {
+    "fullVoucherCoverage": false,
+    "voucherAppliedCents": 25000,
+    "stripeAmountCents": 19000
+  }
+}

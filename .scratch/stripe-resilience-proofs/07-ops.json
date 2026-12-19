@@ -1,0 +1,44 @@
+{
+  "id": 7,
+  "title": "OPS abandoned-checkouts",
+  "ok": true,
+  "createStatus": 200,
+  "createSuccess": true,
+  "checkoutId": "4f59a442-1961-4ae5-bd0b-d98747f83e3c",
+  "piId": "pi_3TuTE2ITK7w1tlgb2MTGcHD8",
+  "clientSecret": "pi_3TuTE2ITK7w1tlgb2MTGcHD8_secret_T2er90D0MQiD1hBCxh1UO50Xq",
+  "mongoStdout": "[{\"checkoutId\":\"4f59a442-1961-4ae5-bd0b-d98747f83e3c\",\"guestEmail\":\"ops.abandoned.proof@example.com\",\"status\":\"pi_active\",\"paymentStatus\":\"unpaid\",\"pi\":\"pi_3TuTE2ITK7w1tlgb2MTGcHD8\",\"amount\":17000},{\"checkoutId\":\"9025457b-3ee6-481a-b3b4-ae47bb30747f\",\"guestEmail\":\"ops.abandoned.proof@example.com\",\"status\":\"paid\",\"paymentStatus\":\"paid\",\"pi\":\"pi_3TuT80ITK7w1tlgb0F0uDpAW\",\"amount\":17000},{\"checkoutId\":\"37995028-0e8b-4538-99fe-fc7e2607870c\",\"guestEmail\":\"ops.abandoned.proof@example.com\",\"status\":\"paid\",\"paymentStatus\":\"paid\",\"pi\":\"pi_3Tu8Q6ITK7w1tlgb1VjPEQrd\",\"amount\":17000}]",
+  "mongoStderr": "",
+  "sessionWithEmail": {
+    "checkoutId": "4f59a442-1961-4ae5-bd0b-d98747f83e3c",
+    "guestEmail": "ops.abandoned.proof@example.com",
+    "status": "pi_active",
+    "paymentStatus": "unpaid",
+    "pi": "pi_3TuTE2ITK7w1tlgb2MTGcHD8",
+    "amount": 17000
+  },
+  "abandonedListStdout": "{\n  \"total\": 11,\n  \"hits\": [\n    {\n      \"checkoutId\": \"4f59a442-1961-4ae5-bd0b-d98747f83e3c\",\n      \"status\": \"pi_active\",\n      \"paymentStatus\": \"unpaid\",\n      \"guestEmail\": \"ops.abandoned.proof@example.com\",\n      \"stripeAmountCents\": 17000,\n      \"canonicalPaymentIntentId\": \"pi_3TuTE2ITK7w1tlgb2MTGcHD8\",\n      \"paymentIntentStatus\": \"requires_payment_method\",\n      \"entityType\": \"cabin\",\n      \"cabinId\": \"6a59f8a626f4caa5aadcf5b1\",\n      \"cabinTypeId\": null,\n      \"checkInISO\": \"2026-09-09T21:00:00.000Z\",\n      \"checkOutISO\": \"2026-09-11T21:00:00.000Z\",\n      \"createdAt\": \"2026-07-18T08:03:59.951Z\",\n      \"updatedAt\": \"2026-07-18T08:04:00.320Z\",\n      \"expiresAt\": \"2026-07-20T08:03:59.950Z\"\n    }\n  ]\n}",
+  "abandonedListStderr": "",
+  "abandonedHits": [
+    {
+      "checkoutId": "4f59a442-1961-4ae5-bd0b-d98747f83e3c",
+      "status": "pi_active",
+      "paymentStatus": "unpaid",
+      "guestEmail": "ops.abandoned.proof@example.com",
+      "stripeAmountCents": 17000,
+      "canonicalPaymentIntentId": "pi_3TuTE2ITK7w1tlgb2MTGcHD8",
+      "paymentIntentStatus": "requires_payment_method",
+      "entityType": "cabin",
+      "cabinId": "6a59f8a626f4caa5aadcf5b1",
+      "cabinTypeId": null,
+      "checkInISO": "2026-09-09T21:00:00.000Z",
+      "checkOutISO": "2026-09-11T21:00:00.000Z",
+      "createdAt": "2026-07-18T08:03:59.951Z",
+      "updatedAt": "2026-07-18T08:04:00.320Z",
+      "expiresAt": "2026-07-20T08:03:59.950Z"
+    }
+  ],
+  "appearedWithEmail": true,
+  "afterPaidStdout": "{\"remainingHits\":0}",
+  "remainingAfterPaid": 0
+}

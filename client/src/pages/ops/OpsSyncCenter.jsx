@@ -7,7 +7,6 @@ import OpsBanner from '../../ops/primitives/OpsBanner';
 import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 import OpsEmptyState from '../../ops/primitives/OpsEmptyState';
 import OpsMetric, { OpsMetricGroup } from '../../ops/primitives/OpsMetric';
-import OpsSurface, { OpsSurfaceHeader, OpsSurfaceTitle } from '../../ops/primitives/OpsSurface';
 import './OpsSyncCenter.css';
 
 function syncRowStatusValue(row) {
@@ -71,12 +70,12 @@ export default function OpsSyncCenter() {
         <OpsEmptyState title="No sync data." />
       ) : (
         <>
-          <OpsSurface className="ops-sync-surface" aria-labelledby="ops-sync-anomalies">
-            <OpsSurfaceHeader className="ops-sync-surface__head">
-              <OpsSurfaceTitle id="ops-sync-anomalies" className="ops-sync-surface__title">
+          <section className="ops-sync-surface" aria-labelledby="ops-sync-anomalies">
+            <div className="ops-sync-surface__head">
+              <h2 id="ops-sync-anomalies" className="ops-sync-surface__title">
                 Anomalies & manual review
-              </OpsSurfaceTitle>
-            </OpsSurfaceHeader>
+              </h2>
+            </div>
             <OpsMetricGroup>
               <OpsMetric label="Stale pairs" value={staleCount} />
               <OpsMetric label="Failed pairs" value={failedCount} />
@@ -86,14 +85,14 @@ export default function OpsSyncCenter() {
               Open sync-related manual reviews: {data.aggregates?.unresolvedSyncManualReviews ?? 0} ·
               duplicate-import anomalies in recent events: {duplicateImportCount}
             </p>
-          </OpsSurface>
+          </section>
 
-          <OpsSurface className="ops-sync-surface" aria-labelledby="ops-sync-health">
-            <OpsSurfaceHeader className="ops-sync-surface__head">
-              <OpsSurfaceTitle id="ops-sync-health" className="ops-sync-surface__title">
+          <section className="ops-sync-surface" aria-labelledby="ops-sync-health">
+            <div className="ops-sync-surface__head">
+              <h2 id="ops-sync-health" className="ops-sync-surface__title">
                 Health by cabin + channel
-              </OpsSurfaceTitle>
-            </OpsSurfaceHeader>
+              </h2>
+            </div>
             {healthRows.length ? (
               <div className="ops-sync-list" role="list">
                 {healthRows.map((row) => {
@@ -128,14 +127,14 @@ export default function OpsSyncCenter() {
             ) : (
               <OpsEmptyState className="ops-sync-empty" title="No health rows yet." />
             )}
-          </OpsSurface>
+          </section>
 
-          <OpsSurface className="ops-sync-surface" aria-labelledby="ops-sync-events">
-            <OpsSurfaceHeader className="ops-sync-surface__head">
-              <OpsSurfaceTitle id="ops-sync-events" className="ops-sync-surface__title">
+          <section className="ops-sync-surface" aria-labelledby="ops-sync-events">
+            <div className="ops-sync-surface__head">
+              <h2 id="ops-sync-events" className="ops-sync-surface__title">
                 Recent sync events
-              </OpsSurfaceTitle>
-            </OpsSurfaceHeader>
+              </h2>
+            </div>
             {recentEvents.length ? (
               <div className="ops-sync-list" role="list">
                 {recentEvents.map((event) => (
@@ -159,7 +158,7 @@ export default function OpsSyncCenter() {
             ) : (
               <OpsEmptyState className="ops-sync-empty" title="No recent sync events." />
             )}
-          </OpsSurface>
+          </section>
         </>
       )}
     </OpsPage>

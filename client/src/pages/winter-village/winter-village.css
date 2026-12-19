@@ -467,6 +467,33 @@
   color: var(--wv-ink-soft);
 }
 
+.winter-village-page .wv-hero-ratings {
+  margin: 1rem 0 0;
+  padding-top: 0.85rem;
+  border-top: 1px solid rgba(34, 27, 20, 0.08);
+  display: grid;
+  gap: 0.35rem;
+}
+
+.winter-village-page .wv-hero-ratings-line {
+  margin: 0;
+  font-family: 'Montserrat', 'Inter', sans-serif;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--wv-ink);
+  line-height: 1.45;
+}
+
+.winter-village-page .wv-hero-ratings-note {
+  margin: 0;
+  font-size: 0.75rem;
+  font-weight: 300;
+  color: var(--wv-ink-soft);
+  line-height: 1.4;
+}
+
 @media (min-width: 768px) {
   .winter-village-page .wv-hero {
     min-height: 100svh;
@@ -1047,6 +1074,27 @@
   border-top: 1px solid var(--wv-hair-light);
 }
 
+.winter-village-page .wv-date-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.9rem 0;
+  border-bottom: 1px solid var(--wv-hair-light);
+  max-width: 100%;
+}
+
+.winter-village-page .wv-date-field input[type='date'] {
+  width: 100%;
+  max-width: 18rem;
+  border: 1px solid var(--wv-hair-light);
+  background: var(--wv-paper);
+  color: var(--wv-ink);
+  border-radius: 0;
+  padding: 0.65rem 0.75rem;
+  font-family: 'Montserrat', 'Inter', sans-serif;
+  font-size: 0.875rem;
+}
+
 .winter-village-page .wv-stepper-row {
   display: flex;
   align-items: center;
@@ -1447,9 +1495,9 @@
   inset: 0;
   background: linear-gradient(
     100deg,
-    rgba(15, 12, 9, 0.92) 0%,
-    rgba(15, 12, 9, 0.72) 46%,
-    rgba(15, 12, 9, 0.42) 100%
+    rgba(15, 12, 9, 0.94) 0%,
+    rgba(15, 12, 9, 0.78) 48%,
+    rgba(15, 12, 9, 0.55) 100%
   );
 }
 
@@ -1467,6 +1515,15 @@
 .winter-village-page .wv-close-title {
   color: var(--wv-paper);
   max-width: 14ch;
+}
+
+.winter-village-page .wv-close .wv-lede,
+.winter-village-page .wv-close-copy {
+  color: rgba(245, 240, 231, 0.88);
+}
+
+.winter-village-page .wv-close .wv-kicker {
+  color: rgba(245, 240, 231, 0.72);
 }
 
 /* ----------------------------------------------------------------------- faq */
@@ -1592,6 +1649,176 @@
   font-weight: 300;
   line-height: 1.7;
   color: var(--wv-ink-soft);
+}
+
+.winter-village-page .wv-modal--wide {
+  width: min(100% - 1.5rem, 34rem);
+  max-height: min(92svh, 52rem);
+  overflow: auto;
+}
+
+.winter-village-page .wv-modal-summary {
+  display: grid;
+  gap: 0.65rem;
+  margin: 1rem 0 1.25rem;
+  padding: 1rem;
+  background: rgba(34, 27, 20, 0.04);
+  border: 1px solid rgba(34, 27, 20, 0.08);
+}
+
+.winter-village-page .wv-modal-summary-list,
+.winter-village-page .wv-modal-inclusions {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.875rem;
+  font-weight: 300;
+  color: var(--wv-ink);
+  line-height: 1.5;
+}
+
+.winter-village-page .wv-modal-cancel {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 300;
+  color: var(--wv-ink-soft);
+  line-height: 1.55;
+}
+
+.winter-village-page .wv-modal-form {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.winter-village-page .wv-modal-field {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--wv-ink-soft);
+}
+
+.winter-village-page .wv-modal-field input {
+  width: 100%;
+  max-width: 100%;
+  min-height: 2.75rem;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid rgba(34, 27, 20, 0.18);
+  background: #fff;
+  color: var(--wv-ink);
+  font-family: inherit;
+  font-size: 1rem;
+  font-weight: 400;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.winter-village-page .wv-modal-error {
+  margin: 0;
+  color: #8b2e1f;
+  font-size: 0.875rem;
+}
+
+.winter-village-page .wv-way-copy--secondary {
+  margin-top: 0.75rem;
+}
+
+.winter-village-page .wv-way-included {
+  margin: 1rem 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.45rem;
+}
+
+.winter-village-page .wv-way-included li {
+  position: relative;
+  padding-left: 1rem;
+  font-size: 0.875rem;
+  font-weight: 300;
+  line-height: 1.5;
+  color: var(--wv-ink-soft);
+}
+
+.winter-village-page .wv-way-included li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.55em;
+  width: 0.35rem;
+  height: 0.35rem;
+  border-radius: 999px;
+  background: var(--wv-ember);
+}
+
+.winter-village-page .wv-why {
+  padding-block: var(--wv-pad);
+  background: var(--wv-paper);
+}
+
+.winter-village-page .wv-why-inner {
+  width: var(--wv-shell);
+  max-width: min(100% - 2.5rem, 78rem);
+  margin-inline: auto;
+  display: grid;
+  gap: clamp(1.75rem, 4vw, 3rem);
+}
+
+.winter-village-page .wv-why-head {
+  display: grid;
+  gap: 1rem;
+  max-width: 40rem;
+}
+
+.winter-village-page .wv-why-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 1.25rem;
+  grid-template-columns: 1fr;
+}
+
+.winter-village-page .wv-why-item {
+  display: grid;
+  gap: 0.4rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--wv-hair-light);
+}
+
+.winter-village-page .wv-why-title {
+  margin: 0;
+  font-family: 'Montserrat', 'Inter', sans-serif;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--wv-ink);
+}
+
+.winter-village-page .wv-why-copy {
+  margin: 0;
+  max-width: 28rem;
+  font-size: 0.9375rem;
+  font-weight: 300;
+  line-height: 1.6;
+  color: var(--wv-ink-soft);
+}
+
+@media (min-width: 768px) {
+  .winter-village-page .wv-why-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.5rem 2rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  .winter-village-page .wv-why-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 /* ------------------------------------------------------------------- motion */

@@ -211,21 +211,6 @@ function validateAndNormalizeCancellationPolicy(input) {
   }
 
   validateRefundTiers(input.refundTiers, errors);
-  const cashRefundAdminFeeCents = Number(input.cashRefundAdminFeeCents || 0);
-  if (!Number.isInteger(cashRefundAdminFeeCents) || cashRefundAdminFeeCents < 0) {
-    errors.push('cashRefundAdminFeeCents must be a non-negative integer');
-  }
-  const bookingCreditPercent = Number(input.bookingCreditRules?.creditPercent || 0);
-  const bookingCreditMinDays = input.bookingCreditRules?.minDaysBeforeArrival;
-  if (bookingCreditPercent < 0 || bookingCreditPercent > 100) {
-    errors.push('bookingCreditRules.creditPercent must be between 0 and 100');
-  }
-  if (
-    bookingCreditMinDays != null &&
-    (!Number.isInteger(Number(bookingCreditMinDays)) || Number(bookingCreditMinDays) < 0)
-  ) {
-    errors.push('bookingCreditRules.minDaysBeforeArrival must be a non-negative integer or null');
-  }
   assertRefundPercent(input.noShowRefundPercent, 'noShowRefundPercent', errors);
   assertRefundPercent(
     input.earlyDepartureRefundPercent,
@@ -263,17 +248,6 @@ function validateAndNormalizeCancellationPolicy(input) {
       correctionWindowHours,
       correctionWindowMinDaysBeforeArrival,
       refundTiers: tiers,
-      cashRefundAdminFeeCents,
-      bookingCreditRules: {
-        enabled: input.bookingCreditRules?.enabled === true,
-        minDaysBeforeArrival:
-          bookingCreditMinDays == null ? null : Number(bookingCreditMinDays),
-        creditPercent: bookingCreditPercent,
-        requiresExplicitChoice:
-          input.bookingCreditRules?.requiresExplicitChoice !== false,
-        subjectToAvailability:
-          input.bookingCreditRules?.subjectToAvailability !== false
-      },
       noShowRefundPercent: Number(input.noShowRefundPercent),
       earlyDepartureRefundPercent: Number(input.earlyDepartureRefundPercent),
       dateTransferRules: {
@@ -348,13 +322,10 @@ function buildCancellationPolicySnapshot(policy) {
 }
 
 function isWithinCorrectionWindow(policy, bookingTimestamp, cancellationTimestamp) {
-  const hours = Number(policy && policy.correctionWindowHours);
-  // Zero or negative hours fully disables the correction window (including elapsed === 0).
-  if (!Number.isFinite(hours) || hours <= 0) return false;
   const booked = toInstant(bookingTimestamp);
   const cancelled = toInstant(cancellationTimestamp);
   if (!booked || !cancelled) return false;
-  const windowMs = hours * 60 * 60 * 1000;
+  const windowMs = Number(policy.correctionWindowHours) * 60 * 60 * 1000;
   const elapsed = cancelled.getTime() - booked.getTime();
   // At exactly window hours, still valid.
   return elapsed >= 0 && elapsed <= windowMs;
@@ -466,35 +437,8 @@ function calculateCancellationOutcome({
     }
   }
 
-  const grossRefundAmount = roundEuro((amount * refundPercent) / 100);
-  const configuredAdminFee = roundEuro(
-    Math.max(0, Number(policySnapshot.cashRefundAdminFeeCents || 0)) / 100
-  );
-  const cashRefundAdminFeeAmount =
-    eventType === 'customer_cancellation' && grossRefundAmount > 0
-      ? Math.min(grossRefundAmount, configuredAdminFee)
-      : 0;
-  const refundAmount = roundEuro(grossRefundAmount - cashRefundAdminFeeAmount);
+  const refundAmount = roundEuro((amount * refundPercent) / 100);
   const retainedAmount = roundEuro(amount - refundAmount);
-  const creditRules = policySnapshot.bookingCreditRules || {};
-  const bookingCreditEligible =
-    eventType === 'customer_cancellation' &&
-    creditRules.enabled === true &&
-    creditRules.minDaysBeforeArrival != null &&
-    daysBeforeArrival >= Number(creditRules.minDaysBeforeArrival);
-  const bookingCreditPercent = bookingCreditEligible
-    ? Number(creditRules.creditPercent || 0)
-    : 0;
-  const bookingCreditOption = {
-    eligible: bookingCreditEligible,
-    creditPercent: bookingCreditPercent,
-    creditAmount: bookingCreditEligible
-      ? roundEuro((amount * bookingCreditPercent) / 100)
-      : 0,
-    administrationFeeAmount: 0,
-    requiresExplicitChoice: creditRules.requiresExplicitChoice !== false,
-    subjectToAvailability: creditRules.subjectToAvailability !== false
-  };
 
   return {
     policyCode: policySnapshot.code,
@@ -503,11 +447,8 @@ function calculateCancellationOutcome({
     daysBeforeArrival,
     correctionWindowEligible,
     refundPercent,
-    grossRefundAmount,
-    cashRefundAdminFeeAmount,
     refundAmount,
     retainedAmount,
-    bookingCreditOption,
     decisionReasonCode,
     requiresManualReview,
     organizerOptions,

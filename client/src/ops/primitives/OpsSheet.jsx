@@ -16,8 +16,7 @@ export default function OpsSheet({
   dismissible = true,
   closeOnBackdrop,
   closeOnEscape,
-  showCloseButton = true,
-  panelProps
+  showCloseButton = true
 }) {
   const titleId = useId();
   const descriptionId = useId();
@@ -49,9 +48,8 @@ export default function OpsSheet({
           onClick={canBackdrop ? () => onClose?.({ reason: 'backdrop' }) : undefined}
         />
         <div
-          {...panelProps}
           ref={panelRef}
-          className={opsCx('ops-sheet', `ops-sheet--${resolvedSide}`, panelProps?.className)}
+          className={opsCx('ops-sheet', `ops-sheet--${resolvedSide}`)}
           role="dialog"
           aria-modal="true"
           aria-labelledby={titleId}

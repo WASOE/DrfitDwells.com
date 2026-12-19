@@ -23,7 +23,7 @@ import {
 
 describe('opsNavConfig', () => {
   it('lists desktop nav items in OpsLayout order', () => {
-    expect(OPS_NAV_ITEMS).toHaveLength(26);
+    expect(OPS_NAV_ITEMS).toHaveLength(22);
     expect(OPS_NAV_ITEMS.map((item) => item.to)).toEqual([
       '/ops',
       '/ops/calendar',
@@ -32,9 +32,6 @@ describe('opsNavConfig', () => {
       '/ops/reservations',
       '/ops/payments',
       '/ops/promo-codes',
-      '/ops/rate-plans',
-      '/ops/pricing-calendar',
-      '/ops/payment-terms',
       '/ops/creator-partners',
       '/ops/sync',
       '/ops/cabins',
@@ -46,7 +43,6 @@ describe('opsNavConfig', () => {
       '/ops/insights/performance',
       '/ops/conversion',
       '/ops/conversion/recovery',
-      '/ops/build-enquiries',
       '/ops/manual-review',
       '/ops/readiness',
       '/ops/settings/cleaning',
@@ -121,7 +117,6 @@ describe('opsNavConfig', () => {
         '/ops/reviews',
         '/ops/payments',
         '/ops/promo-codes',
-        '/ops/rate-plans',
         '/ops/gift-vouchers',
         '/ops/cabins',
         '/ops/creator-partners',
@@ -177,7 +172,6 @@ describe('opsNavConfig', () => {
     it('matches finance routes including voucher detail', () => {
       expect(getActiveOpsMobileTabId('/ops/payments')).toBe('finance');
       expect(getActiveOpsMobileTabId('/ops/promo-codes')).toBe('finance');
-      expect(getActiveOpsMobileTabId('/ops/rate-plans')).toBe('finance');
       expect(getActiveOpsMobileTabId('/ops/gift-vouchers')).toBe('finance');
       expect(getActiveOpsMobileTabId('/ops/gift-vouchers/v-1')).toBe('finance');
     });
@@ -320,8 +314,8 @@ describe('opsNavConfig', () => {
 
     it('places every nav destination in exactly one desktop group', () => {
       const groupedTos = getOpsSidebarGroups().flatMap((group) => group.items.map((item) => item.to));
-      expect(groupedTos).toHaveLength(26);
-      expect(new Set(groupedTos).size).toBe(26);
+      expect(groupedTos).toHaveLength(22);
+      expect(new Set(groupedTos).size).toBe(22);
       expect(new Set(groupedTos)).toEqual(new Set(OPS_NAV_ITEMS.map((item) => item.to)));
       expect(OPS_NAV_ITEMS.every((item) => Boolean(item.desktopGroup))).toBe(true);
       expect(OPS_NAV_ITEMS.some((item) => item.to === '/ops/design-system')).toBe(false);
@@ -348,10 +342,7 @@ describe('opsNavConfig', () => {
       expect(groupChildren('finance')).toEqual([
         '/ops/payments',
         '/ops/promo-codes',
-        '/ops/rate-plans',
-        '/ops/gift-vouchers',
-        '/ops/payment-terms',
-        '/ops/pricing-calendar'
+        '/ops/gift-vouchers'
       ]);
       expect(groupChildren('property')).toEqual(['/ops/cabins', '/ops/creator-partners']);
       expect(groupChildren('cleaning')).toEqual(['/ops/cleaning', '/ops/settings/cleaning']);
@@ -359,8 +350,7 @@ describe('opsNavConfig', () => {
         '/ops/insights',
         '/ops/insights/performance',
         '/ops/conversion',
-        '/ops/conversion/recovery',
-        '/ops/build-enquiries'
+        '/ops/conversion/recovery'
       ]);
       expect(groupChildren('admin')).toEqual(['/ops/users', '/ops/readiness']);
     });
@@ -394,7 +384,7 @@ describe('opsNavConfig', () => {
 
     it('does not introduce an insights permission module', () => {
       const insightItems = OPS_NAV_ITEMS.filter((item) => item.desktopGroup === 'insights');
-      expect(insightItems).toHaveLength(5);
+      expect(insightItems).toHaveLength(4);
       expect(insightItems.every((item) => item.module === 'finance')).toBe(true);
     });
   });
@@ -481,8 +471,7 @@ describe('opsNavConfig', () => {
         '/ops/insights',
         '/ops/insights/performance',
         '/ops/conversion',
-        '/ops/conversion/recovery',
-        '/ops/build-enquiries'
+        '/ops/conversion/recovery'
       ]);
       expect(financeOnly.home).toBeUndefined();
       expect(operationsOnly.home).toEqual(['/ops/manual-review']);
@@ -555,14 +544,10 @@ describe('opsNavConfig', () => {
         finance: [
           '/ops/payments',
           '/ops/promo-codes',
-          '/ops/rate-plans',
-          '/ops/pricing-calendar',
-          '/ops/payment-terms',
           '/ops/gift-vouchers',
           '/ops/insights',
           '/ops/conversion',
-          '/ops/conversion/recovery',
-          '/ops/build-enquiries'
+          '/ops/conversion/recovery'
         ],
         more: [
           '/ops/creator-partners',
@@ -578,7 +563,6 @@ describe('opsNavConfig', () => {
       expect(getActiveOpsMobileTabId('/ops/insights/performance')).toBe('finance');
       expect(getActiveOpsMobileTabId('/ops/conversion')).toBe('finance');
       expect(getActiveOpsMobileTabId('/ops/conversion/recovery')).toBe('finance');
-      expect(getActiveOpsMobileTabId('/ops/build-enquiries')).toBe('finance');
       expect(getActiveOpsMobileTabId('/ops/manual-review')).toBe('more');
     });
 
@@ -606,15 +590,11 @@ describe('opsNavConfig', () => {
         [
           '/ops/payments',
           '/ops/promo-codes',
-          '/ops/rate-plans',
-          '/ops/pricing-calendar',
-          '/ops/payment-terms',
           '/ops/gift-vouchers',
           '/ops/insights',
           '/ops/insights/performance',
           '/ops/conversion',
-          '/ops/conversion/recovery',
-          '/ops/build-enquiries'
+          '/ops/conversion/recovery'
         ],
         ['/ops/cabins', '/ops/creator-partners'],
         [

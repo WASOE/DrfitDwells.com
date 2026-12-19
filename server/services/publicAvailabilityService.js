@@ -2,13 +2,17 @@
  * Canonical guest-facing availability: internal bookings + AvailabilityBlock rows
  * (external_hold, manual_block, maintenance, reservation) with exclusive-end semantics
  * and Europe/Sofia day alignment via normalizeExclusiveDateRange.
+ *
+ * B5: exclusive fixed-package RatePlans block normal stays that overlap their dates
+ * for package accommodations (without creating generic blocked dates).
  */
 const AvailabilityBlock = require('../models/AvailabilityBlock');
 const Booking = require('../models/Booking');
 const Cabin = require('../models/Cabin');
 const Unit = require('../models/Unit');
+const CabinType = require('../models/CabinType');
 const { availabilityBlockUnitScopeClause } = require('./calendar/unitCalendarShared');
-const { normalizeExclusiveDateRange } = require('../utils/dateTime');
+const { normalizeExclusiveDateRange, formatSofiaDateOnly } = require('../utils/dateTime');
 const { BLOCKING_BOOKING_STATUSES } = require('./calendar/blockingStatusConstants');
 const {
   isUnitCommerciallyAssignable
@@ -19,8 +23,36 @@ const {
   listBlockingUnitBookingOwnedClaims,
   listBlockingCabinBookingOwnedClaims
 } = require('./inventory/checkoutNightClaimVisibility');
+const {
+  evaluateNormalStayExclusivity,
+  isInventoryResourceReadyForArrival,
+  RatePlanAvailabilityError
+} = require('./ratePlanAvailabilityService');
 
 const BLOCKING_BLOCK_TYPES = ['external_hold', 'manual_block', 'maintenance', 'reservation', 'checkout_hold'];
+
+async function isBlockedByExclusivePackage(accommodationKey, checkInInput, checkOutInput, opts = {}) {
+  if (!accommodationKey) return false;
+  if (opts.skipExclusivePackageCheck) return false;
+  try {
+    const result = await evaluateNormalStayExclusivity({
+      accommodationKey,
+      checkIn: checkInInput,
+      checkOut: checkOutInput,
+      loadExclusiveFixedPackages: opts.loadExclusiveFixedPackages
+    });
+    return result.blocked === true;
+  } catch (err) {
+    if (err instanceof RatePlanAvailabilityError) {
+      const e = new Error(err.message);
+      e.code = err.code;
+      e.status = 503;
+      e.details = err.details;
+      throw e;
+    }
+    throw err;
+  }
+}
 
 function cabinLegacyBlockedDatesOverlap(blockedDates, startDate, endDate) {
   const moment = require('moment');
@@ -92,6 +124,15 @@ function normalizeGuestStayRange(checkInInput, checkOutInput) {
 async function isSingleCabinGuestStayAvailable(cabin, checkInInput, checkOutInput, opts = {}) {
   const { startDate, endDate } = normalizeGuestStayRange(checkInInput, checkOutInput);
 
+  if (!isInventoryResourceReadyForArrival(cabin, formatSofiaDateOnly(startDate))) {
+    return false;
+  }
+
+  const slug = cabin.slug != null ? String(cabin.slug).trim().toLowerCase() : '';
+  if (slug && (await isBlockedByExclusivePackage(slug, startDate, endDate, opts))) {
+    return false;
+  }
+
   if (cabinLegacyBlockedDatesOverlap(cabin.blockedDates, startDate, endDate)) {
     return false;
   }
@@ -141,11 +182,27 @@ async function isUnitGuestStayAvailable(
   parentCabinHint = null,
   opts = {}
 ) {
-  const unit = await Unit.findById(unitId);
+  const unit = opts.unitDoc || (await Unit.findById(unitId));
   if (!unit || !unit.isActive) return false;
   if (String(unit.cabinTypeId) !== String(cabinTypeId)) return false;
 
   const { startDate, endDate } = normalizeGuestStayRange(checkInInput, checkOutInput);
+
+  if (!isInventoryResourceReadyForArrival(unit, formatSofiaDateOnly(startDate))) {
+    return false;
+  }
+
+  let accommodationKey = opts.accommodationKey;
+  if (!accommodationKey) {
+    const cabinType = await CabinType.findById(cabinTypeId).select('slug').lean();
+    accommodationKey = cabinType && cabinType.slug ? String(cabinType.slug).toLowerCase() : '';
+  }
+  if (
+    accommodationKey &&
+    (await isBlockedByExclusivePackage(accommodationKey, startDate, endDate, opts))
+  ) {
+    return false;
+  }
 
   const unitBlocked = Array.isArray(unit.blockedDates) ? unit.blockedDates : [];
   if (cabinLegacyBlockedDatesOverlap(unitBlocked, startDate, endDate)) {
@@ -192,6 +249,9 @@ async function isUnitGuestStayAvailable(
 
   // Pooled commercial capacity: unallocated cabinType bookings consume slots
   // against free physical units (I6). Physical UnitNightClaim ≠ capacity.
+  if (opts.skipCommercialCapacity) {
+    return true;
+  }
   return isUnitCommerciallyAssignable({
     unitId: unit._id,
     cabinTypeId,
@@ -233,5 +293,6 @@ module.exports = {
   assertSingleCabinGuestStayAvailableOrThrow,
   assertUnitGuestStayAvailableOrThrow,
   countBlockingBlocksForSingleCabin,
-  countBlockingBlocksForUnit
+  countBlockingBlocksForUnit,
+  isBlockedByExclusivePackage
 };

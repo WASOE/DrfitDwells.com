@@ -56,15 +56,6 @@ function sanitizeRatePlanPricingBreakdownForSnapshot(breakdown) {
   if (!breakdown || typeof breakdown !== 'object') return null;
   const g = breakdown.guests;
   if (!g || typeof g !== 'object') return null;
-  const nightlyPricing = Array.isArray(breakdown.nightlyPricing)
-    ? breakdown.nightlyPricing.map((night) => ({
-        date: String(night.date || ''),
-        baseNightlyAmount: Number(night.baseNightlyAmount) || 0,
-        effectiveBaseNightlyAmount: Number(night.effectiveBaseNightlyAmount) || 0,
-        overrideDelta: Number(night.overrideDelta) || 0,
-        overrideApplied: night.overrideApplied === true
-      }))
-    : [];
   return {
     accommodationKey: String(breakdown.accommodationKey || ''),
     pricingMethod: String(breakdown.pricingMethod || ''),
@@ -80,8 +71,7 @@ function sanitizeRatePlanPricingBreakdownForSnapshot(breakdown) {
     additionalGuestAmount: Number(breakdown.additionalGuestAmount) || 0,
     preDiscountTotal: Number(breakdown.preDiscountTotal) || 0,
     finalTotalBeforeExternalDiscounts: Number(breakdown.finalTotalBeforeExternalDiscounts) || 0,
-    totalPrice: Number(breakdown.totalPrice) || 0,
-    nightlyPricing
+    totalPrice: Number(breakdown.totalPrice) || 0
   };
 }
 
@@ -200,7 +190,6 @@ function sanitizeCancellationPolicySnapshotForCheckout(policySnapshot) {
 
   const dateTransferRules = policySnapshot.dateTransferRules || {};
   const nameTransferRules = policySnapshot.nameTransferRules || {};
-  const bookingCreditRules = policySnapshot.bookingCreditRules || {};
   const organizerCancellationRule = policySnapshot.organizerCancellationRule || {};
   const legalApprovalMetadata = policySnapshot.legalApprovalMetadata || {};
 
@@ -213,17 +202,6 @@ function sanitizeCancellationPolicySnapshotForCheckout(policySnapshot) {
       policySnapshot.correctionWindowMinDaysBeforeArrival
     ),
     refundTiers,
-    cashRefundAdminFeeCents: Number(policySnapshot.cashRefundAdminFeeCents || 0),
-    bookingCreditRules: {
-      enabled: bookingCreditRules.enabled === true,
-      minDaysBeforeArrival:
-        bookingCreditRules.minDaysBeforeArrival == null
-          ? null
-          : Number(bookingCreditRules.minDaysBeforeArrival),
-      creditPercent: Number(bookingCreditRules.creditPercent || 0),
-      requiresExplicitChoice: bookingCreditRules.requiresExplicitChoice !== false,
-      subjectToAvailability: bookingCreditRules.subjectToAvailability !== false
-    },
     noShowRefundPercent: Number(policySnapshot.noShowRefundPercent),
     earlyDepartureRefundPercent: Number(policySnapshot.earlyDepartureRefundPercent),
     dateTransferRules: {
@@ -398,10 +376,17 @@ function buildQuoteSnapshotHashPayload(snapshot) {
     discountAmountCents: snapshot.discountAmountCents,
     totalValueCents: snapshot.totalValueCents,
     voucherAppliedCents: snapshot.voucherAppliedCents,
-    stayCreditAppliedCents: snapshot.stayCreditAppliedCents || 0,
-    stayCreditCode: snapshot.stayCreditCode || '',
     stripeAmountCents: snapshot.stripeAmountCents,
     fullVoucherCoverage: Boolean(snapshot.fullVoucherCoverage),
+    ...(snapshot.winterVillage
+      ? {
+          winterVillageTotalCents:
+            snapshot.winterVillage.totalCents != null
+              ? Number(snapshot.winterVillage.totalCents)
+              : null,
+          winterVillageProductId: snapshot.winterVillage.productId || null
+        }
+      : {}),
     ...(snapshot.ratePlan
       ? {
           ratePlanCode: snapshot.ratePlan.code || null,
@@ -460,18 +445,17 @@ function buildQuoteSnapshot({ normalizedInput, quote }) {
   const voucherAppliedCents = toIntegerCents(
     quote.voucherAppliedCents != null ? quote.voucherAppliedCents : 0
   );
-  const stayCreditAppliedCents = toIntegerCents(
-    quote.stayCreditAppliedCents != null ? quote.stayCreditAppliedCents : 0
-  );
   const remainingDueCents =
     quote.remainingDueCents != null
       ? toIntegerCents(quote.remainingDueCents)
-      : Math.max(0, totalValueCents - voucherAppliedCents - stayCreditAppliedCents);
+      : Math.max(0, totalValueCents - voucherAppliedCents);
   const stripeAmountCents = Math.max(0, remainingDueCents);
   const fullVoucherCoverage = Boolean(quote.fullVoucherCoverage);
 
   const promoSnapshot = quote.promo?.snapshot ?? quote.promoSnapshot ?? null;
   const appliedPromoCode = quote.appliedPromoCode || normalizedInput.promoCode || '';
+  const winterVillage =
+    quote.winterVillage && typeof quote.winterVillage === 'object' ? quote.winterVillage : null;
 
   const fixedPackage = isFixedPackageQuote(quote);
   const packageSnapshotRaw = fixedPackage
@@ -516,31 +500,53 @@ function buildQuoteSnapshot({ normalizedInput, quote }) {
     checkOutDateOnly,
     checkInISO: quote.checkInDate ? new Date(quote.checkInDate).toISOString() : null,
     checkOutISO: quote.checkOutDate ? new Date(quote.checkOutDate).toISOString() : null,
-    adults: packageAdults != null ? packageAdults : normalizedInput.adults,
-    children: packageChildren != null ? packageChildren : normalizedInput.children,
+    adults:
+      packageAdults != null
+        ? packageAdults
+        : winterVillage?.adults != null
+          ? Number(winterVillage.adults)
+          : normalizedInput.adults,
+    children:
+      packageChildren != null
+        ? packageChildren
+        : winterVillage?.children != null
+          ? Number(winterVillage.children)
+          : winterVillage
+            ? Number(winterVillage.children4to12 || 0) + Number(winterVillage.under4 || 0)
+            : normalizedInput.children,
     experienceKeys: [...(normalizedInput.experienceKeys || [])],
     transportMethod: normalizedInput.transportMethod || '',
     romanticSetup: Boolean(normalizedInput.romanticSetup),
     promoCode: normalizedInput.promoCode || '',
     voucherCode: normalizedInput.voucherCode || '',
-    stayCreditCode:
-      quote.stayCreditCode ||
-      normalizedInput.stayCreditCode ||
-      '',
     promoSnapshot: promoSnapshot ? stableSortKeys(promoSnapshot) : null,
     appliedPromoCode,
     subtotalCents: eurosToCents(quote.subtotalPrice),
     discountAmountCents: eurosToCents(quote.discountAmount),
     totalValueCents,
     voucherAppliedCents,
-    stayCreditAppliedCents,
-    stayCreditId: quote.stayCreditId || null,
     stripeAmountCents,
     fullVoucherCoverage,
     currency: 'EUR',
     minNights: entity.minNights != null ? Number(entity.minNights) : null,
     capacity: entity.capacity != null ? Number(entity.capacity) : null,
-    pricingModel: entity.pricingModel || null
+    pricingModel: entity.pricingModel || null,
+    winterVillage: winterVillage
+      ? stableSortKeys({
+          productId: winterVillage.productId,
+          productName: winterVillage.productName,
+          accommodationId: winterVillage.accommodationId,
+          dateId: winterVillage.dateId || null,
+          adults: winterVillage.adults,
+          children4to12: winterVillage.children4to12,
+          under4: winterVillage.under4,
+          wellnessSelected: Boolean(winterVillage.wellnessSelected),
+          wellnessIncluded: Boolean(winterVillage.wellnessIncluded),
+          inclusions: Array.isArray(winterVillage.inclusions) ? winterVillage.inclusions : [],
+          totalCents: winterVillage.totalCents,
+          lines: Array.isArray(winterVillage.lines) ? winterVillage.lines : []
+        })
+      : null
   };
 
   if (ratePlan) {

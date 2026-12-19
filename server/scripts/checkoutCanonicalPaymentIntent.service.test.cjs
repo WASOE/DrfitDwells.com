@@ -11,17 +11,13 @@ const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 
 const CheckoutSession = require('../models/CheckoutSession');
-const PaymentTermTemplate = require('../models/PaymentTermTemplate');
-const RatePlan = require('../models/RatePlan');
-const { validateAndNormalizePaymentTermTemplate } = require('../services/paymentTermService');
 const {
   ensureCanonicalPaymentIntent,
   assertCanonicalPaymentIntentForSession,
   supersedeCanonicalPaymentIntent,
   buildPaymentIntentIdempotencyKey,
   claimCreatedPaymentIntentOrReuseWinner,
-  claimCanonicalPaymentIntent,
-  applyPaymentChoiceFromEnsureInput
+  claimCanonicalPaymentIntent
 } = require('../services/checkout/checkoutCanonicalPaymentIntentService');
 const { hashQuoteSnapshot, buildQuoteSnapshot } = require('../services/checkout/checkoutSessionSnapshot');
 const { normalizeCheckoutSessionInput } = require('../services/checkout/checkoutSessionService');
@@ -29,19 +25,7 @@ const {
   CheckoutSessionError,
   CHECKOUT_SESSION_ERROR_CODES
 } = require('../services/checkout/checkoutSessionErrors');
-const {
-  createCheckoutSession, loadSessionOrThrow, refreshCheckoutSessionQuote
-} = require('../services/checkout/checkoutSessionService');
-const {
-  buildFutureChargeConsentContract,
-  buildFutureChargeConsentDisplayedText
-} = require('../services/splitPaymentChoiceService');
-const {
-  LEGAL_ACCEPTANCE_TERMS_VERSION,
-  LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-  LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
-  LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT
-} = require('../config/legalAcceptance');
+const { createCheckoutSession, loadSessionOrThrow } = require('../services/checkout/checkoutSessionService');
 
 let mongoServer;
 
@@ -50,34 +34,10 @@ const ENTITY_ID = new mongoose.Types.ObjectId();
 function createFakeStripe() {
   const store = new Map();
   const idempotencyStore = new Map();
-  const customerStore = new Map();
   let seq = 0;
-  const calls = {
-    create: 0,
-    uniqueCreated: 0,
-    customerCreate: 0,
-    retrieve: 0,
-    cancel: 0,
-    update: 0
-  };
+  const calls = { create: 0, uniqueCreated: 0, retrieve: 0, cancel: 0, update: 0 };
 
   const client = {
-    customers: {
-      create: async (payload, options = {}) => {
-        calls.customerCreate += 1;
-        const idempotencyKey = options.idempotencyKey || null;
-        if (idempotencyKey && customerStore.has(idempotencyKey)) {
-          return { ...customerStore.get(idempotencyKey) };
-        }
-        const customer = {
-          id: `cus_test_${customerStore.size + 1}`,
-          email: payload.email,
-          metadata: { ...(payload.metadata || {}) }
-        };
-        if (idempotencyKey) customerStore.set(idempotencyKey, customer);
-        return customer;
-      }
-    },
     paymentIntents: {
       create: async (payload, options = {}) => {
         calls.create += 1;
@@ -92,10 +52,6 @@ function createFakeStripe() {
           client_secret: `cs_secret_${id}`,
           amount: payload.amount,
           currency: payload.currency,
-          customer: payload.customer,
-          setup_future_usage: payload.setup_future_usage,
-          payment_method_types: payload.payment_method_types,
-          automatic_payment_methods: payload.automatic_payment_methods,
           metadata: { ...(payload.metadata || {}) },
           status: 'requires_payment_method',
           idempotencyKey
@@ -135,7 +91,6 @@ function createFakeStripe() {
     },
     __store: store,
     __idempotencyStore: idempotencyStore,
-    __customerStore: customerStore,
     __calls: calls,
     getIdempotencyKey(checkoutId, quoteSnapshotHash) {
       return buildPaymentIntentIdempotencyKey(checkoutId, quoteSnapshotHash);
@@ -187,21 +142,6 @@ function baseInput(overrides = {}) {
     promoCode: '',
     voucherCode: '',
     guestEmail: 'guest@example.com',
-    guestInfo: {
-      firstName: 'Test',
-      lastName: 'Guest',
-      email: 'guest@example.com',
-      phone: '+359888000111'
-    },
-    legalAcceptance: {
-      acceptedTermsAndCancellation: true,
-      acceptedActivityRisk: true,
-      termsVersion: LEGAL_ACCEPTANCE_TERMS_VERSION,
-      activityRiskVersion: LEGAL_ACCEPTANCE_ACTIVITY_RISK_VERSION,
-      checkbox1TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
-      checkbox2TextSnapshot: LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT,
-      locale: 'en'
-    },
     ...overrides
   };
 }
@@ -220,216 +160,6 @@ test.after(async () => {
 
 test.beforeEach(async () => {
   await CheckoutSession.deleteMany({});
-  await PaymentTermTemplate.deleteMany({});
-  await RatePlan.deleteMany({});
-});
-
-async function withSplitOffer(fn) {
-  const previous = process.env.SPLIT_PAYMENT_ENABLED;
-  process.env.SPLIT_PAYMENT_ENABLED = 'true';
-  try {
-    const term = validateAndNormalizePaymentTermTemplate({
-      code: 'lifecycle-split-40',
-      internalName: '40% checkout',
-      version: 1,
-      status: 'active',
-      currency: 'EUR',
-      scheduleKind: 'percent_split',
-      allowDateTransfer: false,
-      legs: [
-        {
-          sequence: 1, amountType: 'percent_bps', amountValue: 4000,
-          dueRule: 'checkout', dueOffsetDays: 0, cancellationTreatment: 'stay_credit'
-        },
-        {
-          sequence: 2, amountType: 'remainder', amountValue: null,
-          dueRule: 'days_before_arrival', dueOffsetDays: 30,
-          cancellationTreatment: 'standard_policy'
-        }
-      ]
-    });
-    assert.equal(term.ok, true);
-    await PaymentTermTemplate.create(term.value);
-    await RatePlan.create({
-      code: 'lifecycle-winter',
-      internalName: 'Lifecycle winter',
-      version: 1,
-      status: 'active',
-      type: 'seasonal_stay',
-      currency: 'EUR',
-      arrivalWindowStart: '2026-12-01',
-      arrivalWindowEnd: '2026-12-31',
-      minNights: 2,
-      inventoryMode: 'shared',
-      requiresFullPayment: true,
-      cancellationPolicyCode: 'normal-stay-standard',
-      cancellationPolicyVersion: 1,
-      paymentTermCode: 'lifecycle-split-40',
-      paymentTermVersion: 1,
-      inclusions: [],
-      accommodations: [{
-        accommodationKey: 'lux-cabin',
-        entityType: 'cabin',
-        pricingMethod: 'nightly_per_unit',
-        nightlyPerUnitAmount: 180,
-        includedGuests: 2,
-        additionalGuestNightlyAmount: 40
-      }],
-      revision: 1
-    });
-    const input = baseInput({ checkIn: '2026-12-20', checkOut: '2026-12-22' });
-    const quote = buildFabricatedQuote({
-      checkInDate: new Date('2026-12-20T12:00:00Z'),
-      checkOutDate: new Date('2026-12-22T12:00:00Z'),
-      checkInDateOnly: '2026-12-20',
-      checkOutDateOnly: '2026-12-22',
-      ratePlan: { code: 'lifecycle-winter', version: 1, type: 'seasonal_stay', currency: 'EUR' }
-    });
-    await fn({ input, quote });
-  } finally {
-    if (previous === undefined) delete process.env.SPLIT_PAYMENT_ENABLED;
-    else process.env.SPLIT_PAYMENT_ENABLED = previous;
-  }
-}
-
-test('gate-off full -> split -> full -> split retry adopts each authoritative version', async () => {
-  await withSplitOffer(async ({ input, quote }) => {
-    const stripe = createFakeStripe();
-    const prepare = (checkoutId, expectedSessionVersion, extra = {}) =>
-      ensureCanonicalPaymentIntent({
-        checkoutId,
-        input: { ...input, expectedSessionVersion, ...extra },
-        quote,
-        stripe,
-        resourceLeaseGateEnabled: false
-      });
-    const first = await prepare(null, null);
-    assert.equal(first.sessionVersion, 3);
-    assert.ok(first.finalizeIntentHash);
-    assert.equal(first.paymentChoice, 'full');
-    assert.equal(stripe.__calls.uniqueCreated, 1);
-    assert.ok(first.splitPaymentOffer);
-
-    const consentContract = buildFutureChargeConsentContract(
-      (await loadSessionOrThrow(first.checkoutId)).splitPaymentOfferSnapshot,
-      first.splitPaymentOffer.offerSnapshotHash
-    );
-    const splitInput = {
-      paymentChoice: 'split',
-      splitOfferSnapshotHash: first.splitPaymentOffer.offerSnapshotHash,
-      futureChargeConsent: {
-        consentVersion: consentContract.consentVersion,
-        consentHash: consentContract.consentHash,
-        acceptedLocale: 'en'
-      }
-    };
-    const split = await prepare(first.checkoutId, first.sessionVersion, splitInput);
-    assert.equal(split.paymentChoice, 'split');
-    assert.equal(split.chargeAmountCents, 7200);
-    assert.equal(split.splitPaymentOffer.installments[1].amountCents, 10800);
-    assert.ok(split.sessionVersion > first.sessionVersion);
-    assert.equal(split.sessionVersion, (await loadSessionOrThrow(first.checkoutId)).sessionVersion);
-    assert.notEqual(split.canonicalPaymentIntentId, first.canonicalPaymentIntentId);
-    assert.equal(stripe.__store.get(first.canonicalPaymentIntentId).status, 'canceled');
-    assert.equal(stripe.__store.get(split.canonicalPaymentIntentId).amount, 7200);
-    assert.equal(stripe.__store.get(split.canonicalPaymentIntentId).setup_future_usage, 'off_session');
-    assert.equal(stripe.__calls.uniqueCreated, 2);
-
-    const retry = await prepare(first.checkoutId, split.sessionVersion, splitInput);
-    assert.equal(retry.canonicalPaymentIntentId, split.canonicalPaymentIntentId);
-    assert.equal(stripe.__calls.uniqueCreated, 2);
-
-    const full = await prepare(first.checkoutId, retry.sessionVersion, { paymentChoice: 'full' });
-    assert.equal(full.paymentChoice, 'full');
-    assert.equal(full.chargeAmountCents, 18000);
-    assert.notEqual(full.canonicalPaymentIntentId, split.canonicalPaymentIntentId);
-    assert.equal(stripe.__store.get(split.canonicalPaymentIntentId).status, 'canceled');
-    assert.equal(stripe.__calls.uniqueCreated, 3);
-
-    const restoredSplit = await prepare(first.checkoutId, full.sessionVersion, splitInput);
-    assert.equal(restoredSplit.paymentChoice, 'split');
-    assert.equal(restoredSplit.chargeAmountCents, 7200);
-    assert.notEqual(restoredSplit.canonicalPaymentIntentId, split.canonicalPaymentIntentId);
-    assert.equal(stripe.__store.get(full.canonicalPaymentIntentId).status, 'canceled');
-    assert.equal(stripe.__store.get(restoredSplit.canonicalPaymentIntentId).status, 'requires_payment_method');
-    assert.equal(stripe.__calls.uniqueCreated, 4);
-
-    await assert.rejects(
-      () => prepare(first.checkoutId, first.sessionVersion, splitInput),
-      (err) => err.code === CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_SESSION_VERSION_CONFLICT
-    );
-    assert.equal(stripe.__calls.uniqueCreated, 4);
-    assert.equal(restoredSplit.sessionVersion,
-      (await loadSessionOrThrow(first.checkoutId)).sessionVersion);
-  });
-});
-
-test('payment choice CAS detects an independent write after quote/finalize continuation', async () => {
-  const { session } = await createCheckoutSession({
-    input: baseInput(),
-    quote: buildFabricatedQuote()
-  });
-  const stale = await loadSessionOrThrow(session.checkoutId);
-  await CheckoutSession.updateOne(
-    { _id: session._id },
-    { $inc: { sessionVersion: 1 } }
-  );
-  await assert.rejects(
-    () => applyPaymentChoiceFromEnsureInput(stale, { paymentChoice: 'full' }),
-    (err) => err.code === CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_SESSION_VERSION_CONFLICT
-  );
-  assert.equal((await loadSessionOrThrow(session.checkoutId)).paymentChoice, null);
-});
-
-test('quote refresh rejects a concurrent version advance after the client precheck', async () => {
-  const input = baseInput();
-  const quote = buildFabricatedQuote();
-  const { session } = await createCheckoutSession({ input, quote });
-  const checkedVersion = session.sessionVersion;
-  await CheckoutSession.updateOne(
-    { _id: session._id }, { $inc: { sessionVersion: 1 } }
-  );
-  await assert.rejects(
-    () => refreshCheckoutSessionQuote({
-      checkoutId: session.checkoutId, input, quote,
-      expectedSessionVersion: checkedVersion
-    }),
-    (err) => err.code === CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_SESSION_VERSION_CONFLICT
-  );
-  assert.equal((await loadSessionOrThrow(session.checkoutId)).sessionVersion, checkedVersion + 1);
-});
-
-test('quote refresh CAS rejects an independent write between read and update', async () => {
-  const input = baseInput();
-  const quote = buildFabricatedQuote();
-  const { session } = await createCheckoutSession({ input, quote });
-  const checkedVersion = session.sessionVersion;
-  const original = CheckoutSession.findOneAndUpdate;
-  let injected = false;
-  CheckoutSession.findOneAndUpdate = function (filter, update, options) {
-    if (!injected && filter.checkoutId === session.checkoutId &&
-        filter.sessionVersion === checkedVersion && update.$inc?.sessionVersion) {
-      injected = true;
-      return CheckoutSession.updateOne(
-        { checkoutId: session.checkoutId, sessionVersion: checkedVersion },
-        { $inc: { sessionVersion: 1 } }
-      ).then(() => original.call(this, filter, update, options));
-    }
-    return original.call(this, filter, update, options);
-  };
-  try {
-    await assert.rejects(
-      () => refreshCheckoutSessionQuote({
-        checkoutId: session.checkoutId, input, quote,
-        expectedSessionVersion: checkedVersion
-      }),
-      (err) => err.code === CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_SESSION_VERSION_CONFLICT
-    );
-    assert.equal(injected, true);
-    assert.equal((await loadSessionOrThrow(session.checkoutId)).sessionVersion, checkedVersion + 1);
-  } finally {
-    CheckoutSession.findOneAndUpdate = original;
-  }
 });
 
 test('creates PI for card-due session and stores canonicalPaymentIntentId', async () => {
@@ -451,129 +181,6 @@ test('creates PI for card-due session and stores canonicalPaymentIntentId', asyn
   assert.equal(stored.canonicalPaymentIntentId, dto.canonicalPaymentIntentId);
   assert.equal(stored.client_secret, undefined);
   assert.equal(stored.clientSecret, undefined);
-});
-
-test('split €525 offer creates an €210 card-only off-session PI with one customer', async () => {
-  const stripe = createFakeStripe();
-  const { session } = await createCheckoutSession({
-    input: baseInput(),
-    quote: buildFabricatedQuote({ totalPrice: 525, remainingDueCents: 21000 })
-  });
-  session.paymentChoice = {
-    choice: 'split',
-    splitOfferSnapshotHash: 'offer-hash'
-  };
-  session.splitPaymentOfferSnapshotHash = 'offer-hash';
-  session.splitPaymentOfferSnapshot = {
-    schemaVersion: 1,
-    currency: 'EUR',
-    totalCents: 52500,
-    bookingDateOnly: '2026-10-01',
-    arrivalDateOnly: '2026-12-10',
-    templateCode: 'test',
-    templateVersion: 1,
-    scheduleKind: 'installment_plan',
-    installments: [
-      {
-        sequence: 1,
-        amountCents: 21000,
-        amountType: 'percent_bps',
-        dueRule: 'checkout',
-        dueOffsetDays: 0,
-        dueAtDateOnly: '2026-10-01',
-        cancellationTreatment: 'stay_credit'
-      },
-      {
-        sequence: 2,
-        amountCents: 31500,
-        amountType: 'remainder',
-        dueRule: 'days_before_arrival',
-        dueOffsetDays: 30,
-        dueAtDateOnly: '2026-11-04',
-        cancellationTreatment: 'standard_policy'
-      }
-    ]
-  };
-  const consent = buildFutureChargeConsentContract(
-    session.splitPaymentOfferSnapshot,
-    'offer-hash'
-  );
-  session.futureChargeConsent = {
-    consentHash: consent.consentHash,
-    consentVersion: consent.consentVersion,
-    acceptedAt: new Date(),
-    displayedText: buildFutureChargeConsentDisplayedText(
-      session.splitPaymentOfferSnapshot,
-      'en'
-    )
-  };
-  await session.save();
-
-  const { buildSplitAwarePaymentIntentCreateArgs, createStripePaymentIntent } =
-    require('../services/checkout/checkoutCanonicalPaymentIntentService');
-  const args = await buildSplitAwarePaymentIntentCreateArgs(
-    session,
-    session.quoteSnapshot,
-    { stripe, leaseGeneration: 1 }
-  );
-  const pi = await createStripePaymentIntent(stripe, args);
-
-  assert.equal(pi.amount, 21000);
-  assert.equal(pi.currency, 'eur');
-  assert.equal(pi.customer, session.stripeCustomerId);
-  assert.equal(pi.setup_future_usage, 'off_session');
-  assert.deepEqual(pi.payment_method_types, ['card']);
-  assert.equal(pi.automatic_payment_methods, undefined);
-  assert.equal(stripe.__calls.customerCreate, 1);
-  assert.equal(stripe.__customerStore.size, 1);
-  await buildSplitAwarePaymentIntentCreateArgs(
-    session,
-    session.quoteSnapshot,
-    { stripe, leaseGeneration: 1 }
-  );
-  assert.equal(stripe.__calls.customerCreate, 1);
-});
-
-test('canceled canonical PI advances economic generation and never reuses its idempotency key', async () => {
-  const stripe = createFakeStripe();
-  const input = baseInput();
-  const quote = buildFabricatedQuote();
-  const first = await ensureCanonicalPaymentIntent({ input, quote, stripe });
-  const oldPi = first.canonicalPaymentIntentId;
-  const oldKeys = [...stripe.__idempotencyStore.keys()];
-  stripe.setStatus(oldPi, 'canceled');
-
-  const retry = await ensureCanonicalPaymentIntent({
-    checkoutId: first.checkoutId,
-    input,
-    quote,
-    stripe
-  });
-
-  assert.notEqual(retry.canonicalPaymentIntentId, oldPi);
-  assert.equal(stripe.__calls.uniqueCreated, 2);
-  assert.equal(retry.clientSecret.includes(oldPi), false);
-  const stored = await CheckoutSession.findOne({ checkoutId: first.checkoutId }).lean();
-  assert.equal(stored.paymentIntentGeneration, 1);
-  const keys = [...stripe.__idempotencyStore.keys()];
-  assert.equal(keys.length, 2);
-  assert.notEqual(keys[0], keys[1]);
-  assert.deepEqual(stored.supersededPaymentIntentIds, [oldPi]);
-  assert.ok(oldKeys.every((key) => key !== keys[1]));
-});
-
-test('omitted payment choice keeps full as a non-persisted default', async () => {
-  const { session } = await createCheckoutSession({
-    input: baseInput(),
-    quote: buildFabricatedQuote()
-  });
-  const versionBefore = session.sessionVersion;
-
-  await applyPaymentChoiceFromEnsureInput(session, {});
-
-  const stored = await CheckoutSession.findOne({ checkoutId: session.checkoutId }).lean();
-  assert.equal(stored.sessionVersion, versionBefore);
-  assert.equal(stored.paymentChoice, null);
 });
 
 test('same checkoutId and quote reuses existing PI', async () => {
@@ -921,7 +528,7 @@ test('idempotency key is stable for same checkoutId and quoteSnapshotHash', asyn
   const keyA = buildPaymentIntentIdempotencyKey(checkoutId, hash);
   const keyB = buildPaymentIntentIdempotencyKey(checkoutId, hash);
   assert.equal(keyA, keyB);
-  assert.equal(keyA, `checkout-session:${checkoutId}:pi:${hash}:pay:full`);
+  assert.equal(keyA, `checkout-session:${checkoutId}:pi:${hash}`);
 
   const changedSnapshot = buildQuoteSnapshot({
     normalizedInput: normalizeCheckoutSessionInput(baseInput({ promoCode: 'OTHER' })),
@@ -930,10 +537,6 @@ test('idempotency key is stable for same checkoutId and quoteSnapshotHash', asyn
   const changedHash = hashQuoteSnapshot(changedSnapshot);
   const keyC = buildPaymentIntentIdempotencyKey(checkoutId, changedHash);
   assert.notEqual(keyA, keyC);
-
-  const splitKey = buildPaymentIntentIdempotencyKey(checkoutId, hash, null, 'split:abc');
-  assert.notEqual(keyA, splitKey);
-  assert.equal(splitKey, `checkout-session:${checkoutId}:pi:${hash}:pay:split:abc`);
 });
 
 test('concurrent same checkoutId and quote hash creates one unique Stripe PI', async () => {
