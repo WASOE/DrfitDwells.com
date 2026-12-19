@@ -2,15 +2,19 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
 const {
   planWorkerReleaseSync,
   applyPlan,
   sanitizeEnv,
-  verifyAppliedTopology
+  verifyAppliedTopology,
+  observeProcess
 } = require('./sync-worker-releases.cjs');
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
-const observed = row => ({ pid: row.pid, cwd: row.pm2_env.pm_cwd, script: row.pm2_env.pm_exec_path });
+const observed = row => ({ pid: row.pid, cwd: row.pm2_env.pm_cwd,
+  script: row.pm2_env.pm_exec_path, pmId: row.pm2_env.pm_id, name: row.name });
 const OLD_SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const ROOT = `/home/illoc/releases/api-${SHA.slice(0, 7)}-arrival`;
 
@@ -119,6 +123,36 @@ test('up-to-date requires the exact role executable, cwd and independently obser
     readSha, processObserver: () => null }).actions[0].action, 'repoint');
   assert.ok(verifyAppliedTopology({ apps, releaseRoot: ROOT, processObserver: () => null })
     .some(issue => issue.code === 'WORKER_PROCESS_IDENTITY_MISMATCH'));
+  for (const mismatch of [{ pmId: 999 }, { name: 'unrelated-worker' }, { script: `${ROOT}/server/scripts/other.js` }]) {
+    const processObserver = row => ({ ...observed(row), ...mismatch });
+    assert.equal(planWorkerReleaseSync({ apps, targetSha: SHA, releaseRoot: ROOT,
+      readSha, processObserver }).actions[0].action, 'repoint');
+    assert.ok(verifyAppliedTopology({ apps, releaseRoot: ROOT, processObserver })
+      .some(issue => issue.code === 'WORKER_PROCESS_IDENTITY_MISMATCH'));
+  }
+});
+
+test('real /proc identity survives a PM2-style truncated process title', async () => {
+  const exec = path.join(ROOT, 'server/scripts/runCheckoutFinalizationWorker.js');
+  const cwd = process.cwd();
+  const app = { name: 'driftdwells-finalize-worker',
+    pm2_env: { pm_id: 73, pm_exec_path: exec, pm_cwd: cwd } };
+  const child = spawn(process.execPath, ['-e',
+    "process.title='node /home/illoc/releases/api-prior-aaaaaaa/server/scripts/runCh';setInterval(()=>{},1000)"],
+  { cwd, env: { ...process.env, pm_id: '73', name: app.name, pm_exec_path: exec, pm_cwd: cwd } });
+  app.pid = child.pid;
+  try {
+    let identity;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      identity = observeProcess(app);
+      if (identity?.script === exec) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(identity, { pid: child.pid, cwd, script: exec, pmId: 73, name: app.name });
+  } finally {
+    child.kill();
+    await new Promise(resolve => child.once('exit', resolve));
+  }
 });
 
 test('a source-repo worker pin is repointed, finalize role first', () => {

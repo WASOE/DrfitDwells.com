@@ -141,7 +141,8 @@ function setup(t) {
     processes.push(app);
   }
   const audit = [];
-  const processObserver = app => ({ pid: app.pid, cwd: app.pm2_env.pm_cwd, script: app.pm2_env.pm_exec_path });
+  const processObserver = app => ({ pid: app.pid, cwd: app.pm2_env.pm_cwd,
+    script: app.pm2_env.pm_exec_path, pmId: app.pm2_env.pm_id, name: app.name });
   function runningApi() {
     const active = processes.filter(app => app.pm2_env.PORT === '5000' && app.pm2_env.status === 'online');
     assert.equal(active.length, 1);

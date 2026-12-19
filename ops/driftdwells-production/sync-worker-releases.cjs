@@ -130,9 +130,12 @@ function observeProcess(app) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   try {
     const cwd = fs.realpathSync(`/proc/${pid}/cwd`);
-    const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
-    const script = argv.find(arg => arg === app.pm2_env.pm_exec_path);
-    return { pid, cwd, script };
+    // PM2 overwrites argv with a truncated process title. The kernel's
+    // startup environment retains the full executable and PM2 identity.
+    const entries = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
+      .filter(Boolean).map(entry => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]);
+    const env = Object.fromEntries(entries);
+    return { pid, cwd, script: env.pm_exec_path, pmId: Number(env.pm_id), name: env.name };
   } catch {
     return null;
   }
@@ -146,7 +149,8 @@ function exactWorker(app, role, root, observer) {
   return env.status === 'online' && Number.isSafeInteger(env.pm_id) &&
     Number.isSafeInteger(app.pid) && app.pid > 0 &&
     env.pm_exec_path === exec && env.pm_cwd === cwd &&
-    observed?.pid === app.pid && observed?.cwd === cwd && observed?.script === exec;
+    observed?.pid === app.pid && observed?.cwd === cwd && observed?.script === exec &&
+    observed?.pmId === env.pm_id && observed?.name === app.name;
 }
 
 /**

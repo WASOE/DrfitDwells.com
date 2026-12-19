@@ -252,7 +252,7 @@ function assertArrivalConfiguration(role, fileEnv, pm2Env) {
 
 function productionStartEnvironment(item, role, plan) {
   assertArrivalConfiguration(role, item.fileEnv);
-  const env = { ...item.fileEnv, PORT: '5000', API_HOST: '0.0.0.0', APP_RELEASE: item.sha };
+  const env = { ...item.fileEnv, PORT: '5000', API_HOST: '0.0.0.0', NODE_ENV: 'production', APP_RELEASE: item.sha };
   for (const flag of DISABLED_API_FLAGS) env[flag] = '0';
   env.REBOOK_ENABLED = rebookGateForStart(role, plan);
   return env;
@@ -526,7 +526,7 @@ async function checkHttp(port, token, expectedSha = null, expectedContract = 'ch
   ];
   for (const [url, valid] of urls) {
     const response = await fetch(`http://127.0.0.1:${port}${url}`, {
-      headers: url.startsWith('/api/ops/') ? { authorization: `Bearer ${token}` } : {},
+      headers: { connection: 'close', ...(url.startsWith('/api/ops/') ? { authorization: `Bearer ${token}` } : {}) },
       signal: AbortSignal.timeout(10_000)
     });
     if (!response.ok || !valid(await response.json())) fail(`Read-only endpoint gate failed: ${url.split('?')[0]}`);

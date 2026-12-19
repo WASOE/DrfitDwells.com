@@ -98,6 +98,50 @@ Payment recovery was **accepted**; it is unchanged. The five rollback findings a
 3. Version-2 journals bind the entire private configuration, canonical release roots, forward-plan bytes and all four release manifest bytes to a SHA-256 digest. Recovery refuses drift before any restoration action. Legacy unbound journals require operator inspection, not silent migration.
 4. Regression evidence: `node --test scripts/release-safety/coordinated-rollback.test.mjs ops/driftdwells-production/sync-worker-releases.test.cjs scripts/release-safety/coordinated-rollback.rehearsal.test.mjs`. **Outstanding:** the requested isolated subprocess-level operational rehearsal of the actual coordinator and guarded CLIs has not been completed. The existing injected-model tests must not be represented as operational proof or B1 approval; the production CLIs require protected `/home/illoc/releases`, live PM2, process ownership and HTTP readiness. No production deployment or payment configuration changes.
 
+### 2.8 Eighth independent review (`6622e042`) — accepted source corrections; operational rehearsal
+
+The seventh-review source corrections were accepted. The reproducible isolated
+subprocess harness is `scripts/release-safety/operational-rehearsal/README.md`.
+It starts a real PM2 daemon, six inert worker processes and loopback API
+processes in a disposable, network-isolated container, runs the unchanged
+coordinator CLI and guarded API/worker-sync CLIs, and records the listener,
+`/proc`, PM2, worker-release, frontend-pointer and journal identities.
+Frontend artifact download and Apache/public HTTP checks are replaced by a
+test-only ESM loader; actual atomic frontend activation/recovery still runs.
+The fixture does not establish real MongoDB, payment, GitHub artifact, Apache
+or production-host readiness.
+
+The first live-PM2 run exposed truncated `/proc/<pid>/cmdline`, which cannot
+carry the full role executable. The scoped correction reads full PM2 identity
+fields from `/proc/<pid>/environ` and independently checks the PID/cwd.
+The first cutover exposed stale HTTP keep-alive sockets across an API stop;
+read-only guard/coordinator checks now request a fresh connection. The reverse
+preflight exposed a missing `NODE_ENV=production` in the guard-created
+production process; this has been set without relaxing the preflight. These
+are rehearsal-demonstrated corrections, not changes to payment configuration.
+The isolated operational scenarios passed with the real PM2 daemon, guarded
+cutovers, worker-sync CLI and atomic frontend activation:
+
+- Successful rollback: target API/worker/frontend SHA `bbbb…`, listener
+  PID equals PM2 PID; no pending journal.
+- Failed frontend smoke: expected activation failure, then guarded reverse
+  cutover and worker/frontend restoration to prior SHA `aaaa…`; no pending
+  journal.
+- Interrupted reverse probe creation: an unjournaled real candidate probe
+  was re-observed, guarded recovery restored prior API/workers/frontend,
+  and repeated recovery returned `alreadyRestored`.
+- Changed target API PM2 ID: restarted target was re-observed, guarded
+  recovery restored the prior release, and repeated recovery returned
+  `alreadyRestored`.
+
+All four final observations include the unique listener PID, PM2 API ID/PID,
+each worker's executable, PM2 ID/PID and independent `/proc` executable/cwd
+identity, frontend pointer and absence of the coordinator journal. Fixture
+SHAs are synthetic, not deployable artifacts. The independently reproducible
+commands are in the harness README; final-SHA CI and independent B1
+acceptance are separate gates. No merge, production deployment or payment
+configuration changes occurred.
+
 ## 3. Test evidence
 
 ### 3.1 Apache/Playwright compiled-browser staging gate (8/8)

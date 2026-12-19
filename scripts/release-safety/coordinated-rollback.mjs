@@ -59,8 +59,10 @@ async function observeApi() {
   if (processes.length !== 1) throw new Error('Production API identity is not unique');
   const app = processes[0];
   const [health, capabilities] = await Promise.all([
-    fetch('http://127.0.0.1:5000/api/health', { signal: AbortSignal.timeout(10000) }).then(r => r.json()),
-    fetch('http://127.0.0.1:5000/api/bookings/checkout-capabilities', { signal: AbortSignal.timeout(10000) }).then(r => r.json())
+    fetch('http://127.0.0.1:5000/api/health', { headers: { connection: 'close' },
+      signal: AbortSignal.timeout(10000) }).then(r => r.json()),
+    fetch('http://127.0.0.1:5000/api/bookings/checkout-capabilities', { headers: { connection: 'close' },
+      signal: AbortSignal.timeout(10000) }).then(r => r.json())
   ]);
   if (health.status !== 'OK' || health.database !== 'connected' ||
       health.applicationRelease !== capabilities.applicationRelease ||
@@ -206,13 +208,24 @@ export function assertReversePlan(plan, config) {
 }
 
 function verifiedProbe(app, role, release) {
+  const pid = app?.pid;
+  let observed;
+  try {
+    if (Number.isSafeInteger(pid) && pid > 0) {
+      observed = Object.fromEntries(fs.readFileSync(`/proc/${pid}/environ`, 'utf8')
+        .split('\0').filter(Boolean).map(entry => [
+          entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)
+        ]));
+    }
+  } catch { return false; }
   if (!app || app.pm2_env?.status !== 'online' ||
       app.pm2_env?.pm_exec_path !== path.join(fs.realpathSync(release.root), 'server/server.js') ||
       app.pm2_env?.pm_cwd !== path.join(fs.realpathSync(release.root), 'server') ||
       app.pm2_env?.APP_RELEASE !== release.sha || Number(app.pm2_env?.PORT) !== (role === 'candidate' ? 5001 : 5002) ||
       !Number.isSafeInteger(app.pm2_env?.pm_id) || !Number.isSafeInteger(app.pid) || app.pid <= 0 ||
       fs.realpathSync(`/proc/${app.pid}/cwd`) !== app.pm2_env.pm_cwd ||
-      !fs.readFileSync(`/proc/${app.pid}/cmdline`, 'utf8').split('\0').includes(app.pm2_env.pm_exec_path)) return false;
+      observed?.pm_exec_path !== app.pm2_env.pm_exec_path ||
+      Number(observed?.pm_id) !== app.pm2_env.pm_id || observed?.name !== app.name) return false;
   return true;
 }
 

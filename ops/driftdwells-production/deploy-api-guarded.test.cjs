@@ -156,6 +156,7 @@ test('production starts use protected release configuration rather than probe ov
     assert.equal(env.ARRIVAL_EMAIL_V2, '1');
     assert.equal(env.OPS_VERIFY_TOKEN, undefined);
     assert.equal(env.REBOOK_ENABLED, 'false');
+    assert.equal(env.NODE_ENV, 'production');
     for (const flag of DISABLED_API_FLAGS) assert.equal(env[flag], '0');
     assert.throws(() => productionStartEnvironment({ ...item, fileEnv: { ...item.fileEnv, ARRIVAL_EMAIL_V2: '0' } }, role, {}), /ARRIVAL_EMAIL_V2/);
   }
@@ -664,6 +665,7 @@ test('HTTP gates are GET-only, validate DB health and require existing Ops auth'
   const seen = [];
   global.fetch = async (url, options) => {
     assert.equal(options.method, undefined);
+    assert.equal(options.headers.connection, 'close');
     seen.push(url);
     let body = { success: true };
     if (url.includes('/api/health')) body = { status: 'OK', database: 'connected' };
