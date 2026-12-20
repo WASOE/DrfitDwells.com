@@ -1210,12 +1210,17 @@ async function tryConditionalTakeover({
   acquisitionAttemptId = null
 }) {
   if (!isReclaimableLane(existing, now)) return null;
+  const { protectedLeaseOwnsResource } = require('./checkout/checkoutResourceLeaseService');
+  if (await protectedLeaseOwnsResource(existing.checkoutSessionId, {
+    'resourceLease.facilityHoldIds': String(existing._id)
+  })) return null;
 
   const filter = {
     _id: existing._id,
     facilityCode: facility.facilityCode,
     slotStart: start,
     capacityLane: existing.capacityLane,
+    checkoutSessionId: existing.checkoutSessionId,
     $or: [
       { status: { $in: ['cancelled', 'expired'] } },
       { status: 'hold', holdExpiresAt: { $lte: now } }
@@ -1922,11 +1927,20 @@ async function releaseFacilityHolds(checkoutSessionId, options = {}, deps = {}) 
 async function expireFacilityHolds(deps = {}) {
   const FacilityReservation = getFacilityReservationModel(deps);
   const now = deps.now ? toInstant(deps.now) : new Date();
+  const filter = { status: 'hold', holdExpiresAt: { $lte: now } };
+  const holds = await FacilityReservation.find(filter).select('_id checkoutSessionId').lean();
+  const { protectedLeaseOwnsResource } = require('./checkout/checkoutResourceLeaseService');
+  const releasable = [];
+  for (const hold of holds) {
+    if (!await protectedLeaseOwnsResource(hold.checkoutSessionId, {
+      'resourceLease.facilityHoldIds': String(hold._id)
+    })) {
+      releasable.push({ _id: hold._id, checkoutSessionId: hold.checkoutSessionId });
+    }
+  }
+  if (!releasable.length) return { ok: true, matchedCount: 0, modifiedCount: 0 };
   const result = await FacilityReservation.updateMany(
-    {
-      status: 'hold',
-      holdExpiresAt: { $lte: now }
-    },
+    { ...filter, $or: releasable },
     { $set: { status: 'expired' } }
   );
   return {

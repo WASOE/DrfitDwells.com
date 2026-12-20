@@ -67,6 +67,7 @@ Confirm all of the following before any production action:
 | critical | `checkoutResourceAttempt_checkoutId_live_unique` | `{ checkoutId: 1 }` | `unique: true`, `partialFilterExpression: { isLive: true }` |
 | performance | `status_1_bundleValidUntil_1` | `{ status: 1, bundleValidUntil: 1 }` | none |
 | performance | `checkoutId_1_generation_-1` | `{ checkoutId: 1, generation: -1 }` | none |
+| critical | `checkoutResourceAttempt_commercialStay_live_unique` | `{ commercialStayKey: 1 }` | `unique: true`, `partialFilterExpression: { isLive: true, commercialStayKey: { $type: 'string', $gt: '' } }` |
 
 Collection may be **absent** in production today. Absence is creation-eligible for a **later reviewed** createIndex (which creates an empty collection). It is **not** gate readiness.
 
@@ -86,7 +87,7 @@ Collection may be **absent** in production today. Absence is creation-eligible f
 | performance | `facilityCode_1_slotStart_1_status_1` | `{ facilityCode: 1, slotStart: 1, status: 1 }` | none |
 | performance | `facilityReservation_acquisitionAttemptId_sparse` | `{ acquisitionAttemptId: 1 }` | `sparse: true` |
 
-Total required inventory across all three collections: **22** indexes.
+Total required inventory across all three collections: **23** indexes.
 
 `facilityCode_1`, `status_1`, and `checkoutSessionId_1` are non-unique FacilityReservation lookup/performance indexes from path-level `index: true`. They are required for schema parity and must not receive `unique`, `sparse`, partial, TTL, collation, or `hidden: true`.
 
@@ -261,6 +262,15 @@ db.checkoutresourceattempts.createIndex(
   { checkoutId: 1, generation: -1 },
   { name: 'checkoutId_1_generation_-1' }
 );
+
+db.checkoutresourceattempts.createIndex(
+  { commercialStayKey: 1 },
+  {
+    name: 'checkoutResourceAttempt_commercialStay_live_unique',
+    unique: true,
+    partialFilterExpression: { isLive: true, commercialStayKey: { $type: 'string', $gt: '' } }
+  }
+);
 ```
 
 ### 4.3 FacilityReservation
@@ -339,7 +349,7 @@ db.facilityreservations.createIndex(
 After an **authorized** create completes successfully:
 
 1. Recount `accommodationcheckoutleases`, `checkoutresourceattempts`, and `facilityreservations` — every count must equal the pre-create count (§4.0).
-2. `getIndexes()` / `listIndexes` on each collection — confirm exact names, key order/direction, and options for all **22** indexes.
+2. `getIndexes()` / `listIndexes` on each collection — confirm exact names, key order/direction, and options for all **23** indexes.
 3. Re-run the read-only preflight (§3) — expect overall `MATCH`, `ready: true`, exit `0`.
 4. Confirm duplicate probes still report `0` blocking groups.
 5. Confirm **public gate still disabled**: `CHECKOUT_RESOURCE_LEASE_ENABLED` unset/`0` on every PM2 process.

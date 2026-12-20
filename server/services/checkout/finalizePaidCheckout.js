@@ -250,7 +250,7 @@ async function proveFullVoucherAuthorityForLeasePaid(session, resourceLease, dep
   }
 }
 
-function assertStripeLeasePaymentIdentity(session, resourceLease) {
+function assertStripeLeasePaymentIdentity(session, resourceLease, stripePaymentVerified) {
   const checkoutId = String(session.checkoutId);
   const canonicalPi =
     session.canonicalPaymentIntentId != null
@@ -260,7 +260,7 @@ function assertStripeLeasePaymentIdentity(session, resourceLease) {
     resourceLease.paymentIntentId != null
       ? String(resourceLease.paymentIntentId).trim()
       : '';
-  if (String(session.paymentStatus || '') !== 'paid') {
+  if (!stripePaymentVerified && String(session.paymentStatus || '') !== 'paid') {
     throw createLeaseFinalizeNeedsReviewError(
       'LEASE_FINALIZE_NEEDS_REVIEW',
       'Stripe lease finalization requires paymentStatus paid',
@@ -281,7 +281,7 @@ function assertStripeLeasePaymentIdentity(session, resourceLease) {
  * Mark exact resource lease paid via markExactResourceLeasePaidForFinalize.
  * Verifies generation/attempt/quote/accommodation identity before and after.
  */
-async function ensureResourceLeasePaidForFinalize(session, { paymentMode, deps = {} } = {}) {
+async function ensureResourceLeasePaidForFinalize(session, { paymentMode, stripePaymentVerified, deps = {} } = {}) {
   const leaseService = require('./checkoutResourceLeaseService');
   const Model = deps.CheckoutSession || CheckoutSession;
   const checkoutId = String(session.checkoutId);
@@ -370,10 +370,15 @@ async function ensureResourceLeasePaidForFinalize(session, { paymentMode, deps =
   }
 
   let authorityMeta;
-  if (paymentMode === 'full_voucher') {
+  if (paymentMode !== 'stripe' && rl.commercialStayProtected && status === 'active') {
+    await leaseService.verifyActiveResourceLeaseForPayment({ session: live, requireMinRemainingMs: 0 }, deps);
+  }
+  if (paymentMode === 'zero_due') {
+    authorityMeta = { paymentAuthorityType: 'zero_due' };
+  } else if (paymentMode === 'full_voucher') {
     authorityMeta = await proveFullVoucherAuthorityForLeasePaid(live, rl, deps);
   } else {
-    authorityMeta = assertStripeLeasePaymentIdentity(live, rl);
+    authorityMeta = assertStripeLeasePaymentIdentity(live, rl, stripePaymentVerified);
   }
 
   const markArgs = {
@@ -383,13 +388,14 @@ async function ensureResourceLeasePaidForFinalize(session, { paymentMode, deps =
     expectedQuoteSnapshotHash: expectedQuoteHash,
     expectedAccommodationLeaseId: accommodationLeaseId,
     expectedBookingId: live.bookingId,
-    paymentMode: paymentMode === 'full_voucher' ? 'full_voucher' : 'stripe'
+    paymentMode
   };
   if (paymentMode === 'full_voucher') {
     markArgs.expectedVoucherRedemptionId = authorityMeta.voucherRedemptionId;
     markArgs.expectedVoucherOperationId = authorityMeta.voucherOperationId;
-  } else {
+  } else if (paymentMode === 'stripe') {
     markArgs.expectedPaymentIntentId = authorityMeta.canonicalPaymentIntentId;
+    markArgs.stripePaymentVerified = stripePaymentVerified;
   }
 
   try {
@@ -1401,6 +1407,13 @@ async function finalizePaidCheckout({
 
   // Extra Stripe/lease PI identity for lease-aware path before lock/mutation.
   const leaseAware = isLeaseAwareFinalizeSession(session);
+  if (!leaseAware && !piIdInput &&
+      require('./checkoutResourceLeaseService').isCheckoutResourceLeaseGateEnabled(deps)) {
+    throw new CheckoutSessionError(
+      'CHECKOUT_RESOURCE_LEASE_REQUIRED',
+      'Prepare accommodation inventory before finalizing a no-payment checkout'
+    );
+  }
   if (leaseAware && (needsStripePayment(session) || piIdInput)) {
     const leasePi =
       session.resourceLease?.paymentIntentId != null
@@ -1428,6 +1441,12 @@ async function finalizePaidCheckout({
   });
   const bookingPayload = buildTrustedPayloadFromSession(session, finalizeContext);
 
+  const { isZeroDueResourceLease } = require('./accommodationCheckoutHoldService');
+  const paymentAuthorityType = leaseAware
+    ? needsStripePayment(session) || piIdInput
+      ? 'stripe'
+      : isZeroDueResourceLease(session) ? 'zero_due' : 'full_voucher'
+    : null;
   const finalizeWorkDependencies = {
     ...deps,
     recordPaidBookingResolutionIssue:
@@ -1436,11 +1455,7 @@ async function finalizePaidCheckout({
     openManualReviewItem: deps.openManualReviewItem || (async () => null),
     stripe,
     leaseAwareFinalize: leaseAware,
-    paymentAuthorityType: leaseAware
-      ? needsStripePayment(session) || piIdInput
-        ? 'stripe'
-        : 'full_voucher'
-      : null,
+    paymentAuthorityType,
     afterLeasePaid: deps.afterLeasePaid,
     afterAccommodationPromote: deps.afterAccommodationPromote,
     afterBookingSave: deps.afterBookingSave,
@@ -1464,10 +1479,9 @@ async function finalizePaidCheckout({
     finalizeWork: async (workInput) => {
       let workSession = workInput.session;
       if (leaseAware) {
-        const paymentMode =
-          needsStripePayment(session) || piIdInput ? 'stripe' : 'full_voucher';
         const paid = await ensureResourceLeasePaidForFinalize(workSession, {
-          paymentMode,
+          paymentMode: paymentAuthorityType,
+          stripePaymentVerified,
           deps: finalizeWorkDependencies
         });
         workSession = paid.session;

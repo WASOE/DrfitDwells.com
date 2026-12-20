@@ -829,6 +829,7 @@ describe('B8F3 gate-off legacy parity (1–3, 40)', () => {
 describe('B8F3 gate-on happy paths (4–8, 17–19)', () => {
   it('full to split uses the lease-protected version and preserves PI supersession', async () => {
     const previous = process.env.SPLIT_PAYMENT_ENABLED;
+    const splitYear = new Date().getUTCFullYear() + 1;
     process.env.SPLIT_PAYMENT_ENABLED = 'true';
     try {
       const term = validateAndNormalizePaymentTermTemplate({
@@ -848,7 +849,7 @@ describe('B8F3 gate-on happy paths (4–8, 17–19)', () => {
       await RatePlan.create({
         code: 'b8f3-winter', internalName: 'B8F3 winter', version: 1,
         status: 'active', type: 'seasonal_stay', currency: 'EUR',
-        arrivalWindowStart: '2026-12-01', arrivalWindowEnd: '2026-12-31',
+        arrivalWindowStart: `${splitYear}-12-01`, arrivalWindowEnd: `${splitYear}-12-31`,
         minNights: 2, inventoryMode: 'shared', requiresFullPayment: true,
         cancellationPolicyCode: 'normal-stay-standard', cancellationPolicyVersion: 1,
         paymentTermCode: 'b8f3-split-40', paymentTermVersion: 1,
@@ -861,7 +862,7 @@ describe('B8F3 gate-on happy paths (4–8, 17–19)', () => {
 
       const stripe = createFakeStripe();
       const input = cabinTypeInput({
-        checkIn: '2026-12-10', checkOut: '2026-12-12',
+        checkIn: `${splitYear}-12-10`, checkOut: `${splitYear}-12-12`,
         guestInfo: { firstName: 'Test', lastName: 'Guest',
           email: 'b8f3@example.com', phone: '+359888000111' },
         legalAcceptance: {
@@ -874,8 +875,8 @@ describe('B8F3 gate-on happy paths (4–8, 17–19)', () => {
         }
       });
       const quote = cabinTypeQuote({
-        checkInDate: new Date('2026-12-10T12:00:00Z'),
-        checkOutDate: new Date('2026-12-12T12:00:00Z'),
+        checkInDate: new Date(`${splitYear}-12-10T12:00:00Z`),
+        checkOutDate: new Date(`${splitYear}-12-12T12:00:00Z`),
         ratePlan: { code: 'b8f3-winter', version: 1, type: 'seasonal_stay', currency: 'EUR' }
       });
       const first = await ensureCanonicalPaymentIntent(gatedArgs({ stripe, input, quote }));

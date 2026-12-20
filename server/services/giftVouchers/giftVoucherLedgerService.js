@@ -2414,6 +2414,10 @@ async function expireVoucherRedemptionsV1({
 
   for (const item of stale) {
     try {
+      const { protectedLeaseOwnsResource } = require('../checkout/checkoutResourceLeaseService');
+      if (await protectedLeaseOwnsResource(item.checkoutId, {
+        'resourceLease.voucherRedemptionId': item._id
+      })) continue;
       const voucher = await GiftVoucher.findById(item.giftVoucherId).lean();
       const op = findEmbeddedOperation(voucher, {
         operationId: item.operationId,

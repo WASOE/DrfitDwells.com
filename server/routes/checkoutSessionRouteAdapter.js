@@ -52,6 +52,7 @@ const CHECKOUT_SESSION_ERROR_HTTP = {
   [CHECKOUT_SESSION_ERROR_CODES.CANONICAL_PAYMENT_INTENT_MISMATCH]: 409,
   [CHECKOUT_SESSION_ERROR_CODES.STALE_CLIENT_SECRET]: 409,
   [CHECKOUT_SESSION_ERROR_CODES.CHECKOUT_SESSION_CONCURRENCY_CONFLICT]: 409,
+  RESOURCE_ATTEMPT_INDEX_MISSING: 503,
   [CHECKOUT_SESSION_ERROR_CODES.VOUCHER_PAYMENT_INTENT_ATTACH_FAILED]: 409,
   [CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_PERSIST_DISABLED]: 403,
   [CHECKOUT_SESSION_ERROR_CODES.FINALIZE_INTENT_INVALID]: 400,
@@ -573,6 +574,10 @@ async function handleCreatePaymentIntentV2(req, stripeClient) {
         checkoutId: String(failedCheckoutId)
       };
       if (!err.checkoutId) err.checkoutId = String(failedCheckoutId);
+    }
+    if (['CheckoutResourceBundleError', 'CheckoutResourceAttemptFenceError', 'CheckoutResourceLeaseError']
+      .includes(err?.name)) {
+      throw new CheckoutSessionError(err.code, err.message, err.details);
     }
     throw err;
   }

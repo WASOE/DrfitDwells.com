@@ -60,7 +60,8 @@ const FENCE_PASS_THROUGH_CODES = new Set([
   'RESOURCE_BUNDLE_INVALID_EXPIRY',
   'RESOURCE_BUNDLE_INVALID_INPUT',
   'RESOURCE_BUNDLE_COMPENSATION_INCOMPLETE',
-  'RESOURCE_BUNDLE_MARKER_CLEAR_INCOMPLETE'
+  'RESOURCE_BUNDLE_MARKER_CLEAR_INCOMPLETE',
+  'DUPLICATE_STAY_CONFLICT'
 ]);
 
 /** Typed voucher failures preserved by the voucher-aware orchestrator. */
@@ -1431,7 +1432,7 @@ async function handlePreClearFailure({
 /**
  * Prepare the complete checkout resource bundle for a public checkoutId.
  *
- * @param {{ checkoutId: string }} input
+ * @param {{ checkoutId: string, commercialStayKey?: string|null }} input
  * @param {object} [deps]
  */
 async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
@@ -1511,14 +1512,15 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     );
   }
 
-  // --- Acquire fence ---
+  // --- Acquire fence (carries commercialStayKey; enforces cross-checkout exclusivity) ---
   let fence;
   try {
     fence = await acquireFence(
       {
         checkoutId,
         quoteSnapshotHash: H0,
-        bundleValidUntil
+        bundleValidUntil,
+        commercialStayKey: input.commercialStayKey
       },
       { ...deps, now: clock() }
     );
@@ -1743,6 +1745,9 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     }
 
     if (typeof deps.beforeFenceRelease === 'function') {
+      // Attachment may have committed even if the caller loses its response.
+      // Keep the indexed row available for the retry to prove/promote.
+      fenceReleaseAttempted = Boolean(input.commercialStayKey);
       const outcomesPre = facilityAcquireResult?.outcomes || [];
       const holdsPre = facilityAcquireResult?.holds || [];
       const facilitiesPre = holdsPre.map((hold, idx) =>
@@ -1774,14 +1779,15 @@ async function prepareCheckoutResourceBundle(input = {}, deps = {}) {
     }
 
     fenceReleaseAttempted = true;
-    try {
-      await releaseFence(
-        { checkoutId, attemptId: fenceCtx.attemptId },
-        { ...deps, now: clock() }
-      );
-    } catch (releaseErr) {
-      // No success; leave resources; leave exact open fence retryable.
-      throw mapThrownError(releaseErr);
+    if (!input.commercialStayKey) {
+      try {
+        await releaseFence(
+          { checkoutId, attemptId: fenceCtx.attemptId },
+          { ...deps, now: clock() }
+        );
+      } catch (releaseErr) {
+        throw mapThrownError(releaseErr);
+      }
     }
 
     const outcomes = facilityAcquireResult?.outcomes || [];
@@ -1939,13 +1945,15 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
     );
   }
 
+  // --- Acquire fence (carries commercialStayKey; enforces cross-checkout exclusivity) ---
   let fence;
   try {
     fence = await acquireFence(
       {
         checkoutId,
         quoteSnapshotHash: H0,
-        bundleValidUntil
+        bundleValidUntil,
+        commercialStayKey: input.commercialStayKey
       },
       { ...deps, now: clock() }
     );
@@ -1975,6 +1983,10 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
       rawErr instanceof CheckoutResourceBundleError
         ? rawErr
         : mapVoucherThrownError(rawErr);
+
+    // B2: the commercial-stay coordination key lives on the fence document and is
+    // cleared automatically when the fence is released/failed/expired. No separate
+    // claim document is created here, so no separate release is required.
 
     if (fenceReleaseAttempted) {
       throw mapped;
@@ -2619,6 +2631,7 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
     voucherContract = assertVoucherSnapshotContract(session, finalSnap.snapshot);
 
     if (typeof deps.beforeFenceRelease === 'function') {
+      fenceReleaseAttempted = Boolean(input.commercialStayKey);
       const outcomesPre = facilityAcquireResult?.outcomes || [];
       const holdsPre = facilityAcquireResult?.holds || [];
       const facilitiesPre = holdsPre.map((hold, idx) =>
@@ -2661,13 +2674,15 @@ async function prepareCheckoutResourceBundleWithVoucher(input = {}, deps = {}) {
     }
 
     fenceReleaseAttempted = true;
-    try {
-      await releaseFence(
-        { checkoutId, attemptId: fenceCtx.attemptId },
-        { ...deps, now: clock() }
-      );
-    } catch (releaseErr) {
-      throw mapThrownError(releaseErr);
+    if (!input.commercialStayKey) {
+      try {
+        await releaseFence(
+          { checkoutId, attemptId: fenceCtx.attemptId },
+          { ...deps, now: clock() }
+        );
+      } catch (releaseErr) {
+        throw mapThrownError(releaseErr);
+      }
     }
 
     const outcomes = facilityAcquireResult?.outcomes || [];

@@ -7,9 +7,11 @@
  * UnitNightClaim / CabinNightClaim and FacilityReservation lane uniqueness.
  */
 const crypto = require('crypto');
+const { isDeepStrictEqual } = require('node:util');
 const CheckoutResourceAttempt = require('../../models/CheckoutResourceAttempt');
 const {
-  AUTHORITATIVE_LIVE_INDEX_SPEC
+  AUTHORITATIVE_LIVE_INDEX_SPEC,
+  COMMERCIAL_STAY_LIVE_INDEX_SPEC
 } = require('../../models/CheckoutResourceAttempt');
 
 const DEFAULT_RESOURCE_BUNDLE_TTL_MS = 30 * 60 * 1000;
@@ -140,8 +142,15 @@ function partialFilterMatches(actual, expected) {
  * Does not create or sync production indexes.
  */
 async function assertCheckoutResourceAttemptAuthoritativeIndex(deps = {}) {
+  return assertLiveIndex(AUTHORITATIVE_LIVE_INDEX_SPEC, deps);
+}
+
+async function assertCommercialStayLiveIndex(deps = {}) {
+  return assertLiveIndex(COMMERCIAL_STAY_LIVE_INDEX_SPEC, deps);
+}
+
+async function assertLiveIndex(spec, deps) {
   const Model = getModel(deps);
-  const spec = AUTHORITATIVE_LIVE_INDEX_SPEC;
   let indexes;
   try {
     indexes = await Model.collection.indexes();
@@ -158,10 +167,10 @@ async function assertCheckoutResourceAttemptAuthoritativeIndex(deps = {}) {
       idx &&
       idx.unique === true &&
       indexKeysMatch(idx.key, spec.keys) &&
-      partialFilterMatches(
-        idx.partialFilterExpression,
-        spec.options.partialFilterExpression
-      )
+      (spec === COMMERCIAL_STAY_LIVE_INDEX_SPEC
+        ? idx.name === spec.options.name && !idx.collation &&
+          isDeepStrictEqual(idx.partialFilterExpression, spec.options.partialFilterExpression)
+        : partialFilterMatches(idx.partialFilterExpression, spec.options.partialFilterExpression))
   );
 
   if (!match) {
@@ -204,11 +213,12 @@ async function nextGeneration(checkoutId, deps = {}) {
 
 async function deactivateExpiredLive(live, now, deps = {}) {
   if (!live || !live.isLive) return null;
+  if (live.status !== 'open') return live;
   if (live.bundleValidUntil && new Date(live.bundleValidUntil).getTime() > now.getTime()) {
     return live;
   }
   const Model = getModel(deps);
-  await Model.updateOne(
+  const result = await Model.updateOne(
     {
       checkoutId: live.checkoutId,
       attemptId: live.attemptId,
@@ -223,7 +233,48 @@ async function deactivateExpiredLive(live, now, deps = {}) {
       }
     }
   );
-  return null;
+  return result.modifiedCount ? null : findLiveFence(live.checkoutId, deps);
+}
+
+function attemptLeaseIdentity(checkoutId, lease) {
+  return {
+    checkoutId,
+    attemptId: lease.attemptId,
+    generation: lease.generation,
+    quoteSnapshotHash: lease.quoteSnapshotHash,
+    bundleValidUntil: lease.validUntil
+  };
+}
+
+// The open row is already indexed. Promotion changes its role, never its
+// identity or index membership. It is safe to repeat after a lost response.
+async function proveCommercialStayLease({ checkoutId, resourceLease, commercialStayKey }, deps = {}) {
+  await assertCheckoutResourceAttemptAuthoritativeIndex(deps);
+  await assertCommercialStayLiveIndex(deps);
+  const Model = getModel(deps);
+  const identity = {
+    ...attemptLeaseIdentity(checkoutId, resourceLease),
+    commercialStayKey,
+    isLive: true
+  };
+  const existing = await Model.exists({ ...identity, status: 'leased' });
+  if (existing) return;
+  const result = await Model.updateOne(
+    { ...identity, status: 'open', bundleValidUntil: { $eq: resourceLease.validUntil, $gt: getNow(deps) } },
+    { $set: { status: 'leased' } }
+  );
+  if (result.modifiedCount || await Model.exists({ ...identity, status: 'leased' })) return;
+  throw new CheckoutResourceAttemptFenceError(
+    FENCE_ERROR_CODES.RESOURCE_BUNDLE_FENCE_LOST,
+    'The exact resource lease does not own the indexed commercial stay'
+  );
+}
+
+async function releaseCommercialStayLease(checkoutId, lease, deps = {}) {
+  return getModel(deps).updateOne(
+    { ...attemptLeaseIdentity(checkoutId, lease), isLive: true, status: { $in: ['open', 'leased'] } },
+    { $set: { status: 'released', isLive: false, releasedAt: getNow(deps) } }
+  );
 }
 
 /**
@@ -237,6 +288,25 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
   const now = getNow(deps);
   const bundleValidUntil = resolveBundleValidUntil(input, now);
   const Model = getModel(deps);
+
+  // B2 — the authoritative fence carries the commercial-stay coordination key.
+  // The partial unique index `checkoutResourceAttempt_commercialStay_live_unique`
+  // actively enforces cross-checkout exclusivity while this fence is live: a
+  // concurrent checkout for the same guest/stay/entity (different checkoutId,
+  // same commercialStayKey) is rejected at create with E11000.
+  const commercialStayKey =
+    input.commercialStayKey != null && String(input.commercialStayKey).trim() !== ''
+      ? String(input.commercialStayKey).trim()
+      : null;
+
+  if (commercialStayKey) {
+    await assertCommercialStayLiveIndex(deps);
+    // Nothing chargeable can exist under an open preparation fence.
+    await Model.updateOne(
+      { commercialStayKey, status: 'open', isLive: true, bundleValidUntil: { $lte: now } },
+      { $set: { status: 'expired', isLive: false } }
+    );
+  }
 
   let live = await findLiveFence(checkoutId, deps);
   if (live) {
@@ -266,6 +336,7 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
       generation,
       status: 'open',
       isLive: true,
+      commercialStayKey,
       startedAt: now,
       bundleValidUntil,
       releasedAt: null,
@@ -279,6 +350,7 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
       generation: doc.generation,
       status: doc.status,
       isLive: doc.isLive,
+      commercialStayKey: doc.commercialStayKey || null,
       startedAt: doc.startedAt,
       bundleValidUntil: doc.bundleValidUntil,
       failureCode: doc.failureCode || null
@@ -291,8 +363,24 @@ async function acquireCheckoutResourceAttemptFence(input = {}, deps = {}) {
         { cause: err?.message || String(err) }
       );
     }
+    // A duplicate may be a same-checkout live fence OR a cross-checkout
+    // commercial-stay collision. Distinguish for a correct 409.
+    const crossCheckout = commercialStayKey
+      ? await Model.findOne({
+          commercialStayKey,
+          isLive: true,
+          checkoutId: { $ne: checkoutId }
+        }).lean()
+      : null;
+    if (crossCheckout || err.keyPattern?.commercialStayKey) {
+      throw new CheckoutResourceAttemptFenceError(
+        'DUPLICATE_STAY_CONFLICT',
+        'A live payment session already exists for this commercial stay',
+        { checkoutId }
+      );
+    }
     const winner = await findLiveFence(checkoutId, deps);
-    if (winner && new Date(winner.bundleValidUntil).getTime() > now.getTime()) {
+    if (winner) {
       throw new CheckoutResourceAttemptFenceError(
         FENCE_ERROR_CODES.RESOURCE_BUNDLE_IN_PROGRESS,
         'Another resource attempt won the live fence race',
@@ -575,6 +663,9 @@ async function ensureCheckoutResourceAttemptIndexesForTests(deps = {}) {
   await Model.collection.createIndex({ attemptId: 1 }, { unique: true });
   await Model.collection.createIndex({ checkoutId: 1, generation: 1 }, { unique: true });
   await Model.collection.createIndex(spec.keys, { ...spec.options });
+  await Model.collection.createIndex(COMMERCIAL_STAY_LIVE_INDEX_SPEC.keys, {
+    ...COMMERCIAL_STAY_LIVE_INDEX_SPEC.options
+  });
   await Model.collection.createIndex({ status: 1, bundleValidUntil: 1 });
   await Model.collection.createIndex({ checkoutId: 1, generation: -1 });
   return spec;
@@ -586,6 +677,9 @@ module.exports = {
   CheckoutResourceAttemptFenceError,
   AUTHORITATIVE_LIVE_INDEX_SPEC,
   assertCheckoutResourceAttemptAuthoritativeIndex,
+  assertCommercialStayLiveIndex,
+  proveCommercialStayLease,
+  releaseCommercialStayLease,
   acquireCheckoutResourceAttemptFence,
   assertCheckoutResourceAttemptFence,
   releaseCheckoutResourceAttemptFence,

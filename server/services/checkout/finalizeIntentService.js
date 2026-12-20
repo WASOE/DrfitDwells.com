@@ -534,20 +534,20 @@ async function ensureFinalizeIntentForPaymentPreparation({
   body,
   requestMeta,
   expectedSessionVersion = null,
-  stripe = null
+  stripe = null,
+  captureNoPaymentIntent = false
 } = {}) {
   const paymentRequired =
     session?.flowVersion === 'v2' &&
     Number(session?.stripeAmountCents || 0) > 0 &&
     !['voucher_only_reserved', 'payment_not_required'].includes(String(session?.status || ''));
-  if (!paymentRequired) {
+  const hasPayload = paymentRequestHasFinalizeIntentPayload(body);
+  if (!paymentRequired && !(captureNoPaymentIntent && hasPayload)) {
     return { session, reused: false, persisted: false, skipped: true };
   }
 
   // Payment preparation always requires this evidence; rollout flags may only
   // control the standalone persistence endpoint, never whether a PI is payable.
-  const hasPayload = paymentRequestHasFinalizeIntentPayload(body);
-
   if (sessionHasCompleteFinalizeIntent(session)) {
     if (hasPayload) {
       const candidate = buildValidatedFinalizeIntent({

@@ -93,8 +93,8 @@ const {
   resolveAlertsForBooking
 } = require('../services/checkout/checkoutFinalizeSideEffects');
 
-const STAY_IN = '2026-10-10';
-const STAY_OUT = '2026-10-12';
+const STAY_IN = '2099-10-10';
+const STAY_OUT = '2099-10-12';
 const AMOUNT_CENTS = 20000;
 const FAC_DAY = '2027-01-15';
 

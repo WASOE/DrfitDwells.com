@@ -13,6 +13,7 @@ const { CheckoutSessionError } = require('./checkoutSessionErrors');
 const {
   getActiveAccommodationCheckoutHold,
   releaseAccommodationCheckoutHold,
+  isZeroDueResourceLease,
   assertAccommodationCheckoutHoldActive
 } = require('./accommodationCheckoutHoldService');
 const facilityBookingService = require('../facilityBookingService');
@@ -20,6 +21,15 @@ const giftVoucherLedgerService = require('../giftVouchers/giftVoucherLedgerServi
 const GiftVoucherRedemption = require('../../models/GiftVoucherRedemption');
 const GiftVoucher = require('../../models/GiftVoucher');
 const FacilityReservation = require('../../models/FacilityReservation');
+const { hashQuoteSnapshot } = require('./checkoutSessionSnapshot');
+const {
+  proveCommercialStayLease,
+  releaseCommercialStayLease
+} = require('./checkoutResourceAttemptFenceService');
+const {
+  commercialStayIdentityFromSession,
+  assertNoCommercialStayConflict
+} = require('./commercialStayGuardService');
 
 const DEFAULT_RESOURCE_LEASE_MINIMUM_REMAINING_MS = 60_000;
 
@@ -121,6 +131,17 @@ function sessionHasSnapshotProtectedLease(session) {
   return isSnapshotProtectedLeaseStatus(leaseStatusOf(session));
 }
 
+// Wall-clock expiry cannot take a resource away from a checkout that can
+// still pay. For attached resources, exact lease reconciliation owns release.
+async function protectedLeaseOwnsResource(checkoutId, resourceIdentity, mongoSession = null) {
+  if (!checkoutId) return false;
+  return Boolean(await CheckoutSession.exists({
+    checkoutId,
+    ...resourceIdentity,
+    'resourceLease.status': { $in: SNAPSHOT_PROTECTED_LEASE_STATUSES }
+  }).session(mongoSession));
+}
+
 /**
  * Mongo predicate fragment: snapshot commercial identity must not change
  * while a protected lease exists. Expiry alone does NOT unlock the snapshot.
@@ -217,6 +238,7 @@ function buildResourceLeaseDocumentFromBundle(bundle, now) {
     voucherRedemptionId: voucher ? nullSafeId(voucher.redemptionId) : null,
     voucherOperationId: voucher ? nullSafeId(voucher.operationId) : null,
     paymentIntentId: null,
+    commercialStayProtected: Boolean(bundle.commercialStayKey),
     cancellationStatus: null,
     cancellationAttemptedAt: null,
     releasedAt: null,
@@ -299,12 +321,16 @@ async function attachResourceLeaseFromBundle(
     },
     $and: [snapshotWriteAllowedWithoutProtectedLeasePredicate()]
   };
+  if (leaseDoc.voucherRedemptionId) {
+    filter.voucherRedemptionId = { $in: [null, leaseDoc.voucherRedemptionId] };
+  }
 
   const updated = await Model.findOneAndUpdate(
     filter,
     {
       $set: {
         resourceLease: leaseDoc,
+        ...(leaseDoc.voucherRedemptionId ? { voucherRedemptionId: leaseDoc.voucherRedemptionId } : {}),
         updatedAt: now
       },
       $inc: { sessionVersion: 1 }
@@ -328,7 +354,7 @@ async function attachResourceLeaseFromBundle(
   };
 }
 
-async function assertFacilityHoldsMatchLease(lease, checkoutId, deps, now) {
+async function assertFacilityHoldsMatchLease(lease, checkoutId, deps) {
   const holdIds = Array.isArray(lease.facilityHoldIds) ? lease.facilityHoldIds.map(String) : [];
   if (holdIds.length === 0) return { ok: true, holds: [] };
 
@@ -350,7 +376,7 @@ async function assertFacilityHoldsMatchLease(lease, checkoutId, deps, now) {
 
   for (const hold of holds) {
     const exp = hold.holdExpiresAt || hold.expiresAt;
-    if (exp && new Date(exp).getTime() <= now.getTime()) {
+    if (hold.status === 'hold' && !(new Date(exp).getTime() >= new Date(lease.validUntil).getTime())) {
       throw new CheckoutResourceLeaseError(
         RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_EXPIRED,
         'Facility hold backing the resource lease has expired',
@@ -400,7 +426,7 @@ async function assertVoucherMatchesLease(lease, checkoutId, deps, now) {
       { status: redemption.status }
     );
   }
-  if (redemption.expiresAt && new Date(redemption.expiresAt).getTime() < new Date(lease.validUntil).getTime()) {
+  if (!(new Date(redemption.expiresAt).getTime() >= new Date(lease.validUntil).getTime())) {
     throw new CheckoutResourceLeaseError(
       RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_EXPIRED,
       'Voucher reservation expires before lease validUntil'
@@ -503,6 +529,12 @@ async function verifyActiveResourceLeaseForPayment(
       'Active accommodation hold backing the resource lease is missing'
     );
   }
+  if (!(new Date(activeHold.expiresAt).getTime() >= validUntil.getTime())) {
+    throw new CheckoutResourceLeaseError(
+      RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_EXPIRED,
+      'Accommodation hold expires before the durable lease'
+    );
+  }
   if (
     lease.accommodation?.leaseId &&
     String(activeHold.leaseId) !== String(lease.accommodation.leaseId)
@@ -534,18 +566,137 @@ async function verifyActiveResourceLeaseForPayment(
     );
   }
 
-  await assertFacilityHoldsMatchLease(lease, session.checkoutId, deps, now);
+  await assertFacilityHoldsMatchLease(lease, session.checkoutId, deps);
   await assertVoucherMatchesLease(lease, session.checkoutId, deps, now);
 
+  if (lease.commercialStayProtected || deps.commercialStayRequired) {
+    const snapshot = session.quoteSnapshot;
+    if (!snapshot || hashQuoteSnapshot(snapshot) !== session.quoteSnapshotHash ||
+        (snapshot.facilitySelections?.length || 0) !== (lease.facilityHoldIds?.length || 0) ||
+        Boolean(Number(snapshot.voucherAppliedCents) > 0) !== Boolean(lease.voucherRedemptionId)) {
+      throw new CheckoutResourceLeaseError(
+        RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_MISMATCH,
+        'Durable lease resources do not match the persisted quote'
+      );
+    }
+    const identity = commercialStayIdentityFromSession(session);
+    await assertNoCommercialStayConflict({
+      ...identity,
+      checkoutId: session.checkoutId,
+      includePaymentPrep: true
+    });
+    await proveCommercialStayLease(
+      { ...identity, checkoutId: session.checkoutId, resourceLease: lease },
+      { ...deps, now: clock() }
+    );
+  }
+
+  const remainingAfterVerification = validUntil.getTime() - clock().getTime();
+  if (remainingAfterVerification <= 0 || remainingAfterVerification < Number(requireMinRemainingMs)) {
+    throw new CheckoutResourceLeaseError(
+      RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_EXPIRED,
+      'Resource lease lifetime fell below the required minimum during verification'
+    );
+  }
   return {
     ok: true,
-    remainingMs,
+    remainingMs: remainingAfterVerification,
     validUntil,
     generation: Number(lease.generation),
     attemptId: String(lease.attemptId),
     quoteSnapshotHash: String(lease.quoteSnapshotHash),
     resourceLease: lease
   };
+}
+
+function exactActivePaymentLease(session) {
+  return {
+    checkoutId: session.checkoutId,
+    quoteSnapshotHash: session.quoteSnapshotHash,
+    'resourceLease.status': 'active',
+    'resourceLease.generation': session.resourceLease.generation,
+    'resourceLease.attemptId': session.resourceLease.attemptId,
+    'resourceLease.quoteSnapshotHash': session.quoteSnapshotHash
+  };
+}
+
+// Persist the in-flight call before Stripe. A lost response must not be
+// interpreted as "no PI" by either checkout preparation or expiry.
+async function beginResourceLeasePaymentCreate(session, createKey, deps = {}) {
+  const Model = deps.CheckoutSession || CheckoutSession;
+  const now = resolveClock(deps)();
+  const updated = await Model.findOneAndUpdate(
+    {
+      ...exactActivePaymentLease(session),
+      sessionVersion: session.sessionVersion,
+      canonicalPaymentIntentId: null,
+      'resourceLease.paymentIntentId': null,
+      'resourceLease.paymentCreateKey': null,
+      'resourceLease.validUntil': { $gte: new Date(now.getTime() + DEFAULT_RESOURCE_LEASE_MINIMUM_REMAINING_MS) },
+      paymentStatus: 'unpaid',
+      finalizeStatus: 'open'
+    },
+    { $set: { 'resourceLease.paymentCreateKey': createKey }, $inc: { sessionVersion: 1 } },
+    { new: true }
+  );
+  if (!updated) {
+    throw new CheckoutResourceLeaseError(
+      RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_MISMATCH,
+      'Resource lease or payment identity changed before PaymentIntent creation'
+    );
+  }
+  return updated;
+}
+
+async function recordUnresolvedResourceLeasePayment(session, paymentIntentId, deps = {}) {
+  const Model = deps.CheckoutSession || CheckoutSession;
+  await Model.updateOne(
+    {
+      ...exactActivePaymentLease(session),
+      $or: [
+        { 'resourceLease.paymentCreateKey': session.resourceLease.paymentCreateKey },
+        ...(paymentIntentId ? [{
+          canonicalPaymentIntentId: paymentIntentId,
+          'resourceLease.paymentIntentId': paymentIntentId
+        }] : [])
+      ]
+    },
+    {
+      $set: {
+        'resourceLease.status': 'needs_review',
+        'resourceLease.failureCode': RESOURCE_LEASE_ERROR_CODES.PAYMENT_INTENT_OUTCOME_AMBIGUOUS,
+        'resourceLease.unresolvedPaymentIntentId': paymentIntentId || null
+      },
+      $inc: { sessionVersion: 1 }
+    }
+  );
+}
+
+async function clearCanceledResourceLeasePayment(session, paymentIntentId, deps = {}) {
+  const Model = deps.CheckoutSession || CheckoutSession;
+  const updated = await Model.findOneAndUpdate(
+    {
+      ...exactActivePaymentLease(session),
+      sessionVersion: session.sessionVersion,
+      canonicalPaymentIntentId: paymentIntentId,
+      'resourceLease.paymentIntentId': paymentIntentId,
+      paymentStatus: 'unpaid',
+      finalizeStatus: 'open'
+    },
+    {
+      $set: { canonicalPaymentIntentId: null, 'resourceLease.paymentIntentId': null, status: 'payment_required' },
+      $addToSet: { supersededPaymentIntentIds: paymentIntentId },
+      $inc: { sessionVersion: 1, paymentIntentGeneration: 1 }
+    },
+    { new: true }
+  );
+  if (!updated) {
+    throw new CheckoutResourceLeaseError(
+      RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_MISMATCH,
+      'Resource lease or canonical PaymentIntent changed during cancellation'
+    );
+  }
+  return updated;
 }
 
 async function markResourceLeaseStatus(
@@ -626,6 +777,7 @@ function sessionMatchesExactPaidFinalizeIdentity(session, expected) {
     if (!pi) return false;
     if (String(rl.paymentIntentId || '') !== pi) return false;
     if (String(session.canonicalPaymentIntentId || '') !== pi) return false;
+    if (expected.stripePaymentVerified && session.paymentStatus !== 'paid') return false;
   } else if (expected.paymentMode === 'full_voucher') {
     if (
       String(rl.voucherRedemptionId || '') !==
@@ -639,7 +791,7 @@ function sessionMatchesExactPaidFinalizeIdentity(session, expected) {
     ) {
       return false;
     }
-  } else {
+  } else if (expected.paymentMode !== 'zero_due' || !isZeroDueResourceLease(session)) {
     return false;
   }
   return true;
@@ -660,7 +812,8 @@ async function markExactResourceLeasePaidForFinalize(
     paymentMode,
     expectedPaymentIntentId = null,
     expectedVoucherRedemptionId = null,
-    expectedVoucherOperationId = null
+    expectedVoucherOperationId = null,
+    stripePaymentVerified = false
   },
   deps = {}
 ) {
@@ -690,10 +843,10 @@ async function markExactResourceLeasePaidForFinalize(
       'markExactResourceLeasePaidForFinalize requires exact checkout/booking/lease identity'
     );
   }
-  if (mode !== 'stripe' && mode !== 'full_voucher') {
+  if (!['stripe', 'full_voucher', 'zero_due'].includes(mode)) {
     throw new CheckoutResourceLeaseError(
       RESOURCE_LEASE_ERROR_CODES.RESOURCE_LEASE_INTEGRITY,
-      'paymentMode must be stripe or full_voucher',
+      'Invalid resource lease payment authority',
       { paymentMode: mode }
     );
   }
@@ -715,7 +868,8 @@ async function markExactResourceLeasePaidForFinalize(
     paymentMode: mode,
     expectedPaymentIntentId,
     expectedVoucherRedemptionId,
-    expectedVoucherOperationId
+    expectedVoucherOperationId,
+    stripePaymentVerified
   };
 
   // Pure replay: already paid with exact identity — return without mutation.
@@ -766,7 +920,7 @@ async function markExactResourceLeasePaidForFinalize(
     }
     filter['resourceLease.paymentIntentId'] = pi;
     filter.canonicalPaymentIntentId = pi;
-  } else {
+  } else if (mode === 'full_voucher') {
     const redemptionId = expectedVoucherRedemptionId;
     const operationId = String(expectedVoucherOperationId || '').trim();
     if (redemptionId == null || String(redemptionId).trim() === '' || !operationId) {
@@ -784,6 +938,16 @@ async function markExactResourceLeasePaidForFinalize(
     }
     filter['resourceLease.voucherRedemptionId'] = { $in: redemptionVariants };
     filter['resourceLease.voucherOperationId'] = operationId;
+  } else {
+    if (!existing || !isZeroDueResourceLease(existing)) {
+      throw new CheckoutResourceLeaseError(
+        RESOURCE_LEASE_ERROR_CODES.CHECKOUT_RESOURCE_LEASE_MISMATCH,
+        'Persisted quote does not authorize zero-due finalization'
+      );
+    }
+    filter.sessionVersion = existing.sessionVersion;
+    filter['resourceLease.status'] = 'active';
+    filter['resourceLease.validUntil'] = { $gt: now };
   }
 
   const updated = await Model.findOneAndUpdate(
@@ -791,7 +955,8 @@ async function markExactResourceLeasePaidForFinalize(
     {
       $set: {
         'resourceLease.status': 'paid',
-        'resourceLease.updatedAt': now
+        'resourceLease.updatedAt': now,
+        ...(mode === 'stripe' && stripePaymentVerified ? { paymentStatus: 'paid' } : {})
       },
       $inc: { sessionVersion: 1 }
     },
@@ -840,7 +1005,8 @@ async function bindPaymentIntentToResourceLease(
     paymentIntentId,
     expectedSessionVersion,
     expectedQuoteSnapshotHash,
-    expectedAttemptId = null
+    expectedAttemptId = null,
+    expectedPaymentCreateKey = null
   },
   deps = {}
 ) {
@@ -911,6 +1077,7 @@ async function bindPaymentIntentToResourceLease(
   if (expectedAttemptId) {
     filter['resourceLease.attemptId'] = String(expectedAttemptId);
   }
+  filter['resourceLease.paymentCreateKey'] = expectedPaymentCreateKey;
 
   const updated = await Model.findOneAndUpdate(
     filter,
@@ -920,6 +1087,7 @@ async function bindPaymentIntentToResourceLease(
         status: 'pi_active',
         paymentStatus: 'unpaid',
         'resourceLease.paymentIntentId': piId,
+        'resourceLease.paymentCreateKey': null,
         'resourceLease.updatedAt': now
       },
       $inc: { sessionVersion: 1 }
@@ -990,7 +1158,8 @@ async function claimLeaseCancellationPending(
     paymentIntentId = null,
     expectedSessionVersion = null,
     reason = 'resource_lease_cancel_claimed',
-    allowNotDue = false
+    allowNotDue = false,
+    expectedPaymentCreateKey = null
   },
   deps = {}
 ) {
@@ -1030,6 +1199,7 @@ async function claimLeaseCancellationPending(
     'resourceLease.status': 'active',
     'resourceLease.generation': expectedGen,
     'resourceLease.quoteSnapshotHash': expectedLeaseHash,
+    'resourceLease.paymentCreateKey': expectedPaymentCreateKey,
     paymentStatus: { $in: ['unpaid', 'not_required'] },
     finalizeStatus: { $ne: 'finalized' },
     status: { $nin: ['paid'] }
@@ -1041,15 +1211,12 @@ async function claimLeaseCancellationPending(
     filter['resourceLease.validUntil'] = { $lte: now };
   }
   if (piId) {
-    filter.$and = [
-      {
-        $or: [
-          { canonicalPaymentIntentId: piId },
-          { 'resourceLease.paymentIntentId': piId }
-        ]
-      }
-    ];
+    filter.canonicalPaymentIntentId = { $in: [null, piId] };
+    filter['resourceLease.paymentIntentId'] = { $in: [null, piId] };
+    filter.$or = [{ canonicalPaymentIntentId: piId }, { 'resourceLease.paymentIntentId': piId }];
   } else {
+    filter.finalizeStatus = 'open';
+    filter['resourceLease.paymentIntentId'] = null;
     filter.$and = [
       {
         $or: [
@@ -1065,6 +1232,7 @@ async function claimLeaseCancellationPending(
     {
       $set: {
         'resourceLease.status': 'cancel_pending',
+        'resourceLease.paymentCreateKey': null,
         'resourceLease.cancellationAttemptedAt': now,
         'resourceLease.cancellationStatus': String(reason || 'claimed'),
         'resourceLease.updatedAt': now
@@ -1200,6 +1368,11 @@ async function finalizeReleasedLeaseAndClearCanonical(
     },
     $inc: { sessionVersion: 1 }
   };
+  if (current.resourceLease?.voucherRedemptionId &&
+      String(current.voucherRedemptionId) === String(current.resourceLease.voucherRedemptionId)) {
+    filter.voucherRedemptionId = current.resourceLease.voucherRedemptionId;
+    update.$set.voucherRedemptionId = null;
+  }
   if (piId) {
     update.$addToSet = { supersededPaymentIntentIds: piId };
   }
@@ -1207,7 +1380,9 @@ async function finalizeReleasedLeaseAndClearCanonical(
   const updated = await Model.findOneAndUpdate(filter, update, { new: true });
   if (!updated) {
     const latest = await Model.findOne({ checkoutId: id }).lean();
-    if (latest?.resourceLease?.status === 'released') {
+    if (latest?.resourceLease?.status === 'released' &&
+        Number(latest.resourceLease.generation) === expectedGen &&
+        latest.resourceLease.quoteSnapshotHash === expectedHash) {
       return latest;
     }
     throw new CheckoutResourceLeaseError(
@@ -1250,6 +1425,7 @@ async function releaseExactResourceLeaseGeneration(
     );
   }
   if (lease.status === 'released') {
+    await releaseCommercialStayLease(String(checkoutId), lease, { ...deps, now });
     return { ok: true, outcome: 'already_released', remaining: {}, session };
   }
   if (lease.status === 'paid' || session.paymentStatus === 'paid' || session.status === 'paid') {
@@ -1320,38 +1496,18 @@ async function releaseExactResourceLeaseGeneration(
   // 3) Accommodation — exact leaseId + stored generation. Never touch a newer hold.
   if (remaining.accommodation) {
     try {
-      const stillHold = await getActiveAccommodationCheckoutHold(String(checkoutId), {
-        ...deps,
-        now
-      });
-      if (!stillHold) {
-        remaining.accommodation = false;
-      } else {
-        try {
-          assertAccommodationGenerationMatches(lease, stillHold);
-          const releaseAcc =
-            deps.releaseAccommodationCheckoutHold || releaseAccommodationCheckoutHold;
-          await releaseAcc(
-            String(checkoutId),
-            { leaseId: String(lease.accommodation.leaseId) },
-            { ...deps, now }
-          );
-          const after = await getActiveAccommodationCheckoutHold(String(checkoutId), {
-            ...deps,
-            now
-          });
-          remaining.accommodation = Boolean(after);
-        } catch (genErr) {
-          if (
-            genErr?.code === RESOURCE_LEASE_ERROR_CODES.RESOURCE_LEASE_VERIFICATION_FAILED ||
-            genErr?.code === RESOURCE_LEASE_ERROR_CODES.RESOURCE_LEASE_INTEGRITY
-          ) {
-            remaining.accommodation = true;
-          } else {
-            remaining.accommodation = true;
-          }
-        }
-      }
+      const releaseAcc = deps.releaseAccommodationCheckoutHold || releaseAccommodationCheckoutHold;
+      await releaseAcc(
+        String(checkoutId),
+        { leaseId: String(lease.accommodation.leaseId), generation: lease.accommodation.generation },
+        { ...deps, now }
+      );
+      const LeaseModel = deps.AccommodationCheckoutLease || require('../../models/AccommodationCheckoutLease');
+      remaining.accommodation = Boolean(await LeaseModel.exists({
+        checkoutId: String(checkoutId),
+        leaseId: String(lease.accommodation.leaseId),
+        $or: [{ isLive: true }, { checkoutClaimCleanupStatus: 'pending' }]
+      }));
     } catch (_e) {
       remaining.accommodation = true;
     }
@@ -1381,6 +1537,7 @@ async function releaseExactResourceLeaseGeneration(
     );
   }
 
+  await releaseCommercialStayLease(String(checkoutId), lease, { ...deps, now });
   const released = await finalizeReleasedLeaseAndClearCanonical(
     {
       checkoutId,
@@ -1442,10 +1599,14 @@ module.exports = {
   leaseStatusOf,
   isSnapshotProtectedLeaseStatus,
   sessionHasSnapshotProtectedLease,
+  protectedLeaseOwnsResource,
   snapshotWriteAllowedWithoutProtectedLeasePredicate,
   buildResourceLeaseDocumentFromBundle,
   attachResourceLeaseFromBundle,
   verifyActiveResourceLeaseForPayment,
+  beginResourceLeasePaymentCreate,
+  recordUnresolvedResourceLeasePayment,
+  clearCanceledResourceLeasePayment,
   markResourceLeaseStatus,
   markExactResourceLeasePaidForFinalize,
   bindPaymentIntentToResourceLease,

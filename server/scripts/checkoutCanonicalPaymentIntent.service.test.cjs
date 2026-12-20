@@ -250,6 +250,7 @@ async function withSplitOffer(fn) {
     });
     assert.equal(term.ok, true);
     await PaymentTermTemplate.create(term.value);
+    const splitYear = new Date().getUTCFullYear() + 1;
     await RatePlan.create({
       code: 'lifecycle-winter',
       internalName: 'Lifecycle winter',
@@ -257,8 +258,8 @@ async function withSplitOffer(fn) {
       status: 'active',
       type: 'seasonal_stay',
       currency: 'EUR',
-      arrivalWindowStart: '2026-12-01',
-      arrivalWindowEnd: '2026-12-31',
+      arrivalWindowStart: `${splitYear}-12-01`,
+      arrivalWindowEnd: `${splitYear}-12-31`,
       minNights: 2,
       inventoryMode: 'shared',
       requiresFullPayment: true,
@@ -277,12 +278,14 @@ async function withSplitOffer(fn) {
       }],
       revision: 1
     });
-    const input = baseInput({ checkIn: '2026-12-20', checkOut: '2026-12-22' });
+    const checkIn = `${splitYear}-12-20`;
+    const checkOut = `${splitYear}-12-22`;
+    const input = baseInput({ checkIn, checkOut });
     const quote = buildFabricatedQuote({
-      checkInDate: new Date('2026-12-20T12:00:00Z'),
-      checkOutDate: new Date('2026-12-22T12:00:00Z'),
-      checkInDateOnly: '2026-12-20',
-      checkOutDateOnly: '2026-12-22',
+      checkInDate: new Date(`${checkIn}T12:00:00Z`),
+      checkOutDate: new Date(`${checkOut}T12:00:00Z`),
+      checkInDateOnly: checkIn,
+      checkOutDateOnly: checkOut,
       ratePlan: { code: 'lifecycle-winter', version: 1, type: 'seasonal_stay', currency: 'EUR' }
     });
     await fn({ input, quote });
@@ -881,7 +884,7 @@ test('assertCanonicalPaymentIntentForSession accepts canonical PI', async () => 
   assert.equal(result.canonicalPaymentIntentId, dto.canonicalPaymentIntentId);
 });
 
-test('succeeded old PI is superseded without cancel', async () => {
+test('succeeded old PI retains canonical identity without cancel', async () => {
   const stripe = createFakeStripe();
   const { session } = await createCheckoutSession({
     input: baseInput(),
@@ -897,17 +900,15 @@ test('succeeded old PI is superseded without cancel', async () => {
     metadata: {}
   });
 
-  const result = await supersedeCanonicalPaymentIntent({
+  await assert.rejects(supersedeCanonicalPaymentIntent({
     session,
     reason: 'test',
     stripe
-  });
+  }), { code: 'CANONICAL_PAYMENT_INTENT_MISMATCH' });
 
-  assert.equal(result.supersededPaymentIntentId, 'pi_succeeded_old');
-  assert.equal(result.cancelAttempted, false);
   assert.equal(stripe.__calls.cancel, 0);
-  assert.equal(session.canonicalPaymentIntentId, null);
-  assert.ok(session.supersededPaymentIntentIds.includes('pi_succeeded_old'));
+  assert.equal(session.canonicalPaymentIntentId, 'pi_succeeded_old');
+  assert.ok(!session.supersededPaymentIntentIds.includes('pi_succeeded_old'));
 });
 
 test('idempotency key is stable for same checkoutId and quoteSnapshotHash', async () => {

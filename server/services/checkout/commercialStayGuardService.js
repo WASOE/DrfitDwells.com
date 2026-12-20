@@ -3,6 +3,7 @@
 const mongoose = require('mongoose');
 const Booking = require('../../models/Booking');
 const CheckoutSession = require('../../models/CheckoutSession');
+const { buildStayFingerprint, toDateOnly } = require('./checkoutSessionFingerprints');
 const {
   CHECKOUT_SESSION_ERROR_CODES,
   CheckoutSessionError
@@ -18,6 +19,28 @@ const BLOCKING_COMMERCIAL_STAY_SESSION_FINALIZE_STATUSES = ['in_progress', 'fina
 
 function normalizeFingerprint(commercialStayFingerprint) {
   return String(commercialStayFingerprint || '').trim();
+}
+
+/**
+ * B2 — normalized cross-checkout commercial-stay coordination key.
+ * `guest email + entity type + entity id + Sofia date-only stay`. Exempts OPS/manual/
+ * group reservations and multi-unit quantity products (caller passes null to skip the
+ * claim while still running the read-only conflict check).
+ */
+function deriveCommercialStayKey({
+  guestEmail,
+  entityType,
+  entityId,
+  checkInDateOnly,
+  checkOutDateOnly
+} = {}) {
+  const email = String(guestEmail || '').trim().toLowerCase();
+  const type = String(entityType || '').trim().toLowerCase();
+  const id = String(entityId || '').trim();
+  const checkIn = String(checkInDateOnly || '').trim();
+  const checkOut = String(checkOutDateOnly || '').trim();
+  if (!email || !type || !id || !checkIn || !checkOut) return null;
+  return `commercial|${type}|${id}|${email}|${checkIn}|${checkOut}`;
 }
 
 function requireCommercialStayFingerprint(commercialStayFingerprint) {
@@ -72,12 +95,22 @@ function buildCommercialStayConflictQuery({
   return { $and: [query, ...exclusions] };
 }
 
-function buildSessionConflictQuery(commercialStayFingerprint, excludeCheckoutId) {
+function buildSessionConflictQuery(commercialStayFingerprint, excludeCheckoutId, includePaymentPrep) {
   const fp = requireCommercialStayFingerprint(commercialStayFingerprint);
   const query = {
     stayFingerprint: fp,
     finalizeStatus: { $in: BLOCKING_COMMERCIAL_STAY_SESSION_FINALIZE_STATUSES }
   };
+  if (includePaymentPrep) {
+    query.$or = [
+      { finalizeStatus: query.finalizeStatus },
+      {
+        status: { $ne: 'superseded' },
+        canonicalPaymentIntentId: { $type: 'string', $gt: '' }
+      }
+    ];
+    delete query.finalizeStatus;
+  }
   if (excludeCheckoutId) {
     query.checkoutId = { $ne: String(excludeCheckoutId).trim() };
   }
@@ -119,7 +152,8 @@ function buildConflictDetails(bookingConflicts, sessionConflicts) {
 async function findCommercialStayConflicts({
   commercialStayFingerprint,
   checkoutId,
-  bookingId
+  bookingId,
+  includePaymentPrep = false
 }) {
   requireCommercialStayFingerprint(commercialStayFingerprint);
 
@@ -128,7 +162,7 @@ async function findCommercialStayConflicts({
     excludeCheckoutId: checkoutId,
     excludeBookingId: bookingId
   });
-  const sessionQuery = buildSessionConflictQuery(commercialStayFingerprint, checkoutId);
+  const sessionQuery = buildSessionConflictQuery(commercialStayFingerprint, checkoutId, includePaymentPrep);
 
   const [bookingDocs, sessionDocs] = await Promise.all([
     Booking.find(bookingQuery)
@@ -163,7 +197,8 @@ async function assertNoCommercialStayConflict({
   checkoutSessionId = null,
   paymentIntentId = null,
   cabinTypeId = null,
-  evidenceDigest = null
+  evidenceDigest = null,
+  includePaymentPrep = false
 }) {
   requireCommercialStayFingerprint(commercialStayFingerprint);
 
@@ -186,7 +221,8 @@ async function assertNoCommercialStayConflict({
   const conflicts = await findCommercialStayConflicts({
     commercialStayFingerprint,
     checkoutId,
-    bookingId
+    bookingId,
+    includePaymentPrep
   });
 
   if (!conflicts.hasConflict) {
@@ -213,10 +249,38 @@ async function assertNoCommercialStayConflict({
   );
 }
 
+// This entry point is used only for public V2 checkouts. Cabin type represents
+// one selected unit; OPS group/manual bookings use their own booking paths.
+function commercialStayIdentityFromSession(session) {
+  const snap = session.quoteSnapshot || {};
+  const normalized = {
+    guestEmail: String(session.finalizeIntent?.guestInfo?.email || session.guestEmail || snap.guestInfo?.email || '')
+      .trim().toLowerCase(),
+    entityType: snap.entityType,
+    cabinId: snap.cabinId,
+    cabinTypeId: snap.cabinTypeId,
+    checkInDateOnly: snap.checkInDateOnly || toDateOnly(snap.checkInISO),
+    checkOutDateOnly: snap.checkOutDateOnly || toDateOnly(snap.checkOutISO)
+  };
+  const commercialStayKey = deriveCommercialStayKey({
+    ...normalized,
+    entityId: normalized.entityType === 'cabinType' ? normalized.cabinTypeId : normalized.cabinId
+  });
+  if (!commercialStayKey) {
+    throw new CheckoutSessionError(
+      CHECKOUT_SESSION_ERROR_CODES.COMMERCIAL_STAY_FINGERPRINT_REQUIRED,
+      'A public checkout must have a guest and stay identity before reserving inventory'
+    );
+  }
+  return { commercialStayKey, commercialStayFingerprint: buildStayFingerprint(normalized) };
+}
+
 module.exports = {
   BLOCKING_COMMERCIAL_STAY_BOOKING_STATUSES,
   BLOCKING_COMMERCIAL_STAY_SESSION_FINALIZE_STATUSES,
   buildCommercialStayConflictQuery,
   findCommercialStayConflicts,
-  assertNoCommercialStayConflict
+  assertNoCommercialStayConflict,
+  deriveCommercialStayKey,
+  commercialStayIdentityFromSession
 };

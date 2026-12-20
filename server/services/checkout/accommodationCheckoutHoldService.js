@@ -1304,6 +1304,12 @@ async function cleanupClaimsForReleasedHeader(header, deps = {}) {
  * Crash recovery: same-generation already-released header resumes cleanup.
  */
 async function releaseDueHeaderThenCleanupClaims(header, now, deps = {}) {
+  const { protectedLeaseOwnsResource } = require('./checkoutResourceLeaseService');
+  if (await protectedLeaseOwnsResource(header.checkoutId, {
+    'resourceLease.accommodation.leaseId': header.leaseId
+  })) {
+    return { skipped: true, expired: false, deletedCount: 0 };
+  }
   const Model = getLeaseModel(deps);
   const cas = await Model.findOneAndUpdate(
     {
@@ -2146,6 +2152,7 @@ async function releaseAccommodationCheckoutHold(checkoutId, options = {}, deps =
   if (options.leaseId) {
     filter.leaseId = String(options.leaseId);
   }
+  if (options.generation != null) filter.generation = Number(options.generation);
 
   // Detect active acquisition for exact lease/checkout before mutating.
   const blocked = await Model.find({
@@ -2187,7 +2194,8 @@ async function releaseAccommodationCheckoutHold(checkoutId, options = {}, deps =
   const releasedNeedingCleanup = await Model.find({
     checkoutId: id,
     ...releasedHeaderCleanupPendingFilter(),
-    ...(options.leaseId ? { leaseId: String(options.leaseId) } : {})
+    ...(options.leaseId ? { leaseId: String(options.leaseId) } : {}),
+    ...(options.generation != null ? { generation: Number(options.generation) } : {})
   }).lean();
 
   if (headers.length === 0 && releasedNeedingCleanup.length === 0) {
@@ -2678,9 +2686,12 @@ async function proveFullVoucherPaidAuthority(session, resourceLease, checkoutId,
     );
   }
 
-  const totalCents = assertExactPositiveIntegerCents(snap.totalCents, 'quoteSnapshot.totalCents');
+  const totalCents = assertExactPositiveIntegerCents(
+    snap.totalValueCents ?? snap.totalCents,
+    'quoteSnapshot.totalValueCents'
+  );
   const remainingDueCents = assertExactNonNegativeIntegerCents(
-    snap.remainingDueCents,
+    snap.stripeAmountCents ?? snap.remainingDueCents,
     'quoteSnapshot.remainingDueCents'
   );
   const giftVoucherAppliedCents = assertExactPositiveIntegerCents(
@@ -2698,7 +2709,7 @@ async function proveFullVoucherPaidAuthority(session, resourceLease, checkoutId,
   if (giftVoucherAppliedCents !== totalCents) {
     throw new AccommodationCheckoutHoldError(
       'ACCOMMODATION_PROMOTION_IDENTITY',
-      'Full-voucher promotion requires giftVoucherAppliedCents === quoteSnapshot.totalCents',
+      'Full-voucher promotion requires giftVoucherAppliedCents to match the quote total',
       { checkoutId, giftVoucherAppliedCents, totalCents }
     );
   }
@@ -3045,6 +3056,8 @@ async function loadDurablePaidFinalizationAuthority(input = {}, deps = {}) {
       }
     }
     paymentMode = 'stripe';
+  } else if (isZeroDueResourceLease(session)) {
+    paymentMode = 'zero_due';
   } else {
     const voucherProof = await proveFullVoucherPaidAuthority(session, rl, checkoutId, deps);
     paymentMode = voucherProof.paymentMode;
@@ -3063,6 +3076,19 @@ async function loadDurablePaidFinalizationAuthority(input = {}, deps = {}) {
     paymentMode,
     canonicalPaymentIntentId: canonicalPi
   };
+}
+
+function isZeroDueResourceLease(session) {
+  const lease = session.resourceLease;
+  const snapshot = session.quoteSnapshot;
+  return Boolean(lease?.commercialStayProtected && snapshot &&
+    session.paymentStatus === 'not_required' &&
+    session.stripeAmountCents === 0 && snapshot.stripeAmountCents === 0 &&
+    !session.canonicalPaymentIntentId && !lease.paymentIntentId && !lease.paymentCreateKey &&
+    !session.voucherRedemptionId && !lease.voucherRedemptionId &&
+    snapshot.voucherAppliedCents === 0 && snapshot.fullVoucherCoverage === false &&
+    Number.isSafeInteger(snapshot.totalValueCents) &&
+    snapshot.totalValueCents === Number(snapshot.stayCreditAppliedCents || 0));
 }
 
 function assertHeaderResourceIdentity(header, input, code = 'ACCOMMODATION_PROMOTION_IDENTITY') {
@@ -4123,6 +4149,7 @@ module.exports = {
   assertAccommodationCheckoutHoldActive,
   releaseAccommodationCheckoutHold,
   expireAccommodationCheckoutHolds,
+  isZeroDueResourceLease,
   proveFullVoucherPaidAuthority,
   promoteAccommodationCheckoutHoldToBooking,
   tombstonePromotedAccommodationCheckoutHold,
