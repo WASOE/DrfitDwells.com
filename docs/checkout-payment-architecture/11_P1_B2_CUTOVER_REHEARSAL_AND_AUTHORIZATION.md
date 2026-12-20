@@ -2,6 +2,7 @@
 
 **Accepted/frozen implementation:** `920fde80df6f2089c95abca67c6eac0a195ad50a` (via verified master `d76af8ff69c109b02ffc6b7428b36a7882391fbb`).
 **Status:** Rehearsal complete in isolation. **No production action is authorized by this document.** The single final authorization request is §7.
+**Production execution:** COMPLETE — sanitized record in `12_P1_B2_PRODUCTION_EXECUTION.md`.
 **Rehearsal result:** **70 / 70 checks passed**, 0 failures.
 **Rehearsal artifacts (committed, sanitized):**
 - `docs/checkout-payment-architecture/rehearsal/rehearse.cjs` — SHA-256 `c250c99502cf396df7edf39fefaa67f5f77ac86bfb8be188444f7429620c19a3`

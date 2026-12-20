@@ -1,0 +1,87 @@
+{
+  "schema": "b2-production-execution-sanitized-v1",
+  "authorizationCommit": "8c96d4984469cc4b30015678543daef21ec5667f",
+  "acceptedImplementation": "920fde80df6f2089c95abca67c6eac0a195ad50a",
+  "deployedRelease": "d76af8ff69c109b02ffc6b7428b36a7882391fbb",
+  "paymentContract": "checkout-payment-v2-recovery-2",
+  "barrier": {
+    "mode": "edge_fence_plus_external_api_port_block",
+    "externalPort5000Blocked": true,
+    "apachePrepFenceApplied": true,
+    "apachePrepFenceRemoved": true,
+    "drainPIsCreatedAfterFence": 0,
+    "containmentSeconds": 373,
+    "apiRequestGapSeconds": 2
+  },
+  "cleanup": {
+    "chargeablePIsCancelledAndVerified": 163,
+    "sessionsRetiredSuperseded": 150,
+    "leaseGenerationsReleased": 15,
+    "noPiStaleLeasesReleasedOnProof": 3,
+    "blockedRows": 0,
+    "stripeAccountPIcount": 525
+  },
+  "index": {
+    "name": "checkoutResourceAttempt_commercialStay_live_unique",
+    "unique": true,
+    "partialFilterExpression": {
+      "isLive": true,
+      "commercialStayKey": {
+        "$type": "string",
+        "$gt": ""
+      }
+    },
+    "created": true,
+    "requiredMatch": 23,
+    "absent": 0,
+    "conflicts": 0,
+    "duplicateBlockers": 0,
+    "collectionCountsBefore": { "leases": 22, "attempts": 22, "facilities": 0 },
+    "collectionCountsAfter": { "leases": 22, "attempts": 22, "facilities": 0 }
+  },
+  "deployment": {
+    "apiReleaseMatchesCandidate": true,
+    "allRequiredWorkersRepointed": true,
+    "workerProvenanceIssues": 0,
+    "expiryWorkerExecuteFlag": "1",
+    "leaseGateEnabled": true,
+    "runtimeAttemptIndexGuard": true,
+    "runtimeCommercialIndexGuard": true
+  },
+  "verification": {
+    "manifestPIStatuses": { "canceled": 163 },
+    "pisCreatedSinceFence": 0,
+    "leaseStatuses": { "released": 18, "paid": 3 },
+    "unprotectedChargeableCanonicalSessions": 0,
+    "capturedExclusionsPreserved": 2,
+    "capturedExclusionOneHasConfirmedBooking": true,
+    "capturedExclusionTwoFullyRefunded": true,
+    "originalRefundedDuplicateBookingPreserved": true,
+    "healthOk": true,
+    "databaseConnected": true,
+    "checkoutCapabilitiesV2": true,
+    "availabilityReadOk": true
+  },
+  "credentialClosure": {
+    "jwtSigningSecretRotated": true,
+    "tokenVersion": 3,
+    "allPriorAdminAndOpsTokensInvalidated": true,
+    "opsSessionStatus": 200,
+    "opsReadinessStatus": 200,
+    "opsTokenFileMode": "0600",
+    "staleTokenFileRemoved": true
+  },
+  "networkClosure": {
+    "systemdUnit": "driftdwells-api-port-fence.service",
+    "enabled": true,
+    "active": true,
+    "orderedBefore": "pm2-illoc.service",
+    "rule": "INPUT ! -i lo tcp dport 5000 DROP"
+  },
+  "residual": [
+    "API still binds 0.0.0.0; the persisted firewall unit is the external boundary",
+    "Manual single-process API replacement was used because production had one API process; the guarded helper requires three",
+    "No live-money checkout was executed during verification",
+    "The issued OPS token is admin-scoped and long-lived; rotate by incrementing ADMIN_TOKEN_VERSION"
+  ]
+}
