@@ -1,0 +1,2 @@
+c250c99502cf396df7edf39fefaa67f5f77ac86bfb8be188444f7429620c19a3  docs/checkout-payment-architecture/rehearsal/rehearse.cjs
+835b4a71e0fb035db10c87e605367f568d8b5a5b97780aabc9ac85cfaae11850  docs/checkout-payment-architecture/rehearsal/evidence.json

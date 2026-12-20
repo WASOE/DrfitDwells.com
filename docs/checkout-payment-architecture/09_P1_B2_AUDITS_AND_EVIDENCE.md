@@ -2,7 +2,7 @@
 **Status:** ACCEPTED and FROZEN at implementation SHA `920fde80df6f2089c95abca67c6eac0a195ad50a`; **merged** into master as `0b8c1b1278a70181476f534dfa27122a2e0ae7f8` (PR #107). Not deployed, not activated. `CHECKOUT_RESOURCE_LEASE_ENABLED` remains off. Activation is a separate authorization (§0).
 
 **Branch:** `fix/p1-b2-pre-payment-guard`
-**Base:** `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` (current master, B1 deployed)
+**Implementation base:** `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` (B1 deployed); verified master after documentation merges: `d76af8ff69c109b02ffc6b7428b36a7882391fbb`.
 **Payment contract:** `checkout-payment-v2-recovery-2` (unchanged from B1)
 
 ## 0. Independent acceptance record (2026-12-20)
@@ -21,7 +21,9 @@
 
 **Decision:** ACCEPTED and MERGED — PR #107 merged at head `2a2db90f5339c04ea53439f046c9554fb654bef9` into master `0b8c1b1278a70181476f534dfa27122a2e0ae7f8` under explicit owner authorization, with the release artifact packaged and hash-verified (not deployed). Activation remains separately authorized; see `10_P1_B2_PRODUCTION_PREFLIGHT.md`. This record does not authorize deployment, index creation, or flag changes.
 
-**Production preflight:** read-only, completed 2026-12-20 — see `10_P1_B2_PRODUCTION_PREFLIGHT.md`. Result: 22/23 indexes MATCH, the one B2 commercial index ABSENT-eligible, zero duplicate blockers, cabin slugs remediated for all active cabins, 152 pre-B2 PaymentIntents identified for transition handling, expiry-worker semantics require the B2 artifact.
+**Production preflight:** read-only, completed 2026-12-20 — see `10_P1_B2_PRODUCTION_PREFLIGHT.md`. Result: 22/23 indexes MATCH, the one B2 commercial index ABSENT-eligible, zero duplicate blockers, cabin slugs remediated for all active cabins. Fresh exact-ID evidence confirms **149 no-lease B1 + 14 stale-lease chargeable PIs (163)**; the no-lease cohort also includes two captured exclusions and one canceled PI. The €120 captured PI already has a confirmed Booking/paid Payment; the €150 duplicate is fully refunded. Three no-PI stale leases and three paid leases require explicit treatment/preservation.
+
+**Transition decision remains blocked, not an implementation rejection:** the single final request is `11_P1_B2_CUTOVER_REHEARSAL_AND_AUTHORIZATION.md` §7 (isolation proof 70/70; 45 min containment / 140 s API gap ceilings; exact recovery matrix). It replaces expiry waiting and the incomplete 14-PI cleanup request. `10_P1_B2_PRODUCTION_PREFLIGHT.md` §§3–6 remain the detailed procedure of record. It includes all 163, bounded new-B1-PI delta handling, all resource writers and lease-aware rollback. Frozen code has no continuously available migration/adoption barrier; no production action is authorized unless the owner explicitly approves the scope and availability exception and the rehearsed barrier/drain/rollback is mapped and proven for the real production topology. Session expiry and a 409 do not revoke issued client secrets. No implementation change accompanies these procedure corrections.
 
 ## 1. Core mechanism
 
@@ -76,11 +78,11 @@ Zero-due (promo/full-voucher) acquires and validates the same claim and inventor
 
 Regression (no new failures):
 - `checkoutCanonicalPaymentIntent.service` 30/30, `checkoutResourceLeaseProductionIndexPreflight` (23 specs, one commercial unique index, eight probes), `checkoutSessionRoutes` 13/13, `checkoutQuoteAuthority.p1b1` 13/13, `giftVoucherBatch7BookingRedemption` 18/18 — **128/128 combined**.
-- `checkoutResourceLease.b8f3` + `checkoutResourceFinalization.b8f4` + `checkoutResourceAttemptFence.b8f2a1` + `accommodationCheckoutHoldFoundation` + `accommodationCheckoutHoldExpiryWorker`: **zero new failures** versus the previous head; 49 previously failing fixtures now pass (3 in b8f3, 46 across the others). The 2 remaining b8f4 failures (`Package/rate-plan/policy snapshot exactness`, `resourceFinalizationSnapshot uses quote values`) reproduce identically on the previous head and are pre-existing fixture clock defects, not B2 behavior. The remaining b8f3 failures are likewise pre-existing (the suite's fixed 2026 stay dates are now in the past for the Booking model's real-clock check).
+- `checkoutResourceLease.b8f3` + `checkoutResourceFinalization.b8f4` + `checkoutResourceAttemptFence.b8f2a1` + `accommodationCheckoutHoldFoundation` + `accommodationCheckoutHoldExpiryWorker`: **zero new failures** versus the previous head; 49 previously failing fixtures now pass (3 in b8f3, 46 across the others). The residual failing names also reproduce at `2325c899`; this establishes no new failing names, not a fully green legacy suite or a clock-only diagnosis. Residual fixture causes include missing server-issued sessions/finalize intent and policy expectations.
 
 ## 3. Remaining scope (separate authorization)
 1. **Production index preflight / creation** — the `commercialStayKey` index must be created on production (23 of 23 inventory) before the gate is enabled. No production index was created or dropped.
-2. **Cabin slug remediation** and **expiry-worker authorization** remain separate prerequisites.
+2. **Cabin slug audit** passed for active cabins. **Expiry-worker replacement/cleanup authorization**, all 163 legacy PIs plus cutover delta, and a proven legacy-writer barrier remain prerequisites under the consolidated transition request.
 3. `CHECKOUT_RESOURCE_LEASE_ENABLED` stays default-off; turning it on is a separate activation step after preflight and acceptance.
 
 ## 4. Index migration prerequisites

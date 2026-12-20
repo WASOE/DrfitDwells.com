@@ -1,0 +1,541 @@
+{
+  "schema": "b2-cutover-rehearsal-v1",
+  "startedAt": "2026-12-20T06:12:36.198Z",
+  "checks": [
+    {
+      "name": "barrier: some requests admitted before containment",
+      "ok": true,
+      "detail": {
+        "admitted": 13
+      }
+    },
+    {
+      "name": "barrier: admitted requests all succeeded",
+      "ok": true,
+      "detail": {
+        "ok": 13,
+        "admitted": 13
+      }
+    },
+    {
+      "name": "barrier: no admitted request failed",
+      "ok": true
+    },
+    {
+      "name": "barrier: post-containment requests were refused 503",
+      "ok": true,
+      "detail": {
+        "contained": 1,
+        "body": {
+          "success": false,
+          "code": "CHECKOUT_CUTOVER_CONTAINMENT"
+        }
+      }
+    },
+    {
+      "name": "barrier: drain observed zero in-flight",
+      "ok": true
+    },
+    {
+      "name": "drain: every Stripe create finished before Tb",
+      "ok": true,
+      "detail": {
+        "postDrainCreates": []
+      }
+    },
+    {
+      "name": "drain: one PI per admitted request",
+      "ok": true,
+      "detail": {
+        "creates": 13
+      }
+    },
+    {
+      "name": "hazard: live legacy creator bypassing the edge still creates a PI",
+      "ok": true
+    },
+    {
+      "name": "barrier: activation policy refuses a live legacy creator",
+      "ok": true
+    },
+    {
+      "name": "barrier: retired generation cannot be admitted",
+      "ok": true,
+      "detail": {
+        "success": false,
+        "code": "GENERATION_RETIRED"
+      }
+    },
+    {
+      "name": "barrier: no PI created after retirement",
+      "ok": true
+    },
+    {
+      "name": "drain: 25 post-Tb probes all refused",
+      "ok": true,
+      "detail": {
+        "statuses": [
+          503
+        ]
+      }
+    },
+    {
+      "name": "drain: post-Tb probes created no PI",
+      "ok": true
+    },
+    {
+      "name": "cleanup: 8 legacy rows prepared",
+      "ok": true
+    },
+    {
+      "name": "cleanup[0]: cancel verified",
+      "ok": true,
+      "detail": {
+        "outcome": "canceled_verified",
+        "protected": false
+      }
+    },
+    {
+      "name": "cleanup[0]: exact CAS retired the session",
+      "ok": true
+    },
+    {
+      "name": "cleanup[0]: status superseded, version +1, PI kept as evidence",
+      "ok": true
+    },
+    {
+      "name": "cleanup[1]: cancel verified",
+      "ok": true,
+      "detail": {
+        "outcome": "canceled_verified",
+        "protected": false
+      }
+    },
+    {
+      "name": "cleanup[1]: exact CAS retired the session",
+      "ok": true
+    },
+    {
+      "name": "cleanup[1]: status superseded, version +1, PI kept as evidence",
+      "ok": true
+    },
+    {
+      "name": "cleanup[2]: cancel verified",
+      "ok": true,
+      "detail": {
+        "outcome": "canceled_verified",
+        "protected": false
+      }
+    },
+    {
+      "name": "cleanup[2]: exact CAS retired the session",
+      "ok": true
+    },
+    {
+      "name": "cleanup[2]: status superseded, version +1, PI kept as evidence",
+      "ok": true
+    },
+    {
+      "name": "cleanup[7]: cancel verified",
+      "ok": true,
+      "detail": {
+        "outcome": "canceled_verified",
+        "protected": false
+      }
+    },
+    {
+      "name": "cleanup[7]: exact CAS retired the session",
+      "ok": true
+    },
+    {
+      "name": "cleanup[7]: status superseded, version +1, PI kept as evidence",
+      "ok": true
+    },
+    {
+      "name": "cleanup: payment-wins is not canceled",
+      "ok": true,
+      "detail": {
+        "outcome": "payment_wins",
+        "protected": true,
+        "status": "succeeded"
+      }
+    },
+    {
+      "name": "cleanup: payment-wins row is refused by the verified-cancel gate",
+      "ok": true,
+      "detail": {
+        "modified": false,
+        "refusedBy": "verified_cancel_gate",
+        "outcome": "payment_wins"
+      }
+    },
+    {
+      "name": "cleanup: payment-wins keeps canonical PI and resources",
+      "ok": true
+    },
+    {
+      "name": "cleanup: unknown cancel/retrieve stays protected",
+      "ok": true,
+      "detail": {
+        "outcome": "unknown_cancel",
+        "protected": true,
+        "status": null
+      }
+    },
+    {
+      "name": "cleanup: unknown row is refused by the verified-cancel gate",
+      "ok": true,
+      "detail": {
+        "modified": false,
+        "refusedBy": "verified_cancel_gate",
+        "outcome": "unknown_cancel"
+      }
+    },
+    {
+      "name": "cleanup: unknown row keeps canonical PI",
+      "ok": true
+    },
+    {
+      "name": "cleanup: concurrent CAS has exactly one winner",
+      "ok": true,
+      "detail": {
+        "a": {
+          "modified": true,
+          "matched": true
+        },
+        "b": {
+          "modified": false,
+          "matched": false
+        }
+      }
+    },
+    {
+      "name": "cleanup: CAS race increments version exactly once",
+      "ok": true
+    },
+    {
+      "name": "cleanup: stale-version executor is refused",
+      "ok": true
+    },
+    {
+      "name": "cleanup: drift leaves session untouched",
+      "ok": true
+    },
+    {
+      "name": "cleanup: no Booking created by cleanup",
+      "ok": true
+    },
+    {
+      "name": "cleanup: no Payment ledger rows exist in rehearsal",
+      "ok": true
+    },
+    {
+      "name": "B: gate-on preparation created one live lease and PI",
+      "ok": true
+    },
+    {
+      "name": "B: one live commercial attempt owns the stay",
+      "ok": true,
+      "detail": {
+        "liveAttempts": 1
+      }
+    },
+    {
+      "name": "rollback: guard retains the hold for a protected B2 lease",
+      "ok": true,
+      "detail": {
+        "expired": 0
+      }
+    },
+    {
+      "name": "rollback: protectedLeaseOwnsResource true while lease active",
+      "ok": true
+    },
+    {
+      "name": "rollback: B1-style expiry would release a protected hold (hazard demonstrated)",
+      "ok": true,
+      "detail": {
+        "expired": 2
+      }
+    },
+    {
+      "name": "rollback: guard is restored after simulation",
+      "ok": true
+    },
+    {
+      "name": "B: claim active -> cancel_pending (2cbbdb42)",
+      "ok": true,
+      "detail": "claimed"
+    },
+    {
+      "name": "B: exact PI canceled+verified (2cbbdb42)",
+      "ok": true,
+      "detail": {
+        "outcome": "canceled_verified",
+        "protected": false
+      }
+    },
+    {
+      "name": "B: release clears canonical and marks released",
+      "ok": true
+    },
+    {
+      "name": "B: released PI is retained in superseded evidence",
+      "ok": true
+    },
+    {
+      "name": "B: released hold is no longer live",
+      "ok": true
+    },
+    {
+      "name": "B: commercial attempt released for this checkout",
+      "ok": true,
+      "detail": {
+        "outcome": "released"
+      }
+    },
+    {
+      "name": "B: unit night claims released",
+      "ok": true
+    },
+    {
+      "name": "B: cancel was verified before release",
+      "ok": true
+    },
+    {
+      "name": "B: claim active -> cancel_pending (d0192109)",
+      "ok": true,
+      "detail": "claimed"
+    },
+    {
+      "name": "B: exact PI canceled+verified (d0192109)",
+      "ok": true,
+      "detail": {
+        "outcome": "canceled_verified",
+        "protected": false
+      }
+    },
+    {
+      "name": "B: partial release raises RESOURCE_LEASE_RELEASE_INCOMPLETE",
+      "ok": true,
+      "detail": {
+        "code": "RESOURCE_LEASE_RELEASE_INCOMPLETE"
+      }
+    },
+    {
+      "name": "B: partial release marks needs_review and keeps canonical",
+      "ok": true
+    },
+    {
+      "name": "B: partial release keeps this commercial attempt live",
+      "ok": true
+    },
+    {
+      "name": "B: paid PI lease reconciles as paid without cancellation",
+      "ok": true,
+      "detail": {
+        "checkoutId": "24ea8427-3257-4668-807f-a3fad2a28009",
+        "outcome": "marked_paid_pi_succeeded"
+      }
+    },
+    {
+      "name": "B: paid lease retains canonical PI",
+      "ok": true
+    },
+    {
+      "name": "B: paid lease release is refused",
+      "ok": true,
+      "detail": {
+        "paidReleaseCode": "CHECKOUT_RESOURCE_LEASE_MISMATCH"
+      }
+    },
+    {
+      "name": "B: paid lease still protects the hold",
+      "ok": true
+    },
+    {
+      "name": "activation: exactly one concurrent B2 preparation wins",
+      "ok": true,
+      "detail": {
+        "winners": 1,
+        "loserCode": "DUPLICATE_STAY_CONFLICT"
+      }
+    },
+    {
+      "name": "activation: loser fails with DUPLICATE_STAY_CONFLICT",
+      "ok": true
+    },
+    {
+      "name": "activation: exactly one PI created",
+      "ok": true
+    },
+    {
+      "name": "activation: B2 PI metadata includes resourceLeaseGeneration",
+      "ok": true,
+      "detail": {
+        "metadata": {
+          "flowVersion": "v2",
+          "checkoutId": "25672a80-3020-482f-b435-b13cc5b47c69",
+          "quoteSnapshotHash": "2f0a1112b016d820612c97a1cc1f36efb63ddf122ec3aa9c16187efbb5a4a6b2",
+          "entityType": "cabinType",
+          "cabinId": "",
+          "cabinTypeId": "6b2771d6c46e128e30a79658",
+          "checkIn": "2099-12-10T12:00:00.000Z",
+          "checkOut": "2099-12-12T12:00:00.000Z",
+          "amountCents": "20000",
+          "stripeAmountCents": "20000",
+          "chargeAmountCents": "20000",
+          "paymentChoice": "full",
+          "splitOfferSnapshotHash": "",
+          "experienceKeys": "[]",
+          "transportMethod": "",
+          "romanticSetup": "false",
+          "promoCode": "",
+          "subtotalCents": "20000",
+          "discountAmountCents": "0",
+          "finalTotalCents": "20000",
+          "voucherAppliedCents": "0",
+          "redemptionId": "",
+          "giftVoucherId": "",
+          "reservationKey": "",
+          "finalizeIntentHash": "5ce8f149c867cc8e912bcf52065aa762e364f03621ac4f5af6fddeac4cd0985b",
+          "resourceLeaseGeneration": "1",
+          "resourceLeaseValidUntil": "2026-12-20T08:42:40.199Z"
+        }
+      }
+    },
+    {
+      "name": "activation: winner owns the lease zone",
+      "ok": true
+    },
+    {
+      "name": "rollback: before activation, B1 restore is allowed",
+      "ok": true,
+      "detail": {
+        "restore": "B1_ALLOWED",
+        "reason": "no B2 lease was ever created; legacy state unchanged"
+      }
+    },
+    {
+      "name": "rollback: after a B2 lease exists, B1 restore is refused",
+      "ok": true,
+      "detail": {
+        "leasesNow": 4,
+        "afterOpen": {
+          "restore": "B2_CAPABLE_ONLY",
+          "reason": "B2 has created leases; lease-unaware B1 writers are unsafe even when currently drained",
+          "liveB2Leases": 4
+        }
+      }
+    },
+    {
+      "name": "rollback: paid/needs_review leases count as protected",
+      "ok": true,
+      "detail": {
+        "protectedRows": 2
+      }
+    },
+    {
+      "name": "rollback: zero live leases does not make B1 restoration automatic",
+      "ok": true,
+      "detail": {
+        "restore": "B2_CAPABLE_ONLY",
+        "reason": "B2 has created leases; lease-unaware B1 writers are unsafe even when currently drained",
+        "liveB2Leases": 0
+      }
+    }
+  ],
+  "timings": {
+    "barrier": {
+      "engageMs": 109.25807600000007,
+      "settleAfterDrainMs": 0.7239650000001348
+    },
+    "leaseReleaseMs": {
+      "samples": [
+        24.022671000000628
+      ],
+      "median": 24.022671000000628,
+      "p95": 24.022671000000628
+    },
+    "activationStartedAt": "2026-12-20T06:12:40.924Z"
+  },
+  "results": {
+    "barrier": {
+      "admitted": 13,
+      "refused": 1,
+      "totalPIs": 14
+    },
+    "legacyCleanup": {
+      "canceled": 4,
+      "unknown": 1,
+      "paymentWins": 1,
+      "race": {
+        "wins": 1,
+        "version": 4
+      },
+      "drift": {
+        "modified": false,
+        "version": 4
+      }
+    },
+    "leaseCleanup": {
+      "released": true,
+      "partial": "needs_review",
+      "paid": "marked_paid_pi_succeeded"
+    },
+    "activation": {
+      "winners": 1,
+      "loserCode": "DUPLICATE_STAY_CONFLICT"
+    },
+    "rollback": {
+      "leasesNow": 4,
+      "afterOpen": {
+        "restore": "B2_CAPABLE_ONLY",
+        "reason": "B2 has created leases; lease-unaware B1 writers are unsafe even when currently drained",
+        "liveB2Leases": 4
+      },
+      "protectedRows": 2
+    },
+    "interruptionBudget": {
+      "constants": {
+        "killTimeoutMs": 30000,
+        "bindRetry": 20000,
+        "httpChecks": 60000,
+        "monitorMs": 120000,
+        "perRowCeilingMs": 2000
+      },
+      "apiRequestGap": {
+        "ceilingMs": 110000,
+        "withMarginMs": 140000
+      },
+      "prepContainment": {
+        "rows": 163,
+        "cleanupCeilingMs": 332000,
+        "indexCreationMs": 60000,
+        "deployAndVerifyMs": 260000,
+        "expectedMs": 900000,
+        "hardCeilingMs": 2700000
+      },
+      "totalCustomerPaymentUnavailability": {
+        "expectedMs": 900000,
+        "hardCeilingMs": 2840000
+      }
+    }
+  },
+  "environment": {
+    "artifact": "920fde80df6f2089c95abca67c6eac0a195ad50a via d76af8ff",
+    "mongo": "mongodb-memory-server (system /usr/bin/mongod)",
+    "stripe": "in-process double, no network",
+    "productionAccess": "none"
+  },
+  "finishedAt": "2026-12-20T06:12:41.275Z",
+  "passed": true,
+  "failureCount": 0,
+  "failures": [],
+  "database": {
+    "sessions": 28,
+    "liveAttempts": 4,
+    "liveHolds": 3,
+    "unitNightClaims": 6
+  }
+}
