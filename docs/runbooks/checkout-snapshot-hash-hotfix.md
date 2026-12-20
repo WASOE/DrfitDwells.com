@@ -31,39 +31,29 @@
 Integrity guards are unchanged. A genuinely inconsistent snapshot still fails
 unless an unpaid orphan session is eligible for the controlled restart below.
 
-## Safe restart for affected unpaid sessions
+## Affected unpaid sessions
 
-The fixed refresh heals a retried legacy session by writing a consistent
-snapshot/hash pair. For stranded sessions, use the dry-run-first script:
+The fixed refresh writes a consistent snapshot/hash pair on retry. Paid,
+finalized, leased and PI-bearing sessions are not modified. No retirement
+script is included.
 
-```bash
-cd server
-node scripts/retireSnapshotHashMismatchSessions.cjs
-node scripts/retireSnapshotHashMismatchSessions.cjs --checkout-id=<checkoutId>
-node scripts/retireSnapshotHashMismatchSessions.cjs --checkout-id=<checkoutId> --apply --confirm
-```
+## Compatibility
 
-It retires only sessions that are:
-
-- unpaid, open, without a canonical PaymentIntent,
-- without a protected resource lease or live resource attempt,
-- without a blocking Booking or paid/refunded/disputed Payment,
-- actually mismatched.
-
-It sets `status: superseded`, records
-`metadata.snapshotHashMismatchRecovery`, increments the session version, and
-keeps the original snapshot/hash as evidence. Paid, finalized, leased and
-PI-bearing sessions are never eligible.
+Read-only production audit of paid and PI-bearing sessions: old and new
+canonicalization produced identical hashes for **276/276** sessions. The 135
+stored mismatches were pre-existing under both algorithms and are not modified
+by this hotfix. No production data was written.
 
 ## Tests
 
-`server/scripts/checkoutSnapshotHashHotfix.p1b2.test.cjs` — 5/5, real MongoDB:
+`server/scripts/checkoutSnapshotHashHotfix.p1b2.test.cjs` — 6/6, real MongoDB:
 
 1. Canonical hash normalizes Dates, drops empty properties, preserves array empties.
-2. Persisted snapshot/hash survives a MongoDB round-trip.
-3. Full gate-on payment preparation succeeds with a Date-bearing policy.
-4. A legacy mismatched unpaid session heals through the gate-on refresh.
-5. Safe restart retires only eligible unpaid orphans; paid/leased/PI sessions are preserved.
+2. Existing plain snapshots keep their legacy canonical hash.
+3. Persisted snapshot/hash survives a MongoDB round-trip.
+4. Full gate-on payment preparation succeeds with a Date-bearing policy.
+5. A legacy mismatched unpaid session heals through the gate-on refresh.
+6. The actual public HTTP checkout route completes gate-on prep and persists a stable hash.
 
 Focused regressions: 84/84. Legacy resource suites match `d76af8ff`'s
 pre-existing failures exactly (no new failing names).

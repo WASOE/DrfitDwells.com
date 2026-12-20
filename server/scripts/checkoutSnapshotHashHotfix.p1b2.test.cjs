@@ -21,8 +21,10 @@ const {
   LEGAL_ACCEPTANCE_CHECKBOX_1_TEXT,
   LEGAL_ACCEPTANCE_CHECKBOX_2_TEXT
 } = require('../config/legalAcceptance');
+const crypto = require('node:crypto');
 const {
   buildQuoteSnapshot,
+  buildQuoteSnapshotHashPayload,
   hashQuoteSnapshot
 } = require('../services/checkout/checkoutSessionSnapshot');
 const {
@@ -50,12 +52,12 @@ const {
   ensureFacilityReservationUniqueIndexForTests
 } = require('../services/facilityBookingService');
 const {
-  assessSessionForSafeRestart,
-  retireSessionForSafeRestart
-} = require('../services/checkout/checkoutSnapshotMismatchRecoveryService');
-const {
   resolveCancellationPolicyDocument
 } = require('../services/cancellationPolicyDocumentResolver');
+const express = require('express');
+const request = require('supertest');
+const bookingRoutes = require('../routes/bookingRoutes');
+const bookingQuoteService = require('../services/bookingQuoteService');
 
 const CHECK_IN = '2099-12-10';
 const CHECK_OUT = '2099-12-12';
@@ -322,6 +324,26 @@ test('canonical hash normalizes Dates, drops empty properties and preserves arra
   );
 });
 
+test('existing plain snapshots keep their legacy canonical hash', () => {
+  const fixture = requestFixture();
+  const base = buildQuoteSnapshot({
+    normalizedInput: normalizeCheckoutSessionInput(fixture.input),
+    quote: fixture.quote
+  });
+  const legacyStable = (value) => {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(legacyStable);
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) sorted[key] = legacyStable(value[key]);
+    return sorted;
+  };
+  const legacyHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(legacyStable(buildQuoteSnapshotHashPayload(base))), 'utf8')
+    .digest('hex');
+  assert.equal(hashQuoteSnapshot(base), legacyHash);
+});
+
 test('persisted quoteSnapshot hash survives a real MongoDB round-trip', async () => {
   const fixture = requestFixture();
   const { session } = await createCheckoutSession(fixture);
@@ -410,61 +432,42 @@ test('a legacy mismatched unpaid session heals through the gate-on refresh', asy
   assert.equal(healed.resourceLease.status, 'active');
 });
 
-test('safe restart retires only unpaid orphan sessions with a mismatched hash', async () => {
-  const orphanFixture = requestFixture({ email: 'orphan@example.com' });
-  const orphan = await createCheckoutSession(orphanFixture);
-  await Session.updateOne(
-    { checkoutId: orphan.session.checkoutId },
-    { $set: { quoteSnapshotHash: '0'.repeat(64) } }
-  );
-  const orphanBefore = await Session.findOne({ checkoutId: orphan.session.checkoutId }).lean();
-  const assessment = await assessSessionForSafeRestart(orphanBefore);
-  assert.equal(assessment.eligible, true);
+test('public HTTP checkout route completes gate-on prep and persists a stable hash', async (t) => {
+  const previousV2 = process.env.CHECKOUT_SESSION_V2;
+  const previousLease = process.env.CHECKOUT_RESOURCE_LEASE_ENABLED;
+  process.env.CHECKOUT_SESSION_V2 = '1';
+  process.env.CHECKOUT_RESOURCE_LEASE_ENABLED = '1';
 
-  const retired = await retireSessionForSafeRestart({
-    checkoutId: orphan.session.checkoutId,
-    expectedSessionVersion: orphanBefore.sessionVersion
-  });
-  assert.equal(retired.retired, true);
-  const after = await Session.findOne({ checkoutId: orphan.session.checkoutId }).lean();
-  assert.equal(after.status, 'superseded');
-  assert.equal(after.sessionVersion, orphanBefore.sessionVersion + 1);
-  assert.equal(after.quoteSnapshotHash, orphanBefore.quoteSnapshotHash);
-  assert.equal(after.canonicalPaymentIntentId, null);
+  const fixture = requestFixture({ email: 'http-route@example.com' });
+  t.mock.method(bookingQuoteService, 'buildPublicBookingQuote', async () => ({
+    ok: true,
+    ...fixture.quote
+  }));
+  const payment = fakeStripe();
+  bookingRoutes.__setStripeClientForTesting(payment.stripe);
+  const app = express();
+  app.use(express.json());
+  app.use('/api/bookings', bookingRoutes);
 
-  const paidFixture = requestFixture({ email: 'paid@example.com' });
-  const paid = await createCheckoutSession(paidFixture);
-  await Session.updateOne(
-    { checkoutId: paid.session.checkoutId },
-    { $set: { status: 'paid', paymentStatus: 'paid', quoteSnapshotHash: '1'.repeat(64) } }
-  );
-  const paidBefore = await Session.findOne({ checkoutId: paid.session.checkoutId }).lean();
-  assert.equal((await assessSessionForSafeRestart(paidBefore)).eligible, false);
-  assert.equal(
-    (await retireSessionForSafeRestart({ checkoutId: paid.session.checkoutId })).retired,
-    false
-  );
-  assert.equal(
-    (await Session.findOne({ checkoutId: paid.session.checkoutId }).lean()).status,
-    'paid'
-  );
+  try {
+    const response = await request(app)
+      .post('/api/bookings/create-payment-intent')
+      .set('X-Forwarded-For', '10.90.0.1')
+      .send(fixture.input);
 
-  const leasedFixture = requestFixture({ email: 'leased@example.com' });
-  const leased = await createCheckoutSession(leasedFixture);
-  await Session.updateOne(
-    { checkoutId: leased.session.checkoutId },
-    {
-      $set: {
-        canonicalPaymentIntentId: 'pi_preserved',
-        quoteSnapshotHash: '2'.repeat(64),
-        resourceLease: { status: 'active' }
-      }
-    }
-  );
-  const leasedBefore = await Session.findOne({ checkoutId: leased.session.checkoutId }).lean();
-  assert.equal((await assessSessionForSafeRestart(leasedBefore)).eligible, false);
-  assert.equal(
-    (await retireSessionForSafeRestart({ checkoutId: leased.session.checkoutId })).retired,
-    false
-  );
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.ok(response.body.clientSecret);
+    assert.ok(response.body.checkoutId);
+
+    const stored = await Session.findOne({ checkoutId: response.body.checkoutId }).lean();
+    assert.equal(hashQuoteSnapshot(stored.quoteSnapshot), stored.quoteSnapshotHash);
+    assert.equal(stored.resourceLease.status, 'active');
+    assert.equal(payment.store.size, 1);
+  } finally {
+    bookingRoutes.__resetStripeClientForTesting();
+    if (previousV2 === undefined) delete process.env.CHECKOUT_SESSION_V2;
+    else process.env.CHECKOUT_SESSION_V2 = previousV2;
+    if (previousLease === undefined) delete process.env.CHECKOUT_RESOURCE_LEASE_ENABLED;
+    else process.env.CHECKOUT_RESOURCE_LEASE_ENABLED = previousLease;
+  }
 });
