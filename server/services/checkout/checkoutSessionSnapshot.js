@@ -16,15 +16,41 @@ function toIntegerCents(value) {
 }
 
 function stableSortKeys(value) {
+  // Dates must become ISO strings before hashing. Treating a Date as a plain
+  // object yields {} (no enumerable keys), which Mongoose then minimizes away,
+  // producing a persisted snapshot that no longer matches its stored hash.
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
   if (value === null || typeof value !== 'object') {
     return value;
   }
   if (Array.isArray(value)) {
+    // Mongoose preserves empty objects inside arrays; keep that shape so the
+    // hash and the persisted document remain identical.
     return value.map(stableSortKeys);
+  }
+  if (typeof value.toHexString === 'function') {
+    return value.toHexString();
+  }
+  if (value._bsontype === 'Decimal128' && typeof value.toString === 'function') {
+    return value.toString();
   }
   const sorted = {};
   for (const key of Object.keys(value).sort()) {
-    sorted[key] = stableSortKeys(value[key]);
+    const normalized = stableSortKeys(value[key]);
+    if (normalized === undefined) continue;
+    // Mongoose minimizes empty object properties on save. Drop them here so
+    // the hashed representation equals the persisted representation.
+    if (
+      normalized &&
+      typeof normalized === 'object' &&
+      !Array.isArray(normalized) &&
+      Object.keys(normalized).length === 0
+    ) {
+      continue;
+    }
+    sorted[key] = normalized;
   }
   return sorted;
 }
@@ -460,7 +486,10 @@ function buildQuoteSnapshotHashPayload(snapshot) {
 }
 
 function hashQuoteSnapshot(snapshot) {
-  const payload = buildQuoteSnapshotHashPayload(snapshot);
+  // Canonicalize the whole snapshot (Dates -> ISO, empty object properties
+  // removed) before selecting the hash payload. This is the same
+  // representation that is persisted, so a Mongo round-trip is hash-stable.
+  const payload = buildQuoteSnapshotHashPayload(stableSortKeys(snapshot));
   return crypto.createHash('sha256').update(stableStringify(payload), 'utf8').digest('hex');
 }
 
