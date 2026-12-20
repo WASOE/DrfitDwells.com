@@ -1,10 +1,12 @@
 # P1 B2 — Production Read-Only Preflight (2026-12-20)
 
 **Accepted/frozen implementation SHA:** `920fde80df6f2089c95abca67c6eac0a195ad50a`
+**Merged:** PR #107 merged at head `2a2db90f5339c04ea53439f046c9554fb654bef9`; master merge commit `0b8c1b1278a70181476f534dfa27122a2e0ae7f8`.
+**Release artifact:** `driftdwells-0b8c1b1278a70181476f534dfa27122a2e0ae7f8.tar.gz`, 1108 files, all git-blob hashes and modes verified, SHA-256 `1cb062490b4b6e1fbb54705f1080a6ea22c00c8d3df2ed5acd6b86735e0d9e87`. Packaged, **not deployed**.
 **Production state observed:** API `290b38cf0b15…` (B1 deployed), payments enabled.
-**Mode:** read-only. No index created, no document written, no flag changed, no merge, no deploy. No Stripe mutation was performed.
+**Mode:** read-only for production. No index created, no document written, no flag changed, no deploy, no Stripe mutation.
 
-This document is the evidence of record for the pre-merge/pre-activation preflight. It does not authorize any production mutation.
+This document is the evidence of record for the merge, artifact publication, and pre-activation preflight. It does not authorize any production mutation beyond the merge that was explicitly authorized.
 
 ---
 
@@ -117,7 +119,42 @@ Monthly distribution of the 152: 2026-05: 4, 06: 8, 07: 30, 08: 9, 09: 27, 10: 3
 
 - 151 are already expired — the guest must start a new checkout anyway; no action needed.
 - **1 is unexpired and expires today (`2026-12-20T13:25:59Z`).** Recommended: activate the gate only after that timestamp so there is zero live exposure. Alternatives (both require separate write authorization and are not part of this preflight): pre-adopt a lease+claim for the live session, or accept the 409 and restart.
-- The **1 paid** session must remain finalizable by the existing B1 paid path. It is finalized through `finalizePaidCheckout` with an explicit `paymentIntentId` (webhook/reconciler), which is not gated, so B1 recovery is preserved. It must not be cancelled or refunded.
+- Captured payments on those sessions must remain finalizable by the existing B1 paid path. They finalize through `finalizePaidCheckout` with an explicit `paymentIntentId` (webhook/reconciler), which is not gated, so B1 recovery is preserved. They must not be cancelled or refunded.
+
+### 3.1 Verified PaymentIntent chargeability (read-only Stripe retrieve, 2026-12-20)
+
+Session expiry is **not** proof that a PaymentIntent is unchargeable: `requires_payment_method` remains confirmable by the guest, and a PI has no expiry of its own. Every outstanding PaymentIntent was therefore retrieved read-only and classified by actual Stripe status. 167 PIs retrieved, all `livemode: true`. **No create, cancel, update, capture, or refund was performed.**
+
+**Set A — 152 unfinalized B1 sessions with a canonical PI and no resource lease:**
+
+| Stripe status | Count | Chargeable? |
+|---|---|---|
+| `requires_payment_method` | 149 | **yes** — still confirmable by the guest |
+| `succeeded` | 2 | already captured |
+| `canceled` | 1 | no |
+
+Proven unchargeable: **1 / 152**. Unproven: **151 / 152**.
+
+**Set B — 15 stale-lease records (`active`/`cancel_pending`) with a PI:**
+
+| Stripe status | Count | Chargeable? |
+|---|---|---|
+| `requires_payment_method` | 14 | **yes** |
+| `canceled` | 1 | no |
+
+Proven unchargeable: **1 / 15**. Unproven: **14 / 15**.
+
+**The 2 `succeeded` PIs (captured, unfinalized, no lease):**
+
+| Amount | Session | Booking ID | Note |
+|---|---|---|---|
+| €120.00 | `pi_active` / `unpaid` / `open` (2026-07-03) | none | captured payment needing B1 paid recovery/review; not cleanup |
+| €150.00 | `paid` / `paid` / `open` (2026-12-18) | none | consistent with the B3.0-refunded duplicate (same prefix/amount/date); the authorized procedure must confirm the full ID and refund record and take **no** action |
+
+**Consequences for activation:**
+- Outstanding PIs must be cancelled (or otherwise terminalized) **per PI**, under explicit authorization, and each cancellation must be verified by re-retrieval. Bulk cleanup "because the session expired" is unsafe for 165 of 167 PIs.
+- The 2 captured PIs are recovery cases, not cleanup: route the €120.00 one to B1 paid review and leave the €150.00 duplicate exactly as refunded.
+- Until every outstanding PI is verified terminal, `ensureCanonicalPaymentIntent` will correctly refuse to reuse it (409), so no second PI is created.
 
 **Pre-existing lease-aware artifacts from an earlier gated experiment (Sep 2026):** 21 sessions carry a `resourceLease`:
 
@@ -149,48 +186,71 @@ Monthly distribution of the 152: 2026-05: 4, 06: 8, 07: 30, 08: 9, 09: 27, 10: 3
 
 **Assessment.** The worker is already enabled and running the B1-era code. B1-era expiry releases accommodation holds on wall-clock expiry with no awareness of a B2 protected lease. That is safe **only while the B2 gate is off**, because no new B2 leases exist. B2 worker semantics (lease reconciliation before resource release, plus a protected-resource guard) exist only in the accepted SHA and are covered by the passing `accommodationCheckoutHoldExpiryWorker` and B2 suites.
 
+**Ordering hazard (corrected).** Because the worker is already enabled, replacing it with the B2 worker starts lease reconciliation on its first tick. That would immediately process the stale leases and may cancel their 14 still-chargeable PIs. Therefore **stale-lease cleanup authorization must be obtained before the worker is replaced**, not after. The API deploy and the worker replacement must be separable, or the worker must be stopped while the deploy completes.
+
 **Conclusion:** expiry-worker readiness for B2 is **not** satisfied by the currently deployed artifact. Enabling B2 requires deploying the accepted B2 API+worker artifact first. The gate must stay off until that deploy, the commercial index, and the stale-lease decision are complete.
 
 ## 5. Guarded activation procedure (requires separate authorization; not executed)
 
-Ordered, each step a separate gate:
+Ordered, each step a separate gate. **Corrected order: cleanup authorization precedes worker replacement.**
 
-1. **Merge authorization** for the accepted implementation (see §6), then confirm CI on the merge result.
-2. **Deploy the B2 API + workers** with `CHECKOUT_RESOURCE_LEASE_ENABLED` still unset, using the existing guarded/atomic mechanisms and worker-provenance verification. Keep B1 recovery (finalize worker + paid reconciler) running. No index is created by deploy (`autoIndex:false`).
-3. **Decide the stale-lease cleanup** (§3): authorize and observe the reconciliation of the 16 expired `active` + 2 `cancel_pending` leases, including any Stripe cancellations. Paid leases are never released.
-4. **Create exactly one index** under a DB authorization:
+1. **Merge** (done: PR #107 → master `0b8c1b12`) and confirm exact-master CI.
+2. **Verify outstanding PaymentIntents per PI** (§3.1; done read-only). Session expiry is not evidence of unchargeability.
+3. **Obtain stale-lease cleanup authorization *before* replacing the worker.** Authorize the exact set (15 PIs: 14 `requires_payment_method`, 1 `canceled`) and the exact action per PI (cancel → verify `canceled` → release exact lease). The 3 paid leases are excluded. The 2 captured PIs are recovery cases, not cleanup.
+4. **Execute the authorized cleanup** (or run the B2 worker only after this authorization) and re-retrieve each PI to prove `canceled`. Do not release a lease whose PI is not proven terminal.
+5. **Deploy the B2 API** with `CHECKOUT_RESOURCE_LEASE_ENABLED` unset, using guarded/atomic mechanisms and worker-provenance verification. Keep B1 recovery (finalize worker + paid reconciler) running. No index is created by deploy (`autoIndex:false`).
+6. **Replace the expiry worker** only after step 4 is complete and verified, so its first tick cannot act on unauthorised stale PIs.
+7. **Create exactly one index** under a DB authorization:
    `checkoutresourceattempts { commercialStayKey: 1 }` unique, partial `{ isLive: true, commercialStayKey: { $type:'string', $gt:'' } }`, name `checkoutResourceAttempt_commercialStay_live_unique`.
    Before/after: re-run the read-only preflight and the `commercialStayKey` duplicate probe; require all collection document counts unchanged.
-5. **Re-run preflight** and require 23/23 MATCH, 0 conflicts, 0 duplicate blockers, and exit 0.
-6. **Wait past the last live B1 session expiry** (`2026-12-20T13:25:59Z`) so no live pre-B2 PI is stranded.
-7. **Enable the gate** on one API process first (`CHECKOUT_RESOURCE_LEASE_ENABLED=1`), allowed only after step 5. Verify a canary read-only invariant report and health.
-8. **Soak and monitor** before enabling on all processes. Payments stay enabled throughout; no refund is automatic.
+8. **Re-run preflight** and require 23/23 MATCH, 0 conflicts, 0 duplicate blockers, and exit 0.
+9. **Wait past the last live B1 session expiry** (`2026-12-20T13:25:59Z`) so no live pre-B2 PI is stranded.
+10. **Enable the gate** on one API process first (`CHECKOUT_RESOURCE_LEASE_ENABLED=1`), allowed only after step 8 and step 2/3/4 verification. Verify a canary read-only invariant report and health.
+11. **Soak and monitor** before enabling on all processes. Payments stay enabled throughout; no refund is automatic.
 
-**Stop conditions:** any preflight conflict or duplicate blocker; any document-count drift during index creation; any paid lease excluded from release being touched; any second PI created for one stay.
+**Stop conditions:** any preflight conflict or duplicate blocker; any document-count drift during index creation; any paid lease excluded from release being touched; any second PI created for one stay; any outstanding PI not proven terminal being treated as unchargeable.
 
-## 6. Rollback procedure (preserving B1)
+## 6. Rollback procedure (preserving B1 and protecting existing B2 leases)
 
+**Critical constraint.** The B1 expiry worker has no `protectedLeaseOwnsResource` guard and does not reconcile leases. If B1 workers are restored while any B2 protected lease exists, wall-clock expiry can release accommodation/facility/voucher resources that a payment-capable B2 checkout still owns — a double-booking/oversell risk. Therefore:
+
+- **Never restore the B1 expiry worker while any B2 protected lease exists.** Either (a) keep the B2 worker running (it is backward-compatible: with the gate off no new leases are created, and it will drain only existing leases), or (b) contain new payment prep and drain every B2 lease to a terminal state, verifying each, before restoring B1 workers.
 - **Disable the B2 gate** (`CHECKOUT_RESOURCE_LEASE_ENABLED` unset) **with simultaneous new-payment-prep containment**, because turning the gate off loses concurrent protection. Containment = pause new payment preparation at the boundary (edge 503 on `POST /api/bookings/create-payment-intent`, or `CHECKOUT_SESSION_V2=0` for new sessions) for the window.
-- **Restore the previous verified API + worker artifact** (B1 `290b38cf…`) via the atomic release pointer; re-verify worker provenance, health, and the payment contract.
+- **Restore the previous verified API artifact** (B1 `290b38cf…`) via the atomic release pointer; re-verify health and the payment contract.
 - **Keep every index.** The commercial index is additive and must never be dropped on rollback. Keep additive fields.
-- **Never** cancel/refund/delete bookings, payments, issues, leases, or evidence during rollback. In-flight paid work remains recoverable by the finalize worker / paid reconciler.
+- **Never** cancel/refund/delete bookings, payments, issues, leases, or evidence during rollback. In-flight paid work remains recoverable by the finalize worker / paid reconciler. Do not cancel outstanding PIs during rollback without a separate per-PI authorization.
 - **Do not roll B1 back** while B2 relies on snapshot authority.
 - Restore the frontend pointer only if the frontend changed (it does not for B2).
-- Verify: health, read-only invariant report, no new duplicate cases, existing bookings/finalization unaffected.
+- Verify: health, read-only invariant report, no new duplicate cases, existing bookings/finalization unaffected, and zero live B2 leases before any B1 worker is restored.
 
-## 7. Exact merge authorization request
+## 7. Merge record and exact activation authorization request
 
-> **Authorization requested:** merge `fix/p1-b2-pre-payment-guard` into `master`, with the B2 implementation frozen at `920fde80df6f2089c95abca67c6eac0a195ad50a` and only documentation/evidence commits after that SHA.
+### 7.1 Merge (completed under explicit owner authorization)
+
+> **Merged:** PR #107 at head `2a2db90f5339c04ea53439f046c9554fb654bef9` into `master`.
+> **Merge commit:** `0b8c1b1278a70181476f534dfa27122a2e0ae7f8`.
+> **Frozen implementation:** `920fde80df6f2089c95abca67c6eac0a195ad50a` (ancestor of master).
+> **Method:** merge commit; no force-push, no history rewrite.
+> **Release artifact:** packaged and hash-verified for `0b8c1b12` (§ header); not deployed.
+
+### 7.2 Activation authorization request (separate; not granted by this document)
+
+> **Authorization requested:** the ordered activation of B2 in three separately-approved production actions.
 >
-> **Exact accepted implementation SHA:** `920fde80df6f2089c95abca67c6eac0a195ad50a`
-> **Base:** `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd`
-> **Merge method:** squash or merge commit per repository policy; **no** force-push, **no** history rewrite.
-> **Preconditions already verified:** 5/5 CI success at `920fde80`; B2 focused suite 21/21; regression 128/128; zero new failures in lease/finalization/fence/hold suites; read-only production preflight 22/23 MATCH with the single expected B2 index ABSENT-eligible, zero duplicate blockers, active-cabin slugs complete.
-> **Explicitly out of scope of this authorization:** deployment, production index creation, `CHECKOUT_RESOURCE_LEASE_ENABLED` enablement, stale-lease Stripe cancellation, any refund, any customer communication, any change to `ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE`.
-> **Post-merge:** B2 is merged but **not active**; production remains on B1 with payments enabled and the gate off until the §5 activation gates are separately authorized.
+> **A. Stale-lease cleanup (required first, before any worker replacement):**
+> cancel the 14 still-chargeable stale-lease PaymentIntents (session/lease set in §3.1), verify each by re-retrieval, release only the exact leases whose PI is proven terminal, exclude the 3 paid leases, and take no action on the 2 captured PIs (route the €120.00 one to B1 paid review; leave the €150.00 refunded duplicate untouched).
+>
+> **B. Index creation (one index):**
+> `checkoutresourceattempts { commercialStayKey: 1 }` unique, partial `{ isLive: true, commercialStayKey: { $type:'string', $gt:'' } }`, name `checkoutResourceAttempt_commercialStay_live_unique`, with pre/post preflight, duplicate probe, and unchanged document counts.
+>
+> **C. API/worker deploy and gate enablement:**
+> deploy API `0b8c1b12` (artifact above) with `CHECKOUT_RESOURCE_LEASE_ENABLED` unset; replace the expiry worker only after A completes; re-run preflight to 23/23; wait past `2026-12-20T13:25:59Z`; enable the gate on one process, then soak, then all processes.
+>
+> **Explicitly out of scope until separately approved:** any refund, any customer communication, any change to `ACCOMMODATION_CHECKOUT_HOLD_EXPIRY_EXECUTE` beyond the worker replacement described, and any drop of the commercial index.
+> **Rollback:** §6 — never restore the B1 expiry worker while a B2 protected lease exists; keep indexes; no cancellation/refund without separate per-PI authorization.
 
 ---
 
-**Evidence files:** `/tmp/opencode/b2-prod-preflight.json`, `b2-prod-preflight-classification.txt`, `b2-prod-cabins.json`, `b2-prod-cabin-slug-audit.txt`, `b2-prod-b1-pi.json`, `b2-prod-b1-pi-detail.json`, `b2-prod-lease-detail.json`, `b2-prod-booking-dups.json` (local, read-only captures; no secrets).
+**Evidence files:** `/tmp/opencode/b2-prod-preflight.json`, `b2-prod-preflight-classification.txt`, `b2-prod-cabins.json`, `b2-prod-cabin-slug-audit.txt`, `b2-prod-b1-pi.json`, `b2-prod-b1-pi-detail.json`, `b2-prod-lease-detail.json`, `b2-prod-booking-dups.json`, `b2-prod-pi-verification.json`, `b2-prod-succeeded.json`, `/tmp/opencode/b2-release-artifact/verification.json` (local, read-only captures; no secrets).
 
-**No merge, deployment, index creation, document write, flag change, or Stripe mutation was performed. Payments remain enabled.**
+**Merge was performed under explicit authorization. No deployment, index creation, document write, flag change, or Stripe mutation was performed. Payments remain enabled.**
