@@ -1,9 +1,27 @@
 # P1 B2 — Pre-Payment Duplicate-Stay Guard
-**Status:** CORRECTED — awaiting independent review. No merge/deploy. `CHECKOUT_RESOURCE_LEASE_ENABLED` remains off.
+**Status:** ACCEPTED and FROZEN at implementation SHA `920fde80df6f2089c95abca67c6eac0a195ad50a`. Not merged, not deployed. `CHECKOUT_RESOURCE_LEASE_ENABLED` remains off. Merge is a separate authorization (§0).
 
 **Branch:** `fix/p1-b2-pre-payment-guard`
 **Base:** `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` (current master, B1 deployed)
 **Payment contract:** `checkout-payment-v2-recovery-2` (unchanged from B1)
+
+## 0. Independent acceptance record (2026-12-20)
+
+**Accepted implementation SHA:** `920fde80df6f2089c95abca67c6eac0a195ad50a` — frozen. The implementation tree at this SHA is the accepted B2 candidate; no code change is permitted under this acceptance. Commits after this SHA are evidence/preflight documentation only.
+
+**Acceptance basis (all verified at the exact SHA):**
+
+| Item | Evidence |
+|---|---|
+| CI | 5/5 checks success at `920fde80`: Release safety `50534178833`, Release safety arrival guard `50534178885`, plus Apache/browser/payment contract, Historical rollback build, AlmaLinux frontend migration |
+| Defect closure | All five prior review defects closed and evidenced: (1) atomic fence→lease ownership on one indexed row, no handoff gap; (2) ownership verified before every PI create/reuse; (3) unknown status / failed cancellation retained, no replacement PI; (4) actual `commercialStayKey` index verified at runtime, fail closed; (5) real service-level concurrency tests |
+| Focused suite | `checkoutPrepaymentGuard.p1b2` 21/21 (real MongoDB, real inventory, facility holds, voucher ledger, instrumented Stripe) |
+| Regression | 128/128 (`checkoutCanonicalPaymentIntent.service` 30, index preflight, `checkoutSessionRoutes` 13, `checkoutQuoteAuthority.p1b1` 13, `giftVoucherBatch7BookingRedemption` 18) |
+| Lease/finalization/fence/hold | Zero new failures versus the previous head; 49 previously failing fixtures now pass |
+
+**Decision:** ACCEPTED for merge, subject to the separate merge authorization and the production activation gates in `10_P1_B2_PRODUCTION_PREFLIGHT.md`. This record does not authorize merge, deployment, index creation, or flag changes.
+
+**Production preflight:** read-only, completed 2026-12-20 — see `10_P1_B2_PRODUCTION_PREFLIGHT.md`. Result: 22/23 indexes MATCH, the one B2 commercial index ABSENT-eligible, zero duplicate blockers, cabin slugs remediated for all active cabins, 152 pre-B2 PaymentIntents identified for transition handling, expiry-worker semantics require the B2 artifact.
 
 ## 1. Core mechanism
 
