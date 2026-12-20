@@ -1,5 +1,5 @@
 # P1 B2 — Pre-Payment Duplicate-Stay Guard
-**Status:** ACCEPTED and FROZEN at implementation SHA `920fde80df6f2089c95abca67c6eac0a195ad50a`. Not merged, not deployed. `CHECKOUT_RESOURCE_LEASE_ENABLED` remains off. Merge is a separate authorization (§0).
+**Status:** ACCEPTED and FROZEN at implementation SHA `920fde80df6f2089c95abca67c6eac0a195ad50a`; **merged** into master as `0b8c1b1278a70181476f534dfa27122a2e0ae7f8` (PR #107). Not deployed, not activated. `CHECKOUT_RESOURCE_LEASE_ENABLED` remains off. Activation is a separate authorization (§0).
 
 **Branch:** `fix/p1-b2-pre-payment-guard`
 **Base:** `290b38cf0b1570e19a5dbdb1cb0d9a52ba74d2bd` (current master, B1 deployed)
@@ -19,7 +19,7 @@
 | Regression | 128/128 (`checkoutCanonicalPaymentIntent.service` 30, index preflight, `checkoutSessionRoutes` 13, `checkoutQuoteAuthority.p1b1` 13, `giftVoucherBatch7BookingRedemption` 18) |
 | Lease/finalization/fence/hold | Zero new failures versus the previous head; 49 previously failing fixtures now pass |
 
-**Decision:** ACCEPTED for merge, subject to the separate merge authorization and the production activation gates in `10_P1_B2_PRODUCTION_PREFLIGHT.md`. This record does not authorize merge, deployment, index creation, or flag changes.
+**Decision:** ACCEPTED and MERGED — PR #107 merged at head `2a2db90f5339c04ea53439f046c9554fb654bef9` into master `0b8c1b1278a70181476f534dfa27122a2e0ae7f8` under explicit owner authorization, with the release artifact packaged and hash-verified (not deployed). Activation remains separately authorized; see `10_P1_B2_PRODUCTION_PREFLIGHT.md`. This record does not authorize deployment, index creation, or flag changes.
 
 **Production preflight:** read-only, completed 2026-12-20 — see `10_P1_B2_PRODUCTION_PREFLIGHT.md`. Result: 22/23 indexes MATCH, the one B2 commercial index ABSENT-eligible, zero duplicate blockers, cabin slugs remediated for all active cabins, 152 pre-B2 PaymentIntents identified for transition handling, expiry-worker semantics require the B2 artifact.
 
