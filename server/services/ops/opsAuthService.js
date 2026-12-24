@@ -62,7 +62,17 @@ async function tryOpsUserLogin(username, password) {
 }
 
 function issueTokenResponse(res, payload) {
-  const jwtSecret = process.env.ADMIN_JWT_SECRET || authDefaults.adminJwtSecret;
+  // Fail closed: the public dev secret must never sign tokens in production.
+  const jwtSecret =
+    process.env.ADMIN_JWT_SECRET ||
+    (process.env.NODE_ENV !== 'production' ? authDefaults.adminJwtSecret : null);
+  if (!jwtSecret) {
+    console.error('ADMIN_JWT_SECRET not configured');
+    return res.status(500).json({
+      success: false,
+      message: 'Server configuration error'
+    });
+  }
   const token = createToken(payload, jwtSecret);
   return res.json({
     success: true,

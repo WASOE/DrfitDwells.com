@@ -712,37 +712,51 @@ const login = async (req, res) => {
       });
     }
 
-    const adminUser = process.env.ADMIN_USER || authDefaults.adminUser;
-    const adminPass = process.env.ADMIN_PASS || authDefaults.adminPass;
-    const operatorUser = process.env.ADMIN_OPERATOR_USER || authDefaults.operatorUser;
-    const operatorPass = process.env.ADMIN_OPERATOR_PASS || authDefaults.operatorPass;
+    // Legacy env logins. The public dev defaults in config/defaults.js are never used in
+    // production: admin requires ADMIN_USER/ADMIN_PASS (enforced at startup), and the
+    // operator login is disabled unless BOTH ADMIN_OPERATOR_USER and ADMIN_OPERATOR_PASS are set.
+    const isProduction = process.env.NODE_ENV === 'production';
+    const operatorEnvConfigured = Boolean(
+      process.env.ADMIN_OPERATOR_USER && process.env.ADMIN_OPERATOR_PASS
+    );
 
-    if (!process.env.ADMIN_USER || !process.env.ADMIN_PASS || !process.env.ADMIN_JWT_SECRET) {
+    const adminUser = process.env.ADMIN_USER || (isProduction ? null : authDefaults.adminUser);
+    const adminPass = process.env.ADMIN_PASS || (isProduction ? null : authDefaults.adminPass);
+    const operatorUser = operatorEnvConfigured
+      ? process.env.ADMIN_OPERATOR_USER
+      : isProduction ? null : (process.env.ADMIN_OPERATOR_USER || authDefaults.operatorUser);
+    const operatorPass = operatorEnvConfigured
+      ? process.env.ADMIN_OPERATOR_PASS
+      : isProduction ? null : (process.env.ADMIN_OPERATOR_PASS || authDefaults.operatorPass);
+
+    if (!isProduction && (!process.env.ADMIN_USER || !process.env.ADMIN_PASS || !process.env.ADMIN_JWT_SECRET)) {
       console.warn('Admin login using fallback credentials from config/defaults.js. Set ADMIN_USER, ADMIN_PASS, and ADMIN_JWT_SECRET for production.');
     }
-    if (!process.env.ADMIN_OPERATOR_USER || !process.env.ADMIN_OPERATOR_PASS) {
-      console.warn('Operator login using fallback credentials from config/defaults.js. Set ADMIN_OPERATOR_USER and ADMIN_OPERATOR_PASS for production.');
+    if (!operatorEnvConfigured) {
+      console.warn(
+        isProduction
+          ? 'Legacy operator login disabled: ADMIN_OPERATOR_USER and ADMIN_OPERATOR_PASS are not both set.'
+          : 'Operator login using fallback credentials from config/defaults.js. Set ADMIN_OPERATOR_USER and ADMIN_OPERATOR_PASS for production.'
+      );
     }
 
     const userBuf = Buffer.from(String(username || ''), 'utf8');
     const passBuf = Buffer.from(String(password || ''), 'utf8');
 
-    const adminUserBuf = Buffer.from(adminUser, 'utf8');
-    const adminPassBuf = Buffer.from(adminPass, 'utf8');
-    const operatorUserBuf = Buffer.from(operatorUser, 'utf8');
-    const operatorPassBuf = Buffer.from(operatorPass, 'utf8');
+    const credentialsMatch = (expectedUser, expectedPass) => {
+      if (!expectedUser || !expectedPass) return false;
+      const expectedUserBuf = Buffer.from(expectedUser, 'utf8');
+      const expectedPassBuf = Buffer.from(expectedPass, 'utf8');
+      return (
+        userBuf.length === expectedUserBuf.length &&
+        crypto.timingSafeEqual(userBuf, expectedUserBuf) &&
+        passBuf.length === expectedPassBuf.length &&
+        crypto.timingSafeEqual(passBuf, expectedPassBuf)
+      );
+    };
 
-    const adminMatch =
-      userBuf.length === adminUserBuf.length &&
-      crypto.timingSafeEqual(userBuf, adminUserBuf) &&
-      passBuf.length === adminPassBuf.length &&
-      crypto.timingSafeEqual(passBuf, adminPassBuf);
-
-    const operatorMatch =
-      userBuf.length === operatorUserBuf.length &&
-      crypto.timingSafeEqual(userBuf, operatorUserBuf) &&
-      passBuf.length === operatorPassBuf.length &&
-      crypto.timingSafeEqual(passBuf, operatorPassBuf);
+    const adminMatch = credentialsMatch(adminUser, adminPass);
+    const operatorMatch = !adminMatch && credentialsMatch(operatorUser, operatorPass);
 
     if (!adminMatch && !operatorMatch) {
       return res.status(401).json({
