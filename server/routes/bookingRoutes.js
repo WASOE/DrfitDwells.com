@@ -32,6 +32,10 @@ const {
   ENTITY_POPULATE_FIELDS,
   buildBookingConfirmation
 } = require('../services/bookings/bookingConfirmationReadModel');
+const {
+  isBookingOwnerEmail,
+  buildPublicBookingView
+} = require('../services/bookings/bookingPublicView');
 const promoService = require('../services/promoService');
 const emailService = require('../services/emailService');
 const {
@@ -3376,16 +3380,7 @@ router.get('/:id', validateId('id'), async (req, res) => {
     }
 
     const bookingObj = booking.toObject();
-    const { email } = req.query;
-    const isOwner = email && email.toLowerCase() === (bookingObj.guestInfo?.email || '').toLowerCase();
-
-    if (!isOwner && bookingObj.guestInfo) {
-      const e = bookingObj.guestInfo.email || '';
-      const [local, domain] = e.split('@');
-      bookingObj.guestInfo.email = local ? `${local.slice(0, 3)}***@${domain || ''}` : '';
-      const p = bookingObj.guestInfo.phone || '';
-      bookingObj.guestInfo.phone = p.length > 4 ? `***${p.slice(-4)}` : '****';
-    }
+    const isOwner = isBookingOwnerEmail(bookingObj, req.query.email);
 
     if (bookingObj.checkIn) {
       bookingObj.checkInDateOnly = formatSofiaDateOnly(bookingObj.checkIn);
@@ -3396,7 +3391,7 @@ router.get('/:id', validateId('id'), async (req, res) => {
 
     res.json({
       success: true,
-      data: { booking: bookingObj }
+      data: { booking: buildPublicBookingView(bookingObj, { isOwner }) }
     });
 
   } catch (error) {

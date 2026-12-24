@@ -30,7 +30,7 @@
     "validate:sync": "node scripts/validateCalendarSync.js",
     "validate:syncscheduler": "node scripts/validateCalendarSyncScheduler.js",
     "maintenance:archive-fixtures": "node scripts/maintenance/archiveFixtureContamination.js",
-    "test:security": "node --test scripts/securityHardening.test.cjs",
+    "test:security": "node --test scripts/securityHardening.test.cjs scripts/legacyAuthProductionDefaults.test.cjs scripts/bookingPublicViewPrivacy.test.cjs",
     "test:server-imports": "node --test scripts/serverImportPathAudit.test.cjs",
     "test:meta-tracking": "node --test scripts/metaTrackingHardening.test.cjs",
     "test:lifecycle-email": "node --test scripts/bookingLifecycleEmail.contract.test.cjs",
