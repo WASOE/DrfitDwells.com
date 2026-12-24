@@ -99,9 +99,9 @@ test('classify real customer pending_payment is not matched', () => {
     status: 'pending_payment',
     purchaseRequestId: 'gvr_customer_real_1',
     buyerName: 'Maria Petrova',
-    buyerEmail: 'maria.petrova@gmail.com',
+    buyerEmail: 'guest-1@example.test',
     recipientName: 'Ivan Petrova',
-    recipientEmail: 'ivan.petrova@gmail.com'
+    recipientEmail: 'guest-2@example.test'
   });
   assert.equal(result.matched, false);
   assert.equal(result.reason, 'no_noise_markers');
@@ -214,9 +214,9 @@ test('real customer pending_payment is not touched by cleanup run', async () => 
     buildVoucher({
       purchaseRequestId: 'gvr_customer_safe_1',
       buyerName: 'Anna Guest',
-      buyerEmail: 'anna.guest@proton.me',
+      buyerEmail: 'guest-3@example.test',
       recipientName: 'Chris Guest',
-      recipientEmail: 'chris.guest@proton.me'
+      recipientEmail: 'guest-4@example.test'
     })
   );
 
