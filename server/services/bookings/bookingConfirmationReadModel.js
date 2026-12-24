@@ -1,5 +1,6 @@
 const moment = require('moment');
 const { formatSofiaDateOnly } = require('../../utils/dateTime');
+const { isBookingOwnerEmail } = require('./bookingPublicView');
 
 const ENTITY_POPULATE_FIELDS =
   'name description imageUrl location meetingPoint packingList arrivalGuideUrl safetyNotes emergencyContact arrivalWindowDefault transportCutoffs';
@@ -147,6 +148,10 @@ function buildBookingRef(bookingId, checkInDateOnly) {
   return `DW-${year}${month}${day}-${idStr.slice(-3)}`;
 }
 
+/**
+ * Owner (matching ?email) sees their name and email. Anyone else gets an empty guest block:
+ * no name, no masked email or phone fragments.
+ */
 function maskGuestInfo(guestInfo, isOwner) {
   const base = guestInfo && typeof guestInfo === 'object' ? { ...guestInfo } : {};
   if (isOwner) {
@@ -156,16 +161,11 @@ function maskGuestInfo(guestInfo, isOwner) {
       email: String(base.email || '').trim()
     };
   }
-  const e = String(base.email || '');
-  const [local, domain] = e.split('@');
-  const maskedEmail = local ? `${local.slice(0, 3)}***@${domain || ''}` : '';
-  const p = String(base.phone || '');
-  const maskedPhone = p.length > 4 ? `***${p.slice(-4)}` : '****';
   return {
-    firstName: String(base.firstName || '').trim(),
-    lastName: String(base.lastName || '').trim(),
-    email: maskedEmail,
-    phone: maskedPhone
+    firstName: '',
+    lastName: '',
+    email: '',
+    phone: ''
   };
 }
 
@@ -178,13 +178,7 @@ function buildBookingConfirmation(booking, { queryEmail } = {}) {
   const checkOutDateOnly = bookingObj.checkOut
     ? formatSofiaDateOnly(bookingObj.checkOut)
     : '';
-  const ownerEmail = String(bookingObj.guestInfo?.email || '')
-    .trim()
-    .toLowerCase();
-  const normalizedQuery = String(queryEmail || '')
-    .trim()
-    .toLowerCase();
-  const isOwner = Boolean(normalizedQuery && ownerEmail && normalizedQuery === ownerEmail);
+  const isOwner = isBookingOwnerEmail(bookingObj, queryEmail);
 
   const totalNights = moment(bookingObj.checkOut).diff(moment(bookingObj.checkIn), 'days');
 
@@ -206,8 +200,8 @@ function buildBookingConfirmation(booking, { queryEmail } = {}) {
     tripType: bookingObj.tripType || null,
     transportMethod: bookingObj.transportMethod || null,
     romanticSetup: Boolean(bookingObj.romanticSetup),
-    specialRequests: bookingObj.specialRequests || null,
-    promoCode: bookingObj.promoCode || null,
+    specialRequests: isOwner ? bookingObj.specialRequests || null : null,
+    promoCode: isOwner ? bookingObj.promoCode || null : null,
     idempotentReplay: false,
     existingBookingRedirect: null
   };

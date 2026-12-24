@@ -523,7 +523,7 @@ test('REGRESSION: incident shape — overdue pending attemptCount 0 after finali
   // - checkout finalization already complete
   // - worker starts later → exactly one send
   const booking = await createConfirmedBooking({
-    email: 'silencesky.fly@gmail.com',
+    email: 'guest-1@example.test',
     checkoutId: 'chk_incident_regression_1'
   });
   assert.equal(booking.confirmationEmailSentAt == null, true);
@@ -531,7 +531,7 @@ test('REGRESSION: incident shape — overdue pending attemptCount 0 after finali
   const correlationKey = bookingLifecycleCorrelationKey({
     bookingId: booking._id,
     templateKey: 'booking_confirmed',
-    recipientEmail: 'silencesky.fly@gmail.com'
+    recipientEmail: 'guest-1@example.test'
   });
   const overdueAt = new Date(Date.now() - 3 * 60 * 60 * 1000);
   await EmailDeliveryState.create({
@@ -540,7 +540,7 @@ test('REGRESSION: incident shape — overdue pending attemptCount 0 after finali
     bookingId: booking._id,
     checkoutId: booking.checkoutId,
     templateKey: 'booking_confirmed',
-    recipient: 'silencesky.fly@gmail.com',
+    recipient: 'guest-1@example.test',
     latestStatus: 'pending',
     latestEventAt: overdueAt,
     nextAttemptAt: overdueAt,
