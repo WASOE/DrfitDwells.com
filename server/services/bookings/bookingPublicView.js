@@ -2,14 +2,17 @@
 
 /**
  * Guest-facing view of a booking for the unauthenticated GET /api/bookings/:id route.
+ * Both views are explicit allowlists; any field not listed here is never returned.
  *
- * - Without a matching ?email: only the explicit, non-personal allowlist below.
- * - With a matching ?email (the owner): the booking as before, minus fields a guest must
- *   never receive (consent IP/user agent, Stripe customer/payment-method IDs, internal
- *   refund/settlement/review notes and ops-only audit data).
+ * - Without a matching ?email: PUBLIC_BOOKING_FIELDS only (no personal data).
+ * - With a matching ?email (the owner): PUBLIC_BOOKING_FIELDS plus OWNER_BOOKING_FIELDS,
+ *   with guestInfo and legalAcceptance reduced to their own allowlists
+ *   (legalAcceptance never includes ip or userAgent).
+ *
+ * Client consumer: ValleyGuide (no ?email; reads _id and cabinId/cabinTypeId.location).
+ * No current consumer passes ?email to this route.
  */
 
-/** Non-owner allowlist. Client consumer: ValleyGuide (_id, cabinId/cabinTypeId.location). */
 const PUBLIC_BOOKING_FIELDS = Object.freeze([
   '_id',
   'status',
@@ -24,19 +27,37 @@ const PUBLIC_BOOKING_FIELDS = Object.freeze([
   'unitId'
 ]);
 
-/** Top-level fields removed even for the owner. */
-const OWNER_HIDDEN_FIELDS = Object.freeze([
-  'stripeCustomerId',
-  'stripeReusablePaymentMethodId',
-  'cancellationSettlement',
-  'cancellationReview',
-  'cleaningNotes',
-  'legalConsentEvidenceAudit',
-  'metadata'
+/** Added for the owner, on top of PUBLIC_BOOKING_FIELDS. */
+const OWNER_BOOKING_FIELDS = Object.freeze([
+  'guestInfo',
+  'totalPrice',
+  'subtotalPrice',
+  'discountAmount',
+  'giftVoucherAppliedCents',
+  'stripePaidAmountCents',
+  'paymentSettlementStatus',
+  'specialRequests',
+  'tripType',
+  'transportMethod',
+  'romanticSetup',
+  'promoCode',
+  'legalAcceptance'
 ]);
 
-/** legalAcceptance sub-fields removed even for the owner. */
-const OWNER_HIDDEN_LEGAL_ACCEPTANCE_FIELDS = Object.freeze(['ip', 'userAgent']);
+const OWNER_GUEST_INFO_FIELDS = Object.freeze(['firstName', 'lastName', 'email', 'phone']);
+
+/** Acceptance versions, timestamp, locale and accepted text. Never ip or userAgent. */
+const OWNER_LEGAL_ACCEPTANCE_FIELDS = Object.freeze([
+  'termsVersion',
+  'activityRiskVersion',
+  'cancellationPolicyCode',
+  'cancellationPolicyVersion',
+  'cancellationPolicyUrl',
+  'acceptedAt',
+  'locale',
+  'checkbox1TextSnapshot',
+  'checkbox2TextSnapshot'
+]);
 
 function normalizeEmail(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -49,28 +70,31 @@ function isBookingOwnerEmail(bookingObj, queryEmail) {
   return Boolean(provided && ownerEmail && provided === ownerEmail);
 }
 
-function buildPublicBookingView(bookingObj, { isOwner } = {}) {
-  if (!isOwner) {
-    const view = {};
-    for (const field of PUBLIC_BOOKING_FIELDS) {
-      if (bookingObj[field] !== undefined) view[field] = bookingObj[field];
-    }
-    return view;
+function pick(source, fields) {
+  const out = {};
+  if (!source || typeof source !== 'object') return out;
+  for (const field of fields) {
+    if (source[field] !== undefined) out[field] = source[field];
   }
+  return out;
+}
 
-  const view = { ...bookingObj };
-  for (const field of OWNER_HIDDEN_FIELDS) delete view[field];
-  if (view.legalAcceptance && typeof view.legalAcceptance === 'object') {
-    view.legalAcceptance = { ...view.legalAcceptance };
-    for (const field of OWNER_HIDDEN_LEGAL_ACCEPTANCE_FIELDS) delete view.legalAcceptance[field];
+function buildPublicBookingView(bookingObj, { isOwner } = {}) {
+  if (!isOwner) return pick(bookingObj, PUBLIC_BOOKING_FIELDS);
+
+  const view = pick(bookingObj, [...PUBLIC_BOOKING_FIELDS, ...OWNER_BOOKING_FIELDS]);
+  if (view.guestInfo) view.guestInfo = pick(view.guestInfo, OWNER_GUEST_INFO_FIELDS);
+  if (view.legalAcceptance) {
+    view.legalAcceptance = pick(view.legalAcceptance, OWNER_LEGAL_ACCEPTANCE_FIELDS);
   }
   return view;
 }
 
 module.exports = {
   PUBLIC_BOOKING_FIELDS,
-  OWNER_HIDDEN_FIELDS,
-  OWNER_HIDDEN_LEGAL_ACCEPTANCE_FIELDS,
+  OWNER_BOOKING_FIELDS,
+  OWNER_GUEST_INFO_FIELDS,
+  OWNER_LEGAL_ACCEPTANCE_FIELDS,
   isBookingOwnerEmail,
   buildPublicBookingView
 };
