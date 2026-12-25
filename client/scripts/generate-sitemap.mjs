@@ -28,6 +28,8 @@ export function getPublicRouteUrls(routeRegistry = routes, siteUrl = DEFAULT_SIT
     if (!Array.isArray(route.locales) || route.locales.length === 0) {
       throw new Error(`Public SEO route has no supported locales: ${route.path}`);
     }
+    // Registered for prerendering and sharing, but not offered to search engines.
+    if (route.robots === 'noindex') continue;
 
     for (const locale of route.locales) {
       if (!['en', 'bg'].includes(locale)) {

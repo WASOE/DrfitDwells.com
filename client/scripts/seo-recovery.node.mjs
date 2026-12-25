@@ -71,7 +71,7 @@ function collectTypes(value, types = new Set()) {
 
 test('compiled raw HTML contains complete route-specific multilingual metadata', () => {
   assert.ok(fs.existsSync(DIST_DIR), 'Run the normal production build before SEO regression tests.');
-  assert.equal(expectedRoutes.length, 40, 'Update route coverage expectations when the public route registry changes.');
+  assert.equal(expectedRoutes.length, 50, 'Update route coverage expectations when the public route registry changes.');
   const routePaths = expectedRoutes.map(({ path }) => path);
   for (const expected of [
     '/off-grid-cabins-bulgaria',
@@ -234,6 +234,21 @@ test('compiled JSON-LD uses supported, content-backed public schemas', () => {
   assert.ok(
     !winter.types.has('Event'),
     'Do not assert tentative Winter Village preview dates as confirmed events; add Event JSON-LD only after confirmation.'
+  );
+});
+
+test('committed sitemap matches the generator and omits registry routes marked noindex (no build needed)', () => {
+  const sourceSitemap = fs.readFileSync(path.join(CLIENT_DIR, 'public/sitemap.xml'), 'utf8');
+  assert.equal(sourceSitemap, createSitemap(routes), 'Run npm run generate:sitemap and commit public/sitemap.xml.');
+  const listedPaths = getPublicRouteUrls(routes).map((url) => new URL(url).pathname);
+  const noindexRoutes = routes.filter((route) => route.robots === 'noindex');
+  assert.ok(noindexRoutes.length > 0);
+  for (const route of noindexRoutes) {
+    assert.ok(!listedPaths.includes(trailingSlash(route.path)), `${route.path} is noindex and must not be in the sitemap`);
+  }
+  assert.equal(
+    listedPaths.length,
+    expectedRoutes.length - noindexRoutes.reduce((sum, route) => sum + route.locales.length, 0)
   );
 });
 

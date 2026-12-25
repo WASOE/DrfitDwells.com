@@ -37,9 +37,11 @@ Event markup only after the event dates and details are confirmed for booking.
 `client/scripts/generate-sitemap.mjs` builds `client/public/sitemap.xml` from
 the public route registry during the normal build. It emits only registered
 English and Bulgarian pages and applies the shared trailing-slash policy. The
-interactive, transactional, private, redirected, and noindex routes are not
-registered and therefore cannot enter the sitemap. The generated file is
-copied into the production bundle by Vite.
+interactive, transactional, private and redirected routes are not registered
+and therefore cannot enter the sitemap. Registered routes marked
+`"robots": "noindex"` (the legal and career pages) are still prerendered, but
+the generator skips them. The generated file is copied into the production
+bundle by Vite.
 
 ## Luxury Cabin pricing trace
 

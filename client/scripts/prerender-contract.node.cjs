@@ -73,7 +73,7 @@ function fixture(route) {
 }
 
 test('finite registry includes eligible localized public routes, not private/transaction routes', () => {
-  assert.equal(ROUTES.length, 40);
+  assert.equal(ROUTES.length, 50);
   assert.ok(ROUTES.includes('/wishlist'));
   assert.ok(ROUTES.includes('/bg/wishlist'));
   assert.ok(!ROUTES.includes('/off-grid-stays-bulgaria'));
@@ -152,7 +152,7 @@ test('artifact contract rejects missing, wrong-route, generic, loading, noindex 
       fs.mkdirSync(path.dirname(output), { recursive: true });
       fs.writeFileSync(output, fixture(route));
     }
-    assert.equal(validateArtifacts(tmp).length, 40);
+    assert.equal(validateArtifacts(tmp).length, 50);
     fs.writeFileSync(artifactPath(tmp, '/'), '<html><div id="root"></div></html>');
     assert.throws(() => validateArtifacts(tmp));
   } finally {
