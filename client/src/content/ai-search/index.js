@@ -76,7 +76,7 @@ export const editorialPhotos = {
   ],
   corporate: [
     { src: '/media/seo/stone-house-winter-wide.jpeg', height: 1500, en: 'The Stone House and A-frames in the mountain setting.', bg: 'Каменната къща и A-frame къщичките в планината.' },
-    { src: '/media/seo/aframe-row-sunset.png', height: 1154, en: 'A-frame cabins across the valley at sunset.', bg: 'A-frame къщичките в долината по залез.' },
+    { src: '/media/seo/aframe-row-sunset.jpeg', height: 1154, en: 'A-frame cabins across the valley at sunset.', bg: 'A-frame къщичките в долината по залез.' },
     { src: '/media/seo/stone-house-sunset-site.jpeg', height: 2000, en: 'The Stone House and the surrounding site.', bg: 'Каменната къща и околният терен.' }
   ]
 };

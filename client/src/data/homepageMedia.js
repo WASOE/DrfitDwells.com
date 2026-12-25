@@ -35,7 +35,7 @@ export const HOME_IMAGES = {
   valleyAframes: {
     avifSrcSet: '',
     webpSrcSet: '',
-    src: '/media/seo/aframe-row-sunset.png',
+    src: '/media/seo/aframe-row-sunset.jpeg',
     width: 1152,
     height: 1536,
   },

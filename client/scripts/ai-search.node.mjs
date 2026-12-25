@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,29 @@ import prerender from './prerender-routes.cjs';
 
 const clientDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(clientDir, 'dist');
+const repoUploads = path.resolve(clientDir, '../uploads');
+const UPLOAD_TYPES = { '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.avif': 'image/avif' };
+
+/**
+ * Test-only server: the prerender static server for dist, plus the repo's
+ * /uploads folder for files dist does not contain. In production Express
+ * serves /uploads from the repo (server/server.js); dist never holds it.
+ */
+function createDistAndUploadsServer() {
+  const serveDist = prerender.createStaticServer(dist).listeners('request')[0];
+  return http.createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname);
+    if (pathname.startsWith('/uploads/') && !fs.existsSync(path.join(dist, pathname))) {
+      const file = path.resolve(repoUploads, `.${pathname.slice('/uploads'.length)}`);
+      if (file.startsWith(`${repoUploads}${path.sep}`) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+        res.writeHead(200, { 'Content-Type': UPLOAD_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream' });
+        fs.createReadStream(file).pipe(res);
+        return;
+      }
+    }
+    serveDist(req, res);
+  });
+}
 const require = createRequire(import.meta.url);
 const registry = require('../src/data/publicSeoRoutes.json');
 const cases = [
@@ -62,7 +86,8 @@ test('all six raw HTML pages preserve approved editorial copy, metadata, links, 
     const expectedAbout = entry.base === '/retreat-venue-bulgaria'
       ? ['/valley/#lodging', '/retreats/the-valley/#lodging']
       : entry.base === '/digital-detox-bulgaria'
-        ? ['/cabin/#lodging']
+        // Detox page covers all four stays since 59e0532 (AiSearchArticle.jsx `entities`).
+        ? ['/cabin/#lodging', '/stays/lux-cabin/#lodging', '/stays/a-frame/#lodging', '/stays/stone-house/#lodging']
         : ['/cabin/#lodging', '/valley/#lodging'];
     assert.deepEqual(schemas[0].about.map(({ '@id': id }) => id), expectedAbout.map((id) => `https://driftdwells.com${id}`));
     assert.doesNotMatch(JSON.stringify(schemas), /"Event"|"Product"|"offers"|"aggregateRating"/);
@@ -129,7 +154,7 @@ test('off-grid Luxury Cabin marketing label reflects €110 base rate without hi
 });
 
 test('desktop/tablet/mobile editorial pages, inquiry controls, photos and crawler requests work without mutations', { timeout: 360000 }, async () => {
-  const server = prerender.createStaticServer(dist);
+  const server = createDistAndUploadsServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   let browser;
