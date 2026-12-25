@@ -32,6 +32,7 @@ const TheValleyPage = lazy(() => import('./pages/the-valley/TheValleyPage'))
 const TheValleyRetreatPage = lazy(() => import('./pages/retreats/the-valley/TheValleyRetreatPage'))
 const About = lazy(() => import('./pages/About'))
 const Build = lazy(() => import('./pages/Build'))
+const Land = lazy(() => import('./pages/Land'))
 const Terms = lazy(() => import('./pages/legal/Terms'))
 const Privacy = lazy(() => import('./pages/legal/Privacy'))
 const CommunicationPreferences = lazy(() => import('./pages/CommunicationPreferences'))
@@ -157,6 +158,7 @@ function App() {
               <Route path="/about" element={<About />} />
               <Route path="/bg/about" element={<About />} />
               <Route path="/build" element={<Build />} />
+              <Route path="/land" element={<Land />} />
               <Route path="/journal" element={<Navigate to="/build" replace />} />
               <Route path="/terms" element={<Terms />} />
               <Route path="/terms-and-conditions-drift-dwells" element={<Navigate to="/terms" replace />} />

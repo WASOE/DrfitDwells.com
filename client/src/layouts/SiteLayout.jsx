@@ -65,7 +65,9 @@ export default function SiteLayout() {
   const basePath = stripLocaleFromPath(location.pathname);
   const isPaidTrafficLanding = isPaidTrafficLandingPath(location.pathname);
   const isEditorialLanding = EDITORIAL_PATHS.includes(basePath);
-  const hideFloatingChrome = isPaidTrafficLanding || isEditorialLanding;
+  /** /land is a full-height immersive box of its own; the floating chrome would overlap it. */
+  const isLandPage = basePath === '/land';
+  const hideFloatingChrome = isPaidTrafficLanding || isEditorialLanding || isLandPage;
   const isHome = basePath === '/';
   const isSearchPage = basePath === '/search';
   const deferIdleChrome = isHome || isSearchPage;

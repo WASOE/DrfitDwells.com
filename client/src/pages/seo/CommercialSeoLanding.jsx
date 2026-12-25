@@ -52,7 +52,7 @@ const photographs = {
       "A-frame селището в Родопите."
     ],
     [
-      "/media/seo/aframe-row-sunset.png",
+      "/media/seo/aframe-row-sunset.jpeg",
       "A-frame cabins across The Valley at sunset.",
       "A-frame къщичките в The Valley по залез."
     ],
@@ -69,7 +69,7 @@ const photographs = {
       "A-frame къщичките в The Valley."
     ],
     [
-      "/media/seo/aframe-row-sunset.png",
+      "/media/seo/aframe-row-sunset.jpeg",
       "The row of A-frames in the mountain valley.",
       "Редицата A-frame къщички в планината."
     ],

@@ -1,0 +1,106 @@
+/*
+ * Styles for the /land game (landGame.js). Every rule is under .land-game.
+ * Generated from the prototype's <style> blocks: selectors scoped, page-wide
+ * rules translated (see landGame.port.md), declarations otherwise unchanged.
+ * The "Site fit" section at the end holds the only layout changes.
+ */
+/* The prototype sets headings in Playfair Display 500; the site loads 400, 600 and 700. Loaded here so it only comes with /land. */
+@import '@fontsource/playfair-display/500.css';
+.land-game{color-scheme:light;--bg:#f9f8f6;--sand:#f3efe6;--ink:#1c1917;--mid:#57534e;--line:#ded9d0;--bad:#a63d2a;--mix:#b07d2b;--ok:#4c6b4f}
+.land-game,.land-game *{box-sizing:border-box;min-width:0}
+.land-game{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+.land-game h1,.land-game h2,.land-game h3{font-family:'Playfair Display',Georgia,serif;font-weight:500;line-height:1.08;margin:0;letter-spacing:-.01em;text-wrap:balance}
+.land-game h1{font-size:clamp(38px,4.4vw,58px)}.land-game h2{font-size:clamp(28px,2.7vw,38px)}.land-game h3{font-size:21px;line-height:1.2}
+.land-game p{margin:0 0 1em}.land-game .lab{font-size:13px;letter-spacing:.14em;text-transform:uppercase;color:var(--mid)}
+.land-game button{font:inherit;color:inherit;background:none;border:1px solid var(--line);cursor:pointer;min-height:44px;border-radius:0}
+.land-game .pill{border-radius:99px;background:var(--ink);color:#fff;border-color:var(--ink);padding:12px 26px;font-size:13px;font-weight:600;letter-spacing:.1em;text-transform:uppercase}
+.land-game .pill.o{background:none;color:var(--ink)}.land-game .pill:disabled{opacity:.35;cursor:default}
+.land-game :focus-visible{outline:2px solid var(--ink);outline-offset:3px}.land-game .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.land-game .d{display:inline-block;width:11px;height:11px;border-radius:50%;flex:none;border:1.5px solid var(--mid)}.land-game .d0{background:var(--bad);border-color:var(--bad);border-radius:2px}.land-game .d1{background:var(--mix);border-color:var(--mix)}.land-game .d2{background:var(--ok);border-color:var(--ok)}
+.land-game [hidden]{display:none!important}@media (prefers-reduced-motion:reduce){.land-game *,.land-game *::before,.land-game *::after{animation:none!important;transition:none!important}}
+
+.land-game header{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line);display:flex;gap:8px 28px;align-items:center;justify-content:space-between;padding:10px clamp(16px,3vw,44px)}
+.land-game header>b{font:600 18px 'Playfair Display',Georgia,serif;white-space:nowrap}
+.land-game #steps{display:flex;gap:4px;overflow-x:auto}.land-game #steps button{border:0;border-bottom:2px solid transparent;padding:0 12px;font-size:14px;color:var(--mid);white-space:nowrap}
+.land-game #steps button[aria-current=step]{border-color:var(--ink);color:var(--ink);font-weight:600}.land-game #steps button:disabled{opacity:.4;cursor:default}
+.land-game #own{white-space:nowrap;border:0;text-decoration:underline;text-underline-offset:4px;font-size:14px}
+@media(max-width:900px){.land-game header{flex-wrap:wrap}.land-game #steps{order:3;width:100%}.land-game #steps button{padding:0 9px}.land-game #own{margin-left:auto}}
+
+.land-game #app{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(360px,1fr)}.land-game #app.full{display:block}
+.land-game #stage{position:sticky;top:65px;height:calc(100vh - 65px - 74px);min-height:440px;background:linear-gradient(#e4e2da,#f1ede6 70%);overflow:hidden}
+.land-game #stage canvas{display:block;width:100%;height:100%;touch-action:pan-y;cursor:grab}.land-game #stage.place canvas{cursor:crosshair}
+.land-game #pins{position:absolute;inset:0;pointer-events:none;overflow:hidden}.land-game .pin{position:absolute;transform:translate(-50%,-100%);display:flex;align-items:center;gap:6px;background:#fff;padding:4px 10px;font-size:13px;font-weight:500;white-space:nowrap;box-shadow:0 2px 8px #1c1a1826}.land-game .pin::after{content:"";position:absolute;left:50%;top:100%;height:14px;width:1.5px;background:var(--ink)}
+.land-game .sea{position:absolute;top:16px;left:50%;transform:translateX(-50%);display:flex;background:#1c1a18cc;border-radius:99px;padding:3px}
+.land-game .sea button{border:0;border-radius:99px;color:#fff;padding:0 18px;font-size:14px;min-height:40px}.land-game .sea button[aria-pressed=true]{background:#fff;color:var(--ink);font-weight:600}
+.land-game #sun{position:absolute;left:0;right:0;bottom:0;padding:26px clamp(16px,3vw,40px) 14px;display:grid;grid-template-columns:auto 1fr auto;gap:4px 16px;align-items:center;font-size:14px;background:linear-gradient(transparent,#f1ede6e6 45%)}
+.land-game #sun input{width:100%;accent-color:var(--ink);height:44px;margin:0}.land-game #say{grid-column:1/-1;margin:0;font-weight:500}
+.land-game #zoom{position:absolute;right:16px;top:16px;display:grid}.land-game #zoom button{width:44px;background:#fff;font-size:20px}
+.land-game #pan{padding:clamp(24px,3vw,48px) clamp(18px,2.8vw,44px) 60px}.land-game #pan h1,.land-game #pan h2{margin:8px 0 16px}
+@media(max-width:900px){.land-game #app{display:block}.land-game #stage{position:relative;top:0;height:62vw;min-height:340px}.land-game #zoom{top:auto;bottom:112px;right:10px}}
+
+.land-game .opt{display:grid;gap:8px;margin:10px 0 26px}.land-game .opt button{text-align:left;padding:13px 16px;background:#fff}.land-game .opt button b{display:block;font-weight:600}.land-game .opt span{color:var(--mid);font-size:14px;line-height:1.45;display:block}
+.land-game .opt button[aria-pressed=true],.land-game .chk button[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:-2px}
+.land-game .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:24px;margin-top:28px}
+.land-game .card{background:#fff;border:1px solid var(--line);text-align:left;padding:0;display:flex;flex-direction:column}.land-game .card img{width:100%;aspect-ratio:8/5;object-fit:cover;background:var(--sand);display:block}
+.land-game .card>div{padding:18px 22px 20px;display:flex;flex-direction:column;flex:1;width:100%}.land-game .card p{margin:8px 0 16px;color:var(--mid);font-size:15px;line-height:1.5}
+.land-game .card dl{display:grid;grid-template-columns:repeat(3,1fr);margin:auto 0 0;border-top:1px solid var(--line);padding-top:12px}.land-game dt{font-size:13px;color:var(--mid)}.land-game dd{margin:0;font-weight:500;font-size:15px}
+.land-game .card:hover h3{text-decoration:underline;text-underline-offset:5px;text-decoration-thickness:1px}.land-game .card .st{font-size:14px;margin-top:12px;font-weight:500}
+.land-game .quote{font:400 20px/1.4 'Playfair Display',Georgia,serif;margin:0 0 20px}
+.land-game .chk{border-top:1px solid var(--line);margin:18px 0 24px}.land-game .chk>div{border-bottom:1px solid var(--line)}
+.land-game .chk .c{border:0;width:100%;text-align:left;display:grid;grid-template-columns:14px 1fr auto;gap:12px;align-items:center;padding:12px 0}.land-game .chk .c span:last-child{font-size:14px;color:var(--mid)}
+.land-game .chk .c:hover b{text-decoration:underline;text-underline-offset:4px}.land-game .chk b{font-weight:600}.land-game .chk p{margin:0 0 14px 26px;font-size:15px;line-height:1.5}
+.land-game .stats{display:grid;grid-template-columns:repeat(2,1fr);gap:1px;background:var(--line);border:1px solid var(--line);margin:18px 0}.land-game .stats div{background:#fff;padding:12px 14px}.land-game .stats b{font:500 25px/1.2 'Playfair Display',Georgia,serif;display:block}.land-game .stats span{font-size:14px;color:var(--mid)}
+.land-game .note{background:var(--sand);padding:16px 18px;margin:18px 0;font-size:15px}
+.land-game .wide{max-width:1240px;margin:auto}.land-game .lead{font-size:18px;max-width:62ch}
+.land-game .yr{border-top:1px solid var(--line);margin:22px 0}.land-game .yr li{list-style:none;display:grid;grid-template-columns:92px 1fr 64px;gap:16px;padding:14px 0;border-bottom:1px solid var(--line);animation:land-game-in .5s both}.land-game .yr{padding:0}.land-game .yr p{margin:2px 0 0;font-size:15px;line-height:1.5;color:var(--mid)}.land-game .yr>li>span:last-child{text-align:right;font-weight:600}
+@keyframes land-game-in{from{opacity:0;transform:translateY(8px)}}
+.land-game .two{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(300px,1fr);gap:clamp(24px,4vw,64px);align-items:start}.land-game .side{position:sticky;top:90px;background:var(--sand);padding:26px 28px}.land-game .side h2{font-size:28px}
+.land-game .q{border-top:1px solid var(--line);padding:16px 0}.land-game .q p{margin:2px 0 10px;color:var(--mid);font-size:15px}.land-game .q .row button{padding:0 16px;background:#fff;font-size:14px}.land-game .q .row button[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+.land-game .todo{padding-left:20px;margin:0 0 20px}.land-game .todo li{margin-bottom:12px;font-size:15px;line-height:1.5}
+.land-game #cta{background:var(--ink);color:#fff;padding:clamp(28px,4vw,52px);margin-top:44px}.land-game #cta p{max-width:60ch;color:#d9d4cb;margin-top:14px}.land-game #cta .pill{background:#fff;color:var(--ink)}
+@media(max-width:900px){.land-game .two{grid-template-columns:minmax(0,1fr)}.land-game .side{position:static}}@media(max-width:520px){.land-game .yr li{grid-template-columns:1fr 60px}.land-game .yr li>span:first-child{grid-column:1/-1;margin-bottom:-10px}}
+.land-game #bar{position:fixed;left:0;right:0;bottom:0;z-index:20;background:var(--ink);color:#fff;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px clamp(16px,3vw,44px);min-height:74px}
+.land-game #bar dl{display:flex;gap:clamp(16px,3vw,44px);margin:0}.land-game #bar dt{color:#bdb6ab;font-size:13px;line-height:1.3}.land-game #bar dd{font-size:16px;font-weight:600}.land-game #bar .pill{background:#fff;color:var(--ink);border-color:#fff;padding:12px 22px;flex:none}
+@media(max-width:620px){.land-game #bar .x{display:none}.land-game #bar .pill{padding:12px 15px;letter-spacing:.04em}}
+
+.land-game .pin.t{background:none;box-shadow:none;padding:0 2px;font-size:13px;font-weight:600;text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 6px #fff}.land-game .pin.t::after{height:9px}
+.land-game .pin.n{pointer-events:auto;min-height:0;width:34px;height:34px;border-radius:50%;background:var(--ink);color:#fff;border:2px solid #fff;justify-content:center;padding:0;font:600 16px 'Playfair Display',Georgia,serif;cursor:pointer;z-index:2}.land-game .pin.n.on{background:#fff;color:var(--ink);border-color:var(--ink);z-index:4}
+.land-game .pin.me{background:var(--ink);color:#fff;z-index:5}
+.land-game .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 18px}.land-game .chips button{background:#fff;padding:0 14px;font-size:14px;border-radius:99px}.land-game .chips button[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+.land-game .pull{border-top:1px solid var(--line);margin:6px 0 22px}.land-game .pull>div{border-bottom:1px solid var(--line);padding:11px 0}.land-game .pull .h{display:grid;grid-template-columns:1fr 96px 38px;gap:12px;align-items:center;font-weight:600}.land-game .pull p{margin:3px 0 0;font-size:15px;line-height:1.45;color:var(--mid)}
+.land-game .ax{height:10px;position:relative;background:linear-gradient(90deg,transparent calc(50% - .5px),var(--mid) 0 calc(50% + .5px),transparent 0)}.land-game .ax i{position:absolute;top:1px;bottom:1px}.land-game .pull .h span:last-child{text-align:right;font-size:14px}
+.land-game .four{display:grid;gap:7px;margin:10px 0 24px}.land-game .four div{display:grid;grid-template-columns:170px 1fr 30px;gap:12px;align-items:center;font-size:14px}.land-game .four span{height:10px;background:var(--line)}.land-game .four i{display:block;height:10px;background:var(--mid)}.land-game .four .on{font-weight:600}.land-game .four .on i{background:#1f4d3a}
+.land-game #modes{position:absolute;left:clamp(12px,3vw,40px);right:74px;top:14px;display:flex;flex-wrap:wrap;gap:6px}.land-game #modes button{background:#fffffff0;border-radius:99px;padding:0 13px;font-size:14px;min-height:38px;white-space:nowrap}.land-game #modes button[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}.land-game #steps button{flex:none}
+@media(max-width:900px){.land-game #modes{flex-wrap:nowrap;overflow-x:auto;right:0;left:0;padding:0 12px 6px}.land-game #modes button{flex:none;min-height:42px}.land-game .pin.t.s{display:none}.land-game .pin.n{width:30px;height:30px;font-size:14px}.land-game #key{bottom:10px;padding:6px 10px}}
+.land-game #key{position:absolute;left:clamp(16px,3vw,40px);bottom:20px;font-size:14px;background:#fffffff0;padding:9px 14px;max-width:calc(100% - 32px)}.land-game #key i{display:block;height:9px;width:210px;max-width:100%;background:linear-gradient(90deg,#efe8d8,#b9c3a0,#6f9274,#1f4d3a);margin:4px 0}.land-game #key>span{display:flex;justify-content:space-between;width:210px;max-width:100%;font-size:13px}
+
+/* ===== Site fit: the only layout changes to the prototype =====
+ * The game is one box exactly as high as the space under the site header.
+ * Step row on top, screen in the middle, black bar at the bottom. On desktop
+ * the right panel scrolls inside the box; under 900px the model and panel
+ * scroll together. Scroll chaining is left on, so a touch user who reaches
+ * the end of the game keeps scrolling the page to the footer.
+ */
+.land-game{height:calc(100svh - var(--header-offset));display:flex;flex-direction:column;overflow:hidden}
+.land-game header{position:relative;top:auto;flex:none}
+.land-game #app{flex:1 1 auto;min-height:0}
+.land-game #stage{position:relative;top:auto;height:auto;min-height:0}
+.land-game #pan{min-height:0;overflow-y:auto}
+.land-game #app.full #pan{height:100%}
+.land-game #bar{position:relative;flex:none}
+.land-game .side{top:24px}
+/* Tailwind's base reset removes list numbers; the prototype's ordered "Find out in this order" list relies on the browser default. */
+.land-game ol.todo{list-style:decimal}
+@media(max-width:900px){
+.land-game #app{overflow-y:auto}
+.land-game #stage{height:62vw;min-height:340px}
+.land-game #pan,.land-game #app.full #pan{height:auto;overflow:visible}
+}
+/* Intro only, found structurally: its bar's only button is data-go="idea",
+ * unlike every other screen's bar (texts/numbers unchanged). Tighter spacing
+ * so both intro buttons are visible without scrolling at common desktop
+ * sizes under the site header. */
+.land-game:has(#bar>button[data-go="idea"]) #pan>p:nth-of-type(3){margin-bottom:4px}
+.land-game:has(#bar>button[data-go="idea"]) #pan .lead{margin-bottom:4px}
+.land-game:has(#bar>button[data-go="idea"]) #pan .note{padding:10px 14px;margin:6px 0 0}
+.land-game:has(#bar>button[data-go="idea"]) #pan .row{margin-top:2px!important}

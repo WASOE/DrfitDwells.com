@@ -26,6 +26,11 @@ function trailingSlash(pathname) {
   return normalized === '/' ? '/' : `${normalized}/`;
 }
 
+function stripBgPrefix(pathname) {
+  if (pathname === '/bg') return '/';
+  return pathname.startsWith('/bg/') ? pathname.slice(3) : pathname;
+}
+
 function parseDocument(route) {
   const filename = path.join(DIST_DIR, route.path.slice(1), 'index.html');
   assert.ok(fs.existsSync(filename), `Missing built HTML artifact: ${route.path}`);
@@ -71,7 +76,7 @@ function collectTypes(value, types = new Set()) {
 
 test('compiled raw HTML contains complete route-specific multilingual metadata', () => {
   assert.ok(fs.existsSync(DIST_DIR), 'Run the normal production build before SEO regression tests.');
-  assert.equal(expectedRoutes.length, 40, 'Update route coverage expectations when the public route registry changes.');
+  assert.equal(expectedRoutes.length, 51, 'Update route coverage expectations when the public route registry changes.');
   const routePaths = expectedRoutes.map(({ path }) => path);
   for (const expected of [
     '/off-grid-cabins-bulgaria',
@@ -122,7 +127,11 @@ test('compiled raw HTML contains complete route-specific multilingual metadata',
     assert.equal(document.querySelector('meta[name="twitter:description"]')?.content, ogDescription);
     assert.equal(twitterImage, ogImage, `${route.path} has inconsistent Twitter and Open Graph images`);
     assert.equal(document.documentElement.lang, route.locale, `${route.path} has an incorrect document language`);
-    assert.ok(!/noindex/i.test(document.querySelector('meta[name="robots"]')?.content || ''), `${route.path} is noindex`);
+    const registryNoindex = routes.find((entry) => entry.path === stripBgPrefix(route.path))?.robots === 'noindex';
+    const pageNoindex = /noindex/i.test(document.querySelector('meta[name="robots"]')?.content || '');
+    assert.equal(pageNoindex, registryNoindex, registryNoindex
+      ? `${route.path} is noindex in the registry but the page lacks the noindex tag`
+      : `${route.path} is noindex`);
     assert.equal(marker, route.path, `${route.path} is not the matching prerendered document`);
 
     const expectedAlternates = [
@@ -237,6 +246,21 @@ test('compiled JSON-LD uses supported, content-backed public schemas', () => {
   );
 });
 
+test('committed sitemap matches the generator and omits registry routes marked noindex (no build needed)', () => {
+  const sourceSitemap = fs.readFileSync(path.join(CLIENT_DIR, 'public/sitemap.xml'), 'utf8');
+  assert.equal(sourceSitemap, createSitemap(routes), 'Run npm run generate:sitemap and commit public/sitemap.xml.');
+  const listedPaths = getPublicRouteUrls(routes).map((url) => new URL(url).pathname);
+  const noindexRoutes = routes.filter((route) => route.robots === 'noindex');
+  assert.ok(noindexRoutes.length > 0);
+  for (const route of noindexRoutes) {
+    assert.ok(!listedPaths.includes(trailingSlash(route.path)), `${route.path} is noindex and must not be in the sitemap`);
+  }
+  assert.equal(
+    listedPaths.length,
+    expectedRoutes.length - noindexRoutes.reduce((sum, route) => sum + route.locales.length, 0)
+  );
+});
+
 test('generated sitemap exactly covers indexable registry routes and excludes noindex surfaces', () => {
   const expectedUrls = getPublicRouteUrls(routes);
   const sourceSitemap = fs.readFileSync(path.join(CLIENT_DIR, 'public/sitemap.xml'), 'utf8');
@@ -253,6 +277,7 @@ test('generated sitemap exactly covers indexable registry routes and excludes no
     '/bg/about/',
     '/bg/cabin/faq/',
     '/terms/',
+    '/land/',
     '/search/',
     '/login/'
   ]) {

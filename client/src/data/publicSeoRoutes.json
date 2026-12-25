@@ -17,7 +17,7 @@
   {"path":"/rhodope-mountain-cabins","locales":["en","bg"],"ogImage":"/media/seo/aframe-site-wide.jpeg","headings":{"en":"Cabins to rent in the Rhodope Mountains","bg":"Къщички под наем в Родопите, далеч от курортния шум"}},
   {"path":"/a-frame-cabins-bulgaria","locales":["en","bg"],"ogImage":"/media/seo/aframe-field-sunset.jpeg","headings":{"en":"A-frame cabins for two, high in the Rhodope Mountains","bg":"A-frame къщички под наем, високо в Родопите"}},
   {"path":"/romantic-cabin-near-bansko","locales":["en","bg"],"ogImage":"/media/ai-search/cabin-exterior-1200w.webp","headings":{"en":"Looking for a romantic cabin near Bansko?","bg":"Романтична къщичка край Банско, но далеч от тълпите"}},
-  { "path": "/enduro", "locales": ["en", "bg"], "ogImage": "/media/seo/aframe-row-sunset.png", "headings": { "en": "THEVALLEY", "bg": "THEVALLEY" } },
+  { "path": "/enduro", "locales": ["en", "bg"], "ogImage": "/media/seo/aframe-row-sunset.jpeg", "headings": { "en": "THEVALLEY", "bg": "THEVALLEY" } },
   { "path": "/winter-village", "locales": ["en", "bg"], "ogImage": "/media/winter/rhodope-winter-valley-aerial-1200w.webp", "headings": { "en": "A winter village above the clouds.", "bg": "Зимно селище над облаците." } },
   { "path": "/stays/the-cabin", "locales": ["en", "bg"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "stayId": "the-cabin", "headings": { "en": "The Cabin", "bg": "The Cabin" } },
   { "path": "/stays/a-frame", "locales": ["en", "bg"], "ogImage": "/media/enduro/aframes-sunset-1200w.webp", "stayId": "valley-a-frame", "headings": { "en": "The Valley A-Frame", "bg": "The Valley A-Frame" } },
@@ -26,5 +26,6 @@
   { "path": "/privacy", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Privacy Policy" }, "robots": "noindex" },
   { "path": "/terms", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Terms & Conditions" }, "robots": "noindex" },
   { "path": "/cancellation-policy", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Cancellation Policy" }, "robots": "noindex" },
-  { "path": "/career", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Careers" }, "robots": "noindex" }
+  { "path": "/career", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Careers" }, "robots": "noindex" },
+  { "path": "/land", "locales": ["en"], "ogImage": "/media/land/land-og.jpg", "headings": { "en": "Would you buy this land?" }, "robots": "noindex" }
 ]

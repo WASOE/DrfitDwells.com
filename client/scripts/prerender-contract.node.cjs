@@ -73,14 +73,15 @@ function fixture(route) {
 }
 
 test('finite registry includes eligible localized public routes, not private/transaction routes', () => {
-  assert.equal(ROUTES.length, 40);
+  assert.equal(ROUTES.length, 51);
   assert.ok(ROUTES.includes('/wishlist'));
   assert.ok(ROUTES.includes('/bg/wishlist'));
   assert.ok(!ROUTES.includes('/off-grid-stays-bulgaria'));
   assert.ok(!ROUTES.includes('/bg/off-grid-stays-bulgaria'));
   assert.equal(new Set(ROUTES).size, ROUTES.length);
   // Utility legal/career routes are intentionally prerendered with robots:noindex.
-  for (const route of ['/privacy', '/terms', '/cancellation-policy', '/career']) {
+  // /land is prerendered and shareable with robots:noindex too, until approved for Google.
+  for (const route of ['/privacy', '/terms', '/cancellation-policy', '/career', '/land']) {
     assert.ok(ROUTES.includes(route), route);
     const entry = registry.find((item) => item.path === route);
     assert.equal(entry?.robots, 'noindex');
@@ -152,7 +153,7 @@ test('artifact contract rejects missing, wrong-route, generic, loading, noindex 
       fs.mkdirSync(path.dirname(output), { recursive: true });
       fs.writeFileSync(output, fixture(route));
     }
-    assert.equal(validateArtifacts(tmp).length, 40);
+    assert.equal(validateArtifacts(tmp).length, 51);
     fs.writeFileSync(artifactPath(tmp, '/'), '<html><div id="root"></div></html>');
     assert.throws(() => validateArtifacts(tmp));
   } finally {

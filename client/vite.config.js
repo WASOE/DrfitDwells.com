@@ -77,6 +77,10 @@ export default defineConfig(({ command, mode }) => {
           '**/assets/CabinTypesList*.js',
           '**/assets/CabinTypeEdit*.js',
           '**/assets/ReviewsList*.js',
+          // /land loads these only on first action; never precache for every visitor.
+          '**/assets/three-*.js',
+          '**/assets/land-game-*.js',
+          '**/assets/land-game-*.css',
           // Live may not have this asset; exclude to avoid Workbox precaching 404s.
           '**/uploads/headers/cabin-memory-header.png'
         ]
@@ -114,15 +118,23 @@ export default defineConfig(({ command, mode }) => {
             !d.includes('jspdf') &&
             !d.includes('html2canvas') &&
             !d.includes('/motion-') &&
-            !d.includes('framer-motion')
+            !d.includes('framer-motion') &&
+            // /land loads these itself on first action; never warm them for every visitor.
+            !d.includes('/three/') &&
+            !d.includes('land-game')
         )
     },
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom']
+        manualChunks(id) {
+          if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/')) return 'vendor';
           // Avoid forcing framer-motion / react-datepicker into named chunks that Rollup
           // can incorrectly associate with the entry preface (keeps main thread parse smaller).
+          // Named explicitly so vite-plugin-pwa's globIgnores and the modulePreload filter
+          // above can match the /land-only chunks by a stable prefix.
+          if (id.includes('/node_modules/three/')) return 'three';
+          if (id.includes('/src/land/landGame')) return 'land-game';
+          return undefined;
         }
       }
     }

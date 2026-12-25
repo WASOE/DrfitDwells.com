@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,29 @@ import prerender from './prerender-routes.cjs';
 
 const clientDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(clientDir, 'dist');
+const repoUploads = path.resolve(clientDir, '../uploads');
+const UPLOAD_TYPES = { '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.avif': 'image/avif' };
+
+/**
+ * Test-only server: the prerender static server for dist, plus the repo's
+ * /uploads folder for files dist does not contain. In production Express
+ * serves /uploads from the repo (server/server.js); dist never holds it.
+ */
+function createDistAndUploadsServer() {
+  const serveDist = prerender.createStaticServer(dist).listeners('request')[0];
+  return http.createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname);
+    if (pathname.startsWith('/uploads/') && !fs.existsSync(path.join(dist, pathname))) {
+      const file = path.resolve(repoUploads, `.${pathname.slice('/uploads'.length)}`);
+      if (file.startsWith(`${repoUploads}${path.sep}`) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+        res.writeHead(200, { 'Content-Type': UPLOAD_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream' });
+        fs.createReadStream(file).pipe(res);
+        return;
+      }
+    }
+    serveDist(req, res);
+  });
+}
 const require = createRequire(import.meta.url);
 const registry = require('../src/data/publicSeoRoutes.json');
 const cases = [
@@ -62,7 +86,8 @@ test('all six raw HTML pages preserve approved editorial copy, metadata, links, 
     const expectedAbout = entry.base === '/retreat-venue-bulgaria'
       ? ['/valley/#lodging', '/retreats/the-valley/#lodging']
       : entry.base === '/digital-detox-bulgaria'
-        ? ['/cabin/#lodging']
+        // Detox page covers all four stays since 59e0532 (AiSearchArticle.jsx `entities`).
+        ? ['/cabin/#lodging', '/stays/lux-cabin/#lodging', '/stays/a-frame/#lodging', '/stays/stone-house/#lodging']
         : ['/cabin/#lodging', '/valley/#lodging'];
     assert.deepEqual(schemas[0].about.map(({ '@id': id }) => id), expectedAbout.map((id) => `https://driftdwells.com${id}`));
     assert.doesNotMatch(JSON.stringify(schemas), /"Event"|"Product"|"offers"|"aggregateRating"/);
@@ -93,7 +118,7 @@ test('all six raw HTML pages preserve approved editorial copy, metadata, links, 
   const routes = registry.flatMap(({ path, locales }) =>
     locales.map((locale) => locale === 'bg' ? `/bg${path}` : path)
   );
-  assert.equal(routes.length, 40);
+  assert.equal(routes.length, 51);
   assert.ok(routes.includes('/off-grid-cabins-bulgaria'));
   assert.ok(routes.includes('/bg/off-grid-cabins-bulgaria'));
   assert.ok(!routes.includes('/off-grid-stays-bulgaria'));
@@ -129,7 +154,7 @@ test('off-grid Luxury Cabin marketing label reflects €110 base rate without hi
 });
 
 test('desktop/tablet/mobile editorial pages, inquiry controls, photos and crawler requests work without mutations', { timeout: 360000 }, async () => {
-  const server = prerender.createStaticServer(dist);
+  const server = createDistAndUploadsServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   let browser;
@@ -215,9 +240,13 @@ test('desktop/tablet/mobile editorial pages, inquiry controls, photos and crawle
           await page.waitForSelector('[role="dialog"][aria-modal="true"]', { hidden: true });
         }
         if (width <= 768 && entry.base !== '/off-grid-cabins-bulgaria') {
-          await page.click('button[aria-label="Toggle menu"]');
+          // Language-neutral: the toggle's label is translated ("Open menu" / "Отвори менюто").
+          await page.click('button[aria-controls="site-mobile-nav"]');
           await page.waitForSelector('#site-mobile-nav', { visible: true });
-          await page.click('button[aria-label="Close menu"]');
+          // Close by structure (the dialog's own direct-child button), not by its translated label.
+          // The header's own toggle sits underneath the open dialog and cannot be reached this way
+          // (tracked as a page bug, not fixed here: see landGame follow-ups).
+          await page.click('#site-mobile-nav > button');
           await page.waitForFunction(() => !document.querySelector('#site-mobile-nav'));
         }
       }
