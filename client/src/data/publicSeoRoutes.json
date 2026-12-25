@@ -26,5 +26,6 @@
   { "path": "/privacy", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Privacy Policy" }, "robots": "noindex" },
   { "path": "/terms", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Terms & Conditions" }, "robots": "noindex" },
   { "path": "/cancellation-policy", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Cancellation Policy" }, "robots": "noindex" },
-  { "path": "/career", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Careers" }, "robots": "noindex" }
+  { "path": "/career", "locales": ["en"], "ogImage": "/media/hero/cabin-summer-1200w.webp", "headings": { "en": "Careers" }, "robots": "noindex" },
+  { "path": "/land", "locales": ["en"], "ogImage": "/media/land/land-og.jpg", "headings": { "en": "Would you buy this land?" }, "robots": "noindex" }
 ]

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Seo from '../components/Seo';
 import '../land/landGame.css';
+import { trackLandEvent } from '../land/landAnalytics';
 
 /**
  * /land: "Would you buy this land?" — the approved game (client/src/land/).
@@ -61,7 +62,7 @@ const Land = () => {
     }
 
     if (!rootRef.current) return;
-    unmountRef.current = mod.mountLandGame(rootRef.current, { THREE, startAt });
+    unmountRef.current = mod.mountLandGame(rootRef.current, { THREE, startAt, onEvent: trackLandEvent });
     setPhase('mounted');
   }, []);
 

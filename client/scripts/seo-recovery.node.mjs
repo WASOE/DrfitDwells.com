@@ -76,7 +76,7 @@ function collectTypes(value, types = new Set()) {
 
 test('compiled raw HTML contains complete route-specific multilingual metadata', () => {
   assert.ok(fs.existsSync(DIST_DIR), 'Run the normal production build before SEO regression tests.');
-  assert.equal(expectedRoutes.length, 50, 'Update route coverage expectations when the public route registry changes.');
+  assert.equal(expectedRoutes.length, 51, 'Update route coverage expectations when the public route registry changes.');
   const routePaths = expectedRoutes.map(({ path }) => path);
   for (const expected of [
     '/off-grid-cabins-bulgaria',
@@ -277,6 +277,7 @@ test('generated sitemap exactly covers indexable registry routes and excludes no
     '/bg/about/',
     '/bg/cabin/faq/',
     '/terms/',
+    '/land/',
     '/search/',
     '/login/'
   ]) {
