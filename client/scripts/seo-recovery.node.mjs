@@ -26,6 +26,11 @@ function trailingSlash(pathname) {
   return normalized === '/' ? '/' : `${normalized}/`;
 }
 
+function stripBgPrefix(pathname) {
+  if (pathname === '/bg') return '/';
+  return pathname.startsWith('/bg/') ? pathname.slice(3) : pathname;
+}
+
 function parseDocument(route) {
   const filename = path.join(DIST_DIR, route.path.slice(1), 'index.html');
   assert.ok(fs.existsSync(filename), `Missing built HTML artifact: ${route.path}`);
@@ -122,7 +127,11 @@ test('compiled raw HTML contains complete route-specific multilingual metadata',
     assert.equal(document.querySelector('meta[name="twitter:description"]')?.content, ogDescription);
     assert.equal(twitterImage, ogImage, `${route.path} has inconsistent Twitter and Open Graph images`);
     assert.equal(document.documentElement.lang, route.locale, `${route.path} has an incorrect document language`);
-    assert.ok(!/noindex/i.test(document.querySelector('meta[name="robots"]')?.content || ''), `${route.path} is noindex`);
+    const registryNoindex = routes.find((entry) => entry.path === stripBgPrefix(route.path))?.robots === 'noindex';
+    const pageNoindex = /noindex/i.test(document.querySelector('meta[name="robots"]')?.content || '');
+    assert.equal(pageNoindex, registryNoindex, registryNoindex
+      ? `${route.path} is noindex in the registry but the page lacks the noindex tag`
+      : `${route.path} is noindex`);
     assert.equal(marker, route.path, `${route.path} is not the matching prerendered document`);
 
     const expectedAlternates = [

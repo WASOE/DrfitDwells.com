@@ -240,9 +240,10 @@ test('desktop/tablet/mobile editorial pages, inquiry controls, photos and crawle
           await page.waitForSelector('[role="dialog"][aria-modal="true"]', { hidden: true });
         }
         if (width <= 768 && entry.base !== '/off-grid-cabins-bulgaria') {
-          await page.click('button[aria-label="Toggle menu"]');
+          // Language-neutral: the toggle's label is translated ("Open menu" / "Отвори менюто").
+          await page.click('button[aria-controls="site-mobile-nav"]');
           await page.waitForSelector('#site-mobile-nav', { visible: true });
-          await page.click('button[aria-label="Close menu"]');
+          await page.click('button[aria-controls="site-mobile-nav"]');
           await page.waitForFunction(() => !document.querySelector('#site-mobile-nav'));
         }
       }
