@@ -41,6 +41,9 @@ Every prototype selector is prefixed with `.land-game`. Declarations are unchang
 - `@keyframes in` renamed `land-game-in` (keyframe names are global).
 - The logo and the Google Fonts link are gone; Playfair Display 500 is loaded from the site's own @fontsource package.
 - Site fit (end of the file): box height `calc(100svh - var(--header-offset))`; the step row is no longer sticky; `#stage` fills the box instead of `calc(100vh - 65px - 74px)` and its desktop `min-height:440px` is dropped so the bar never leaves a short box; `#pan` scrolls inside the box on desktop, `#app` scrolls under 900px; `#bar` is the bottom row, not `position:fixed`; `.side` sticks at 24px instead of 90px; ordered lists get their numbers back after Tailwind's reset.
+- Two layout fixes, no text changes:
+  - The header's wrap breakpoint moved from the prototype's own 760px to 900px (the same breakpoint the rest of the site fit already uses), and `#own` gets `margin-left:auto` there. Without it, `#own` lands at the *start* of its row when it wraps onto its own line: `justify-content:space-between` only spaces items that share a line with something else, and once `#steps` claims its own full-width line, `#own` is alone on the other line.
+  - The intro screen only (found structurally — its bar's only button is `data-go="idea"`, which no other screen's bar has): the paragraph between the lead and the note, the lead's own margin, the note's padding/margin, and the button row's margin-top are tightened with `:has()`, so "Start looking" and "I already have land" are visible without scrolling at common desktop sizes under the site header. Verified at 1366×768 with a real build.
 
 ## Markup
 

@@ -4,6 +4,7 @@ export const DEFAULT_LANGUAGE = 'en';
 export const SUPPORTED_LANGUAGES = ['en', 'bg'];
 export const BG_EXCLUDED_PATHS = new Set([
   '/build',
+  '/land',
   '/about',
   '/terms',
   '/privacy',
