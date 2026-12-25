@@ -100,7 +100,7 @@
  * unlike every other screen's bar (texts/numbers unchanged). Tighter spacing
  * so both intro buttons are visible without scrolling at common desktop
  * sizes under the site header. */
-.land-game:has(#bar>button[data-go="idea"]) #pan>p:nth-of-type(3){margin-bottom:8px}
-.land-game:has(#bar>button[data-go="idea"]) #pan .lead{margin-bottom:8px}
-.land-game:has(#bar>button[data-go="idea"]) #pan .note{padding:12px 14px;margin:10px 0}
-.land-game:has(#bar>button[data-go="idea"]) #pan .row{margin-top:10px!important}
+.land-game:has(#bar>button[data-go="idea"]) #pan>p:nth-of-type(3){margin-bottom:4px}
+.land-game:has(#bar>button[data-go="idea"]) #pan .lead{margin-bottom:4px}
+.land-game:has(#bar>button[data-go="idea"]) #pan .note{padding:10px 14px;margin:6px 0 0}
+.land-game:has(#bar>button[data-go="idea"]) #pan .row{margin-top:2px!important}
