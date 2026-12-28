@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { Phone, Navigation, Printer, MessageCircle, Copy, FileText } from 'lucide-react';
 import Seo from '../../components/Seo';
-import winterPreparation from '@shared/valley/winterPreparation.json';
 import {
   SUPPORT_WHATSAPP_LINK,
   buildTelLink,
@@ -138,10 +137,6 @@ export default function ValleyGuestGuideLayout({
               Full guest guide (PDF)
             </a>
           </div>
-          <p className="valley-guest-guide__muted">
-            Travelling in winter? <a href={`#${winterPreparation.sectionId}`}>Read and save winter preparation</a>{' '}
-            alongside the PDFs; they are not a current-condition update.
-          </p>
           {parkingCoordinates ? (
             <div className="valley-guest-guide__coords-bar">
               <span>
@@ -155,7 +150,6 @@ export default function ValleyGuestGuideLayout({
         </div>
 
         <nav className="valley-guest-guide__toc" aria-label="Guide sections">
-          <a href={`#${winterPreparation.sectionId}`}>Winter preparation / Зима</a>
           <a href="#welcome">Welcome</a>
           <a href="#before-town">Before town</a>
           <a href="#getting-there">Getting there</a>

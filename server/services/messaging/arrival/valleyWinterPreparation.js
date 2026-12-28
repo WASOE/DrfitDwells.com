@@ -2,14 +2,13 @@
 
 const preparation = require('../../../../shared/valley/winterPreparation.json');
 const { formatSofiaDateOnly } = require('../../../utils/dateTime');
-const { htmlEscape } = require('../../../utils/htmlEscape');
 const { absoluteUrl } = require('./arrivalPropertyFacts');
 
 /**
- * A recurring, deliberately broad guest preparation window, not a cancellation
- * policy or a plumbing-status record. Read the stay's actual Sofia nights at
- * compose time; never gate the warning on historical winter-policy acceptance.
- * The checkout day is exclusive.
+ * Valley stays with at least one Sofia night between 1 December and
+ * 31 March get the winter preparation block in the T-3 arrival email.
+ * The checkout day is exclusive. This is guest preparation only: not a
+ * cancellation policy, entitlement or plumbing-status record.
  */
 function requiresValleyWinterPreparation({ checkIn, checkOut } = {}) {
   const start = formatSofiaDateOnly(checkIn);
@@ -24,41 +23,34 @@ function requiresValleyWinterPreparation({ checkIn, checkOut } = {}) {
   );
 }
 
-function appliesOperationalUpdate({ checkIn, checkOut } = {}) {
-  const update = preparation.operationalUpdate;
-  const start = formatSofiaDateOnly(checkIn);
-  const end = formatSofiaDateOnly(checkOut);
-  // A dated observation applies to preparation for the winter in which it was reported.
-  // This is not a forecast of the actual restoration date.
-  return Boolean(update && start && end && end > start &&
-    start < update.seasonEndExclusive && end > update.seasonStart && end > update.asOfDate);
+/** One language per email: Bulgarian when the booking was accepted in Bulgarian. */
+function valleyWinterLocale(stay) {
+  const locale = String(stay?.legalAcceptance?.locale || '').trim().toLowerCase();
+  return locale.startsWith('bg') ? 'bg' : 'en';
 }
 
-function valleyWinterPreparationParagraphs(stay) {
-  const includeOperationalUpdate = appliesOperationalUpdate(stay);
-  const paragraphs = [];
-  for (const locale of ['en', 'bg']) {
-    const copy = preparation[locale];
-    paragraphs.push(`## ${copy.title}`, ...(includeOperationalUpdate ? [preparation.operationalUpdate[locale]] : []), copy.intro, ...copy.items.map((item) => `- ${item}`));
-  }
-  paragraphs.push(absoluteUrl(preparation.guidePath));
-  return paragraphs;
-}
-
-/** Bilingual notice for the separate whole-location and legacy confirmations. */
-function renderValleyWinterPreparationNotice(stay) {
-  const includeOperationalUpdate = appliesOperationalUpdate(stay);
-  const href = absoluteUrl(preparation.guidePath);
-  const html = ['en', 'bg'].map((locale) => {
-    const copy = preparation[locale];
-    return `<section lang="${locale}"><h3>${htmlEscape(copy.title)}</h3>${includeOperationalUpdate ? `<p><strong>${htmlEscape(preparation.operationalUpdate[locale])}</strong></p>` : ''}<p>${htmlEscape(copy.intro)}</p><ul>${copy.items.map((item) => `<li>${htmlEscape(item)}</li>`).join('')}</ul></section>`;
-  }).join('') + `<p><a href="${htmlEscape(href)}">${htmlEscape(preparation.en.guideLink)}</a></p>`;
-  return { html, text: valleyWinterPreparationParagraphs(stay).map((line) => line.replace(/^## /, '')).join('\n\n') };
+/**
+ * Subject and paragraphs for the winter block. Link paragraphs are
+ * `{ text, href }` objects; the composer renders them as a sentence followed
+ * by a clickable URL.
+ */
+function valleyWinterEmail(stay) {
+  const locale = valleyWinterLocale(stay);
+  const copy = preparation.email[locale];
+  return {
+    locale,
+    subject: copy.subject,
+    paragraphs: [
+      ...copy.paragraphs,
+      { text: copy.whatsappLead, href: preparation.whatsappUrl },
+      { text: copy.guideLead, href: absoluteUrl(preparation.guidePaths[locale]) }
+    ]
+  };
 }
 
 module.exports = {
   VALLEY_WINTER_PREPARATION_VERSION: preparation.version,
   requiresValleyWinterPreparation,
-  valleyWinterPreparationParagraphs,
-  renderValleyWinterPreparationNotice
+  valleyWinterLocale,
+  valleyWinterEmail
 };

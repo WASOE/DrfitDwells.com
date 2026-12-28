@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
+import { useLocation, useParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Battery, Droplet, Flame, Wifi, ChevronDown } from 'lucide-react';
 import { bookingAPI } from '../services/api';
 import winterPreparation from '@shared/valley/winterPreparation.json';
+import { getLanguageFromPath } from '../utils/localizedRoutes';
 import {
   CHERESHOVO_PARKING,
   FINAL_APPROACH,
@@ -104,13 +105,13 @@ const SYSTEMS = [
   {
     key: 'water',
     name: 'Water (mountain source)',
-    copy: 'When the water supply is operating, use water responsibly; no oils, chemicals or glitter. During the freezing shutdown there is no running water anywhere at The Valley.'
+    copy: 'Use water responsibly: no oils, chemicals or glitter. In the coldest months the water is switched off to protect the pipes; see the winter guide.'
   },
   {
     key: 'heat',
     name: 'Heating & hot water',
     copy:
-      'A wood stove or fireplace provides space heat. Normal hot water depends on the water supply. During the winter shutdown, heat water separately on the stove and use a portable camping shower. Never leave the stove unattended.'
+      'A wood stove or fireplace heats the cabin; gas or hybrid systems heat water while the water is on. In winter, warm water on the stove for the camping shower. Never leave the stove unattended.'
   }
 ];
 
@@ -215,6 +216,7 @@ const calculateSunsetCountdown = () => {
 
 const ValleyGuide = () => {
   const { bookingId } = useParams();
+  const winterLanguage = getLanguageFromPath(useLocation().pathname);
 
   const [booking, setBooking] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -637,11 +639,11 @@ const ValleyGuide = () => {
           </p>
         </header>
 
-        <BentoCard title="Winter preparation / Подготовка за зимен престой">
-          <p>{winterPreparation.en.intro}</p>
-          <p>{winterPreparation.en.items[0]}</p>
-          <p lang="bg">{winterPreparation.bg.items[0]}</p>
-          <a className="underline" href={winterPreparation.guidePath}>{winterPreparation.en.guideLink}</a>
+        <BentoCard title={winterPreparation.guide[winterLanguage].cardTitle}>
+          <p>{winterPreparation.guide[winterLanguage].cardText}</p>
+          <a className="underline" href={winterPreparation.guidePaths[winterLanguage]}>
+            {winterPreparation.guide[winterLanguage].cardLink}
+          </a>
         </BentoCard>
 
         <BentoCard title="Weather right now" kicker={weather.condition}>

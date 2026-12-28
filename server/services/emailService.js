@@ -3,15 +3,6 @@ const { formatSofiaDisplayDate } = require('../utils/dateTime');
 const { resolveGuideUrl, isPdfUrl } = require('../utils/arrivalGuideUrl');
 const { htmlEscape } = require('../utils/htmlEscape');
 const {
-  requiresValleyWinterPreparation,
-  renderValleyWinterPreparationNotice
-} = require('./messaging/arrival/valleyWinterPreparation');
-const {
-  resolvePropertyKindFromCabinDoc,
-  resolvePropertyKindFromCabinTypeDoc,
-  PropertyKindUnresolvedError
-} = require('./messaging/propertyKindResolver');
-const {
   BRAND_SAGE,
   buildDetailRowsTable,
   buildGuestTransactionalHtml,
@@ -932,26 +923,11 @@ ${scheduleLinesText}
 
     const confirmedDetailsTable = buildDetailRowsTable(confirmedDetailRows);
 
-    // Keep the legacy/fallback confirmation informative even if V2 composition
-    // is disabled or fails. Never infer property kind from a name or slug.
-    let winterNotice = { html: '', text: '' };
-    if (requiresValleyWinterPreparation(booking)) {
-      try {
-        const propertyKind = booking.cabinTypeId
-          ? resolvePropertyKindFromCabinTypeDoc(cabin)
-          : resolvePropertyKindFromCabinDoc(cabin);
-        if (propertyKind === 'valley') winterNotice = renderValleyWinterPreparationNotice(booking);
-      } catch (err) {
-        if (!(err instanceof PropertyKindUnresolvedError)) throw err;
-      }
-    }
-
     const bodyHtml = `
             <div class="confirmed-badge" role="status">Booking confirmed</div>
 
             <h2 class="email-heading">Hello ${htmlEscape(booking.guestInfo?.firstName)}</h2>
             <p class="lede">Your stay at <strong>${htmlEscape(cabin.name)}</strong> is confirmed. We're glad you'll be with us for a quiet off-grid retreat.</p>
-            ${winterNotice.html}
 
             <div class="booking-details">
               <h3>Confirmed stay</h3>
@@ -990,7 +966,6 @@ BOOKING CONFIRMED
 Hello ${booking.guestInfo.firstName},
 
 Your stay at ${cabin.name} is confirmed. We're glad you'll be with us for a quiet off-grid retreat.
-${winterNotice.text}
 
 CONFIRMED STAY:
 - Cabin: ${cabin.name} • ${cabin.location}

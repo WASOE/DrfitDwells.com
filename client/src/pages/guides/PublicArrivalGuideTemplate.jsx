@@ -149,12 +149,14 @@ export default function PublicArrivalGuideTemplate({
         </div>
 
         {winterPreparation ? (
-          <GuideSection title="Winter preparation / Подготовка за зимен престой">
-            <div className="public-guide-panel public-guide-note-warn">
-              <p>{winterPreparation.en.intro}</p>
-              <p>{winterPreparation.en.items[0]}</p>
-              <p lang="bg">{winterPreparation.bg.items[0]}</p>
-              <p><a href={winterPreparation.guidePath}>{winterPreparation.en.guideLink}</a></p>
+          <GuideSection title={winterPreparation.guide.en.cardTitle}>
+            <div className="public-guide-panel">
+              <p>{winterPreparation.guide.en.cardText}</p>
+              <p>
+                <a href={winterPreparation.guidePaths.en}>{winterPreparation.guide.en.cardLink}</a>
+                {' · '}
+                <a href={winterPreparation.guidePaths.bg} hrefLang="bg" lang="bg">{winterPreparation.guide.en.otherLanguageLabel}</a>
+              </p>
             </div>
           </GuideSection>
         ) : null}

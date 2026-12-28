@@ -1,9 +1,5 @@
 const emailService = require('../emailService');
 const { PROPERTY_TIMEZONE } = require('../../utils/dateTime');
-const {
-  requiresValleyWinterPreparation,
-  renderValleyWinterPreparationNotice
-} = require('../messaging/arrival/valleyWinterPreparation');
 
 function formatDateRange(checkIn, checkOut) {
   const opts = { timeZone: PROPERTY_TIMEZONE, year: 'numeric', month: 'long', day: 'numeric' };
@@ -20,13 +16,9 @@ async function sendLocationBookingConfirmationEmail(locationBooking) {
   }
 
   const subject = 'Your private retreat at The Valley is confirmed';
-  const winterNotice = requiresValleyWinterPreparation(locationBooking)
-    ? renderValleyWinterPreparationNotice(locationBooking)
-    : { html: '', text: '' };
   const html = `
     <p>Dear ${guest.firstName || 'Guest'},</p>
     <p>Thank you for booking <strong>The Valley</strong> exclusively for your group.</p>
-    ${winterNotice.html}
     <p><strong>Dates:</strong> ${formatDateRange(locationBooking.checkIn, locationBooking.checkOut)}</p>
     <p><strong>Guests:</strong> ${locationBooking.adults} adult${locationBooking.adults !== 1 ? 's' : ''}${
       locationBooking.children
@@ -45,7 +37,7 @@ async function sendLocationBookingConfirmationEmail(locationBooking) {
     text: `Your private retreat at The Valley is confirmed for ${formatDateRange(
       locationBooking.checkIn,
       locationBooking.checkOut
-    )}. Total: €${locationBooking.totalPrice}.${winterNotice.text ? `\n\n${winterNotice.text}` : ''}`
+    )}. Total: €${locationBooking.totalPrice}.`
   });
 }
 

@@ -87,7 +87,7 @@ test('finite registry includes eligible localized public routes, not private/tra
     assert.equal(entry?.robots, 'noindex');
   }
   for (const route of ['/build', '/bg/build', '/bg/about', '/bg/cabin/faq', '/search',
-    '/press', '/guides/the-valley', '/guides/the-cabin',
+    '/press', '/guides/the-valley', '/guides/the-cabin', '/guides/valley-winter', '/bg/guides/valley-winter',
     '/gift-vouchers/success', '/gift-vouchers/redeem', '/stays/the-cabin/confirm',
     '/booking-success/id', '/my-trip/id/valley-guide', '/ops', '/creator', '/login']) {
     assert.ok(!ROUTES.includes(route), route);

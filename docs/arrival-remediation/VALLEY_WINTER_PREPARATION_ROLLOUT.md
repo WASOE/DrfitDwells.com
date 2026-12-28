@@ -1,18 +1,47 @@
-# Valley winter preparation: read-only rollout gate
+# Valley winter preparation (Release A)
 
-The recurring December 1 to April 1 (exclusive) preparation window is deliberately broad. It is not the legal winter-policy window, an entitlement, a plumbing-status record, or a claim that the shutdown lasts four months. The usual actual shutdown is two to three coldest months and changes with conditions.
+## What changes
 
-The owner confirmed shutdown as of December 28, 2026; no restoration date is confirmed. The dated update in `shared/valley/winterPreparation.json` must be reviewed or replaced when the team confirms a change. It is not shown to future winter seasons as an undated current status. Keep the shared English and Bulgarian facts aligned; bump the content version for substantive updates.
+- **T-3 arrival email, Valley only.** Stays with at least one Sofia night from 1 December to 31 March
+  get the owner-approved winter text directly before *Route* and *Parking*, with the subject
+  "Your winter stay at The Valley: how to prepare". Bulgarian when `legalAcceptance.locale` starts
+  with `bg`, otherwise English; one language per email. Whole-Valley group parents have no locale
+  and get English. Winter facility lines promise no toilets or hot showers in the Stone House.
+  Corrections after a date change use the same composer.
+- **Unchanged:** booking confirmations, the T-24h access email, Cabin emails, Valley stays outside the
+  window, all sales pages, `/guides/the-valley`, chatbot and checkout.
+- **Guide for booked guests:** `/guides/valley-winter` and `/bg/guides/valley-winter`. Noindex, not in
+  the SEO registry, sitemap or prerender list, not linked from any public page. Linked from the email,
+  the stay guides (`/guides/the-valley/:staySlug`) and `/my-trip/:id/valley-guide`.
+- Copy lives in `shared/valley/winterPreparation.json`. Bump `version` for substantive changes; it
+  is recorded on each dispatch as `details.winterPreparationVersion`.
 
-## Deploy and send the owner-requested notice
+## Release bases
 
-1. Verify the live release, worker release parity, existing T-3 arrival V2 flags and 17:00 Europe/Sofia schedule. Verify that guide URLs resolve and the rendered English/Bulgarian notice is printable. Do not replace the locked PDF files; their links are accompanied by the HTML winter preparation section.
-2. Run the existing arrival coverage diagnostics in read-only mode to select **all upcoming affected Valley reservations**, regardless of whether a previous generic message was accepted, an initial job is pending, or the normal catch-up cutoff has passed. Use actual Sofia stay overlap and confirmed/current reservation status. Exclude cancelled stays, Cabin stays, and group children; represent a whole-Valley reservation once by its group parent. Minimize guest data in the resulting list.
-3. After the reviewed release is live, use the existing controlled individual arrival resend operation with a unique, stable operation ID per reservation and advisory version. For a whole-Valley group parent, send one owner-controlled notice to the parent guest through the normal guest communication channel, recording the same entity/advisory identity and outcome; do not simulate an itinerary revision or send per child. Leave initial scheduled sends and dispatch keys alone. Record each provider outcome and review exceptions separately; provider acceptance does not establish receipt. Do not retry ambiguous outcomes automatically.
-4. The message asks guests to reply with either a confirmation that they understand and want to keep the booking, or a request to move it to another date. Handle replies through the normal guest communication workflow. No new acknowledgement API, automatic date changes, or refund entitlement is introduced.
+- **Frontend:** this PR on top of current `master` (which already contains the live `/land`).
+- **API and all workers:** live API `0be936f` plus only this PR's `server/` and `shared/` changes
+  (branch `release/valley-winter-api-0be936f`). PR #112 is not included.
 
-This PR contains no live sends or database mutations. The actual resend takes place only after the release is approved and deployed, with the owner-approved affected-reservation list.
+## Deploy order (each step needs owner approval)
 
-## Acceptance checks
+1. Frontend: `npm run deploy:frontend:safe` from the frontend commit. Verify `/guides/valley-winter`,
+   `/bg/guides/valley-winter` and `/land` return 200.
+2. API: `package-api-release.cjs` → `deploy-api-guarded.cjs` candidate and rollback probes → preflight
+   → `--cutover`. Keep `0be936f` as rollback.
+3. Workers: `sync-worker-releases.cjs --sha <api-sha>` (dry run), then `--apply --confirm-worker-sync`.
+   This moves the arrival worker off `api-cb1b11e3-arrival`. Then `verify-worker-provenance.cjs`
+   must exit 0. `deploy-api-guarded.cjs` needs no change: it accepts the arrival worker by PM2 name
+   or `runArrivalAutomationWorker` basename, exact worker flags and fresh runtime health, regardless
+   of release directory.
 
-Run the existing PR1/PR2/arrival durable scheduling/access suites for nominal T-3 timing, late catch-up, reschedule/cancel, group-parent coverage, old accepted dispatch suppression, and duplicate protection. The new PR1 cases verify operational copy, current version, season boundaries and individual/group outbox dedupe. Run the new guide test and existing client build/guide checks. Review the rendered content in both languages and verify current operational state before approving release.
+No resend is part of this release. Initial dispatch keys are booking-scoped, so a booking whose T-3
+email was already accepted by the old release is never sent again automatically. Any manual
+resend to already-emailed guests needs a separate owner-approved list and the existing individual
+resend operation with a stable operation ID.
+
+## Rollback
+
+Frontend: republish the previous frontend release. API: `deploy-api-guarded.cjs --rollback`.
+Workers: `sync-worker-releases.cjs --sha 0be936f2d0cc92263593a4a4a128fed58e3787e7` once the API is back
+on it (the old arrival worker directory `api-cb1b11e3-arrival` stays on disk). Never run two arrival
+workers at once.
