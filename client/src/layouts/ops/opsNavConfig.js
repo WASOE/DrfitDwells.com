@@ -121,7 +121,7 @@ export const OPS_NAV_ITEMS = [
   },
   {
     to: '/ops/credit-requests',
-    label: 'Credit requests',
+    label: 'Guest requests',
     module: 'reservations',
     action: 'ops.reservation.credit_request.read',
     desktopGroup: 'guests',
@@ -413,7 +413,7 @@ export const OPS_MORE_GROUPS = [
     label: 'Guests',
     items: [
       { to: '/ops/reservations', label: 'Reservations' },
-      { to: '/ops/credit-requests', label: 'Credit requests' },
+      { to: '/ops/credit-requests', label: 'Guest requests' },
       { to: '/ops/messaging', label: 'Messaging' },
       { to: '/ops/communications', label: 'Comms' },
       { to: '/ops/reviews', label: 'Reviews' }

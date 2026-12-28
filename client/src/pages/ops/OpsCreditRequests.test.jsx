@@ -11,6 +11,8 @@ vi.mock('../../services/api', () => ({
 }));
 
 import OpsCreditRequests from './OpsCreditRequests';
+import { OPS_NAV_ITEMS, OPS_MORE_GROUPS } from '../../layouts/ops/opsNavConfig';
+import { getOpsTopBarContext } from '../../layouts/ops/OpsTopBar';
 
 const NOW = new Date('2026-12-28T12:00:00Z');
 const LIST = {
@@ -122,5 +124,78 @@ describe('OPS guest requests (approved design)', () => {
     expect(screen.getByTestId('credit-blocked-reason')).toHaveTextContent('RESTORATION_TOTAL_MISMATCH');
     expect(screen.getByTestId('credit-approve')).toBeEnabled();
     expect(screen.getByTestId('credit-deny')).toBeDisabled();
+  });
+
+  it('menu, more menu and top bar say "Guest requests"; the URL stays /ops/credit-requests', () => {
+    expect(OPS_NAV_ITEMS.find((i) => i.to === '/ops/credit-requests').label).toBe('Guest requests');
+    const more = OPS_MORE_GROUPS.flatMap((g) => g.items).find((i) => i.to === '/ops/credit-requests');
+    expect(more.label).toBe('Guest requests');
+    expect(getOpsTopBarContext('/ops/credit-requests')).toBe('Guest requests');
+  });
+});
+
+/* PC layout (from 1024 px): list and request side by side. */
+describe('OPS guest requests on PC', () => {
+  let restoreMatchMedia;
+  beforeEach(() => {
+    const original = window.matchMedia;
+    window.matchMedia = (query) => ({ matches: query === '(min-width: 1024px)', media: query, addEventListener: () => {}, removeEventListener: () => {} });
+    restoreMatchMedia = () => { window.matchMedia = original; };
+  });
+  afterEach(() => restoreMatchMedia());
+
+  it('opens the first waiting request, and after an answer opens nothing by itself', async () => {
+    mockGets(dateDetail());
+    postMock.mockResolvedValueOnce({ data: { success: true } });
+    render(<MemoryRouter initialEntries={['/ops/credit-requests']}><OpsCreditRequests /></MemoryRouter>);
+    await screen.findByTestId('date-change-detail');
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Guest requests');
+    expect(screen.getByRole('heading', { level: 2, name: 'Ada wants other dates' })).toBeInTheDocument();
+    const rows = screen.getAllByTestId('request-row');
+    expect(rows[0]).toHaveAttribute('aria-current', 'true');
+    expect(rows[1]).not.toHaveAttribute('aria-current');
+
+    fireEvent.click(screen.getByTestId('date-change-accept'));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith('/ops/reservations/credit-requests/r1/approve', {}, expect.anything()));
+    // The list reloads; the right side stays empty until a request is picked.
+    await waitFor(() => expect(getMock.mock.calls.filter(([u]) => u === '/ops/reservations/credit-requests')).toHaveLength(2));
+    expect(screen.queryByTestId('date-change-detail')).toBeNull();
+    expect(screen.queryByTestId('credit-request-detail')).toBeNull();
+    expect(screen.getByTestId('request-pane-empty')).toBeInTheDocument();
+    expect(getMock.mock.calls.filter(([u]) => u.startsWith('/ops/reservations/credit-requests/'))).toHaveLength(1);
+    // A second click can no longer reach any request.
+    expect(screen.queryByTestId('date-change-accept')).toBeNull();
+    expect(postMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a slow answer for an earlier request never replaces the selected one', async () => {
+    let releaseSlow;
+    getMock.mockImplementation((url) => {
+      if (url === '/ops/reservations/credit-requests') return Promise.resolve({ data: { data: LIST } });
+      if (url === '/ops/reservations/winter-acknowledgements') return Promise.resolve({ data: { data: { items: [] } } });
+      if (url.endsWith('/r1')) return new Promise((resolve) => { releaseSlow = () => resolve({ data: { data: dateDetail() } }); });
+      return Promise.resolve({ data: { data: creditDetail } });
+    });
+    render(<MemoryRouter initialEntries={['/ops/credit-requests']}><OpsCreditRequests /></MemoryRouter>);
+    // r1 (first waiting) is loading slowly; the user picks r2 meanwhile.
+    const rows = await screen.findAllByTestId('request-row');
+    await waitFor(() => expect(typeof releaseSlow).toBe('function'));
+    fireEvent.click(rows[1]);
+    await screen.findByTestId('credit-request-detail');
+    releaseSlow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByTestId('date-change-detail')).toBeNull();
+    expect(screen.getByRole('heading', { level: 2, name: 'Boris wants credit' })).toBeInTheDocument();
+    expect(screen.getAllByTestId('request-row')[1]).toHaveAttribute('aria-current', 'true');
+    fireEvent.click(screen.getByTestId('credit-approve'));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith('/ops/reservations/credit-requests/r2/approve', {}, expect.anything()));
+  });
+
+  it('an alert link opens that request instead of the first waiting one', async () => {
+    mockGets(dateDetail());
+    render(<MemoryRouter initialEntries={['/ops/credit-requests?requestId=r2']}><OpsCreditRequests /></MemoryRouter>);
+    await screen.findByTestId('credit-request-detail');
+    expect(screen.queryByTestId('date-change-detail')).toBeNull();
+    expect(getMock.mock.calls.filter(([u]) => u.startsWith('/ops/reservations/credit-requests/'))).toEqual([['/ops/reservations/credit-requests/r2', expect.anything()]]);
   });
 });
