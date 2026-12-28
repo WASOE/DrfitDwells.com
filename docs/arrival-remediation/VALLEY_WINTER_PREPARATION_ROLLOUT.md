@@ -24,8 +24,12 @@
 
 ## Deploy order (each step needs owner approval)
 
-1. Frontend: `npm run deploy:frontend:safe` from the frontend commit. Verify `/guides/valley-winter`,
-   `/bg/guides/valley-winter` and `/land` return 200.
+1. Frontend (needs this PR merged; the artifact workflow only builds the current `master` SHA):
+   dispatch *Production frontend artifact* with that SHA, then on the host
+   `scripts/release-safety/stage-production.mjs <run-id> <sha> <releases> <state>` and
+   `scripts/release-safety/activate-production.mjs` (atomic pointer switch, rollback smoke).
+   `deploy-frontend-safe.mjs` refuses the production webroot. Verify `/guides/valley-winter`,
+   `/bg/guides/valley-winter` and `/land` return 200 and `/guides/the-valley` is unchanged.
 2. API: `package-api-release.cjs` → `deploy-api-guarded.cjs` candidate and rollback probes → preflight
    → `--cutover`. Keep `0be936f` as rollback.
 3. Workers: `sync-worker-releases.cjs --sha <api-sha>` (dry run), then `--apply --confirm-worker-sync`.
@@ -41,7 +45,7 @@ resend operation with a stable operation ID.
 
 ## Rollback
 
-Frontend: republish the previous frontend release. API: `deploy-api-guarded.cjs --rollback`.
+Frontend: `atomic-production.mjs rollback` to the previous verified artifact. API: `deploy-api-guarded.cjs --rollback`.
 Workers: `sync-worker-releases.cjs --sha 0be936f2d0cc92263593a4a4a128fed58e3787e7` once the API is back
 on it (the old arrival worker directory `api-cb1b11e3-arrival` stays on disk). Never run two arrival
 workers at once.
