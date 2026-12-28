@@ -11,6 +11,8 @@ const {
   ReservationCreditApprovalError
 } = require('../../../services/creditRequests/reservationCreditApprovalService');
 const { revalidateForApproval } = require('../../../services/creditRequests/reservationCreditRequestService');
+const winterChoices = require('../../../services/winterChoices/winterChoiceService');
+const { formatSofiaDateOnly } = require('../../../utils/dateTime');
 const {
   getReservationsWorkspaceReadModel,
   getReservationsExportRows,
@@ -240,29 +242,71 @@ router.post(
 router.get('/credit-requests', async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
-    if (!(await requireCreditApprovalActivation(res))) return;
+    // One list for credit and date-change requests. Credit requests need the
+    // credit approval activation; date changes need only the winter choices flag.
+    const creditActive = featureFlags.isReservationCreditApprovalEnabled() && (await canUseMongoTransactions());
+    const winterActive = featureFlags.isValleyWinterChoicesEnabled();
+    if (!creditActive && !winterActive) {
+      if (!(await requireCreditApprovalActivation(res))) return;
+    }
     const status = typeof req.query.status === 'string' ? req.query.status : 'actionable';
-    const filter =
+    const statusFilter =
       status === 'all'
         ? {}
         : status === 'actionable'
           ? { status: { $in: ['pending', 'processing', 'needs_review'] } }
           : { status };
+    const types = [...(creditActive ? ['credit', null] : []), ...(winterActive ? ['date_change'] : [])];
+    const typeFilter = { requestType: { $in: types } };
+    const filter = { ...statusFilter, ...typeFilter };
     const [items, pendingCount, processingCount, needsReviewCount] = await Promise.all([
       ReservationCreditRequest.find(filter).sort({ requestedAt: -1 }).limit(200).lean(),
-      ReservationCreditRequest.countDocuments({ status: 'pending' }),
-      ReservationCreditRequest.countDocuments({ status: 'processing' }),
-      ReservationCreditRequest.countDocuments({ status: 'needs_review' })
+      ReservationCreditRequest.countDocuments({ ...typeFilter, status: 'pending' }),
+      ReservationCreditRequest.countDocuments({ ...typeFilter, status: 'processing' }),
+      ReservationCreditRequest.countDocuments({ ...typeFilter, status: 'needs_review' })
     ]);
+    const bookings = await Booking.find({ _id: { $in: items.map((r) => r.bookingId) } }).lean();
+    const byId = new Map(bookings.map((b) => [String(b._id), b]));
+    const { computeConvertibleValueBreakdown } = require('../../../services/creditRequests/convertibleValueService');
+    const mapped = await Promise.all(items.map(async (r) => {
+      const booking = byId.get(String(r.bookingId)) || null;
+      const item = mapCreditRequestListItem(r, booking);
+      const stay = await winterChoices.describeStayForOps(booking);
+      item.guestFirstName = booking?.guestInfo?.firstName || null;
+      item.propertyName = stay.propertyName;
+      item.nights = stay.nights;
+      if (item.requestType === 'credit') {
+        // Amount the guest would receive: the persisted decision, else today's breakdown.
+        if (item.approvedAmounts) item.creditCents = item.approvedAmounts.totalRecoverableCents;
+        else if (booking) {
+          const b = await computeConvertibleValueBreakdown({ booking }).catch(() => null);
+          item.creditCents = b?.ok ? b.totalRecoverableCents : null;
+        } else item.creditCents = null;
+      }
+      return item;
+    }));
     return res.json({
       success: true,
       data: {
         pendingCount,
         processingCount,
         needsReviewCount,
-        items: items.map(mapCreditRequestListItem)
+        items: mapped
       }
     });
+  } catch (error) {
+    return handleDomainError(res, error);
+  }
+});
+
+/** Valley winter choice: guests who confirmed they keep their booking. */
+router.get('/winter-acknowledgements', async (req, res) => {
+  try {
+    requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
+    if (!featureFlags.isValleyWinterChoicesEnabled()) {
+      return res.status(404).json({ success: false, message: 'Not found' });
+    }
+    return res.json({ success: true, data: { items: await winterChoices.listWinterAcknowledgements() } });
   } catch (error) {
     return handleDomainError(res, error);
   }
@@ -721,11 +765,22 @@ async function requireCreditApprovalActivation(res) {
   return true;
 }
 
-function mapCreditRequestListItem(r) {
+function sofiaDayOrNull(value) {
+  return value ? formatSofiaDateOnly(value) : null;
+}
+
+function mapCreditRequestListItem(r, booking = null) {
   const execution = r.execution && typeof r.execution === 'object' ? r.execution : null;
   return {
     id: String(r._id),
     bookingId: String(r.bookingId),
+    requestType: r.requestType || 'credit',
+    origin: r.origin || null,
+    guestName: booking ? `${booking.guestInfo?.firstName || ''} ${booking.guestInfo?.lastName || ''}`.trim() : null,
+    stay: booking ? { checkIn: sofiaDayOrNull(booking.checkIn), checkOut: sofiaDayOrNull(booking.checkOut) } : null,
+    requestedDates: r.requestType === 'date_change'
+      ? { checkIn: sofiaDayOrNull(r.requestedCheckIn), checkOut: sofiaDayOrNull(r.requestedCheckOut) }
+      : null,
     destinationKey: r.destinationKey,
     status: r.status,
     requestedAt: r.requestedAt,
@@ -752,15 +807,58 @@ function mapCreditRequestListItem(r) {
   };
 }
 
+/** Date change requests are gated by the winter choices flag only. */
+async function loadDateChangeRequest(req, res) {
+  const request = await ReservationCreditRequest.findById(req.params.id).select('requestType').lean();
+  if (!request || request.requestType !== 'date_change') return null;
+  if (!featureFlags.isValleyWinterChoicesEnabled()) {
+    res.status(404).json({ success: false, message: 'Not found' });
+    return false;
+  }
+  return request;
+}
+
+function sendDateChangeResult(res, result, okStatus) {
+  if (!result.ok) {
+    const status = result.code === 'REQUEST_NOT_FOUND' ? 404 : 409;
+    return res.status(status).json({ success: false, code: result.code, status: result.status || null });
+  }
+  return res.json({
+    success: true,
+    data: { status: result.request?.status || okStatus, notification: result.notification || null }
+  });
+}
+
 router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_READ });
+    const dateChange = await loadDateChangeRequest(req, res);
+    if (dateChange === false) return;
+    if (dateChange) {
+      const request = await ReservationCreditRequest.findById(req.params.id).lean();
+      const detail = await winterChoices.getDateChangeDetail(request);
+      return res.json({
+        success: true,
+        data: {
+          id: String(request._id),
+          requestType: 'date_change',
+          origin: request.origin || null,
+          status: request.status,
+          requestedAt: request.requestedAt,
+          decidedAt: request.decidedAt || null,
+          decisionNotification: request.decisionNotification || null,
+          booking: detail
+            ? { id: String(request.bookingId), guestName: detail.guest.name, guestEmail: detail.guest.email, status: detail.bookingStatus }
+            : null,
+          dateChange: detail
+        }
+      });
+    }
     if (!(await requireCreditApprovalActivation(res))) return;
     const request = await ReservationCreditRequest.findById(req.params.id).lean();
     if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
-    const booking = await Booking.findById(request.bookingId)
-      .select('checkIn checkOut status guestInfo totalPrice stripePaidAmountCents cabinId cabinTypeId')
-      .lean();
+    const booking = await Booking.findById(request.bookingId).lean();
+    const stayForOps = await winterChoices.describeStayForOps(booking);
     const reval = booking ? await revalidateForApproval({ requestId: request._id }) : { ok: false };
     const financial = reval?.eligibility?.financial || null;
     const execution = request.execution && typeof request.execution === 'object' ? request.execution : null;
@@ -768,6 +866,8 @@ router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
       success: true,
       data: {
         id: String(request._id),
+        requestType: 'credit',
+        origin: request.origin || null,
         status: request.status,
         destinationKey: request.destinationKey,
         reasonCode: request.reasonCode,
@@ -780,7 +880,12 @@ router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
               checkOut: booking.checkOut,
               status: booking.status,
               guestName: `${booking.guestInfo?.firstName || ''} ${booking.guestInfo?.lastName || ''}`.trim(),
-              guestEmail: booking.guestInfo?.email || null
+              guestFirstName: booking.guestInfo?.firstName || null,
+              guestEmail: booking.guestInfo?.email || null,
+              propertyName: stayForOps.propertyName,
+              nights: stayForOps.nights,
+              // Sofia calendar days for display.
+              stay: { checkIn: sofiaDayOrNull(booking.checkIn), checkOut: sofiaDayOrNull(booking.checkOut) }
             }
           : null,
         eligibility: reval?.eligibility
@@ -882,6 +987,15 @@ router.post('/credit-requests/:id/recover', validateId('id'), async (req, res) =
 router.post('/credit-requests/:id/approve', validateId('id'), async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    const dateChange = await loadDateChangeRequest(req, res);
+    if (dateChange === false) return;
+    if (dateChange) {
+      const result = await winterChoices.approveDateChange({
+        requestId: req.params.id,
+        ctx: { actorId: req.user?.id || req.user?.email || 'ops', user: req.user, req, reason: req.body?.reason || null }
+      });
+      return sendDateChangeResult(res, result, 'approved');
+    }
     if (!(await requireCreditApprovalActivation(res))) return;
     const result = await approveReservationCreditRequest({
       requestId: req.params.id,
@@ -908,6 +1022,15 @@ router.post('/credit-requests/:id/approve', validateId('id'), async (req, res) =
 router.post('/credit-requests/:id/deny', validateId('id'), async (req, res) => {
   try {
     requirePermission({ role: req.user?.role, action: ACTIONS.OPS_RESERVATION_CREDIT_REQUEST_RESOLVE });
+    const dateChange = await loadDateChangeRequest(req, res);
+    if (dateChange === false) return;
+    if (dateChange) {
+      const result = await winterChoices.denyDateChange({
+        requestId: req.params.id,
+        ctx: { actorId: req.user?.id || req.user?.email || 'ops', user: req.user, req, reason: req.body?.reason || null }
+      });
+      return sendDateChangeResult(res, result, 'denied');
+    }
     if (!(await requireCreditApprovalActivation(res))) return;
     const result = await denyReservationCreditRequest({
       requestId: req.params.id,

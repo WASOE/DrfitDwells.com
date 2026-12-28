@@ -132,6 +132,7 @@ async function createRequest({
   tokenId = null,
   reasonCode = null,
   reasonNote = null,
+  origin = null,
   actorContext = {},
   now = new Date()
 } = {}) {
@@ -166,6 +167,8 @@ async function createRequest({
         ? String(booking.guestInfo.email).trim().toLowerCase()
         : null,
       status: 'pending',
+      requestType: 'credit',
+      origin: origin === 'winter_choice' ? 'winter_choice' : null,
       reasonCode: reasonCode || null,
       reasonNote: reasonNote || null,
       eligibilitySnapshot: {
@@ -486,6 +489,40 @@ async function finalizeProcessing({
   return { ok: true, request: updated };
 }
 
+/**
+ * Return a request this owner claimed back to pending without any effect
+ * (date change whose target dates were taken). Fenced like every transition.
+ */
+async function releaseProcessingToPending({ requestId, expectedFence, reason, now = new Date() } = {}) {
+  const nextFence = Number(expectedFence) + 1;
+  const updated = await ReservationCreditRequest.findOneAndUpdate(
+    { _id: requestId, status: 'processing', processingFence: Number(expectedFence) },
+    {
+      $set: {
+        status: 'pending',
+        processingOwner: null,
+        processingClaimedAt: null,
+        processingLeaseExpiresAt: null
+      },
+      $inc: { processingFence: 1 },
+      $push: {
+        events: {
+          eventId: eventId(requestId, 'release', `:v${nextFence}`),
+          happenedAt: now,
+          actorType: 'system',
+          actorRole: 'system',
+          action: 'reservation_credit_request.release_to_pending',
+          before: { status: 'processing' },
+          after: { status: 'pending' },
+          reason: reason || null
+        }
+      }
+    },
+    { new: true }
+  );
+  return updated ? { ok: true, request: updated } : { ok: false, code: 'STALE_OR_INVALID_FENCE' };
+}
+
 async function revalidateForApproval({ requestId, now = new Date() } = {}) {
   const request = await ReservationCreditRequest.findById(requestId).lean();
   if (!request) return { ok: false, code: 'REQUEST_NOT_FOUND' };
@@ -522,5 +559,6 @@ module.exports = {
   denyPending,
   finalizeProcessing,
   revalidateForApproval,
+  releaseProcessingToPending,
   listStaleProcessing
 };

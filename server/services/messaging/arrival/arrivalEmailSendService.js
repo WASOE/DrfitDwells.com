@@ -120,6 +120,7 @@ async function markDefinitiveFailure(dispatchId, composed, classified, sendResul
           propertyKind: composed.propertyKind,
           propertyName: composed.propertyName,
           winterPreparationVersion: composed.winterPreparationVersion || null,
+          winterChoiceLink: composed.winterChoiceLink === true,
           arrivalEmailV2: true,
           classification: classified.classification
         }
@@ -173,6 +174,7 @@ async function markUncertainFailure(dispatchId, composed, errorPayload) {
           propertyKind: composed?.propertyKind || null,
           propertyName: composed?.propertyName || null,
           winterPreparationVersion: composed?.winterPreparationVersion || null,
+          winterChoiceLink: composed?.winterChoiceLink === true,
           arrivalEmailV2: true
         }
       }
@@ -394,6 +396,7 @@ async function sendArrivalEmailV2({
         propertyKind: composed.propertyKind,
         propertyName: composed.propertyName,
         winterPreparationVersion: composed.winterPreparationVersion || null,
+        winterChoiceLink: composed.winterChoiceLink === true,
         arrivalEmailV2: true,
         arrivalEmailKind: purpose,
         kind,
@@ -635,6 +638,7 @@ async function sendGroupArrivalEmailV2({
         propertyKind: composed.propertyKind,
         propertyName: composed.propertyName,
         winterPreparationVersion: composed.winterPreparationVersion || null,
+        winterChoiceLink: composed.winterChoiceLink === true,
         arrivalEmailV2: true,
         groupArrival: true,
         locationBookingId: String(locationBooking._id),
@@ -772,6 +776,7 @@ async function finishGroupSend({
             propertyKind: body.propertyKind,
             propertyName: body.propertyName,
             winterPreparationVersion: body.winterPreparationVersion || null,
+            winterChoiceLink: body.winterChoiceLink === true,
             arrivalEmailV2: true,
             groupArrival: true,
             locationBookingId: String(locationBooking._id),
@@ -924,6 +929,7 @@ async function claimDispatchForSmtp({ dispatchId, idempotencyKey, body, recipien
         'details.propertyKind': body.propertyKind,
         'details.propertyName': body.propertyName,
         'details.winterPreparationVersion': body.winterPreparationVersion || null,
+        'details.winterChoiceLink': body.winterChoiceLink === true,
         'details.arrivalEmailV2': true,
         'details.retriable': true,
         'details.smtpClaimedByDispatchId': String(dispatchId)
@@ -1120,6 +1126,7 @@ async function finishSendWithDispatch({
             propertyKind: body.propertyKind,
             propertyName: body.propertyName,
             winterPreparationVersion: body.winterPreparationVersion || null,
+            winterChoiceLink: body.winterChoiceLink === true,
             arrivalEmailV2: true,
             arrivalEmailKind: purpose,
             classification: classified.classification

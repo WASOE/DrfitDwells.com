@@ -290,6 +290,15 @@ async function getReservationDetailReadModel(reservationId) {
     financialSummary,
     cleaningNotes: booking.cleaningNotes || null,
     cancellationSettlement: mapCancellationSettlementForOps(booking),
+    // Valley winter choice: guest confirmed the winter conditions and kept the booking.
+    winterAcknowledgement: booking?.winterAcknowledgement?.acknowledgedAt
+      ? {
+          acknowledgedAt: booking.winterAcknowledgement.acknowledgedAt,
+          textVersion: booking.winterAcknowledgement.textVersion,
+          locale: booking.winterAcknowledgement.locale,
+          statement: booking.winterAcknowledgement.statement
+        }
+      : null,
     splitPayment: mapSplitPaymentPanel(booking, installments, stayCredits),
     guestDetail: guest
       ? {

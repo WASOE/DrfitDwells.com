@@ -592,6 +592,11 @@ async function completeDeferredCreditIssuance({
       actor: actorId,
       reason: normalizeTrimmedReason(reason) || 'management_approved_credit_conversion',
       idempotencyKey,
+      // Same explicit minimum the approval orchestrator recorded on this
+      // internal conversion's settlement (absent: standard EUR 100).
+      minimumCreditAmountCents: Number.isInteger(settlement.minimumCreditAmountCents)
+        ? settlement.minimumCreditAmountCents
+        : null,
       session
     });
 
@@ -867,11 +872,23 @@ async function buildCreditsIssuedCancellationSettlement({
       400
     );
   }
-  if (creditRaw < MIN_CREDIT_AMOUNT_CENTS) {
+  // Only the server approval orchestrator (ctx.internalCreditConversion, never
+  // client-controlled) may pass a lower explicit minimum; it is persisted on the
+  // settlement so the deferred issuance applies the same rule.
+  const explicitMinimum =
+    ctx?.internalCreditConversion === true &&
+    settlement?.internalCreditConversion === true &&
+    Number.isInteger(settlement?.minimumCreditAmountCents) &&
+    settlement.minimumCreditAmountCents >= 1 &&
+    settlement.minimumCreditAmountCents < MIN_CREDIT_AMOUNT_CENTS
+      ? settlement.minimumCreditAmountCents
+      : null;
+  const minimumCreditAmountCents = explicitMinimum || MIN_CREDIT_AMOUNT_CENTS;
+  if (creditRaw < minimumCreditAmountCents) {
     throw createDomainError(
       'validation',
-      `settlement.creditAmountCents must be at least ${MIN_CREDIT_AMOUNT_CENTS}`,
-      { creditAmountCents: creditRaw, minimumCreditAmountCents: MIN_CREDIT_AMOUNT_CENTS },
+      `settlement.creditAmountCents must be at least ${minimumCreditAmountCents}`,
+      { creditAmountCents: creditRaw, minimumCreditAmountCents },
       400
     );
   }
@@ -899,6 +916,7 @@ async function buildCreditsIssuedCancellationSettlement({
         actor: actorId,
         reason: normalizedReason,
         idempotencyKey,
+        minimumCreditAmountCents: explicitMinimum,
         session: ctx?.session || null
       });
     } catch (err) {
@@ -917,6 +935,7 @@ async function buildCreditsIssuedCancellationSettlement({
     // Deferral marker: the compensation voucher is only issued AFTER the
     // cancellation is durably persisted, never before it.
     ...(deferVoucherIssuance ? { creditIssuancePending: true } : {}),
+    ...(explicitMinimum ? { minimumCreditAmountCents: explicitMinimum } : {}),
     financialSnapshot
   };
 
@@ -2893,6 +2912,7 @@ module.exports = {
   resolveCancellationSettlement,
   reassignReservation,
   editReservationDates,
+  evaluateEditDatesConflicts,
   editGuestContact,
   addReservationNote,
   createManualReservation,

@@ -15,7 +15,8 @@ vi.mock('../services/api', () => ({
 }));
 
 vi.mock('react-router-dom', () => ({
-  useParams: () => ({ token: 'T'.repeat(43) })
+  useParams: () => ({ token: 'T'.repeat(43) }),
+  useOutletContext: () => null
 }));
 
 vi.mock('react-i18next', () => ({

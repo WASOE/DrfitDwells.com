@@ -77,6 +77,8 @@ describe('Valley winter guide for booked guests', () => {
     expect(linking.sort()).toEqual([
       'App.jsx',
       'pages/ValleyGuide.jsx',
+      // Secure booking-choice page (token link from the winter email only).
+      'pages/WinterBookingChoices.jsx',
       'pages/guides/CabinPublicGuide.jsx',
       'pages/guides/PublicArrivalGuideTemplate.jsx',
       'pages/guides/ValleyWinterGuide.jsx'

@@ -1294,6 +1294,12 @@ export default function OpsReservationDetail() {
           {data.operational?.cancelledPaid && !showSettlementCard ? (
             <OpsBanner tone="warning" title="Cancelled reservation still shows as paid." />
           ) : null}
+          {data.winterAcknowledgement?.acknowledgedAt ? (
+            <OpsBanner
+              tone="success"
+              title={`Guest keeps this winter booking: confirmed ${new Date(data.winterAcknowledgement.acknowledgedAt).toLocaleString('en-GB', { timeZone: 'Europe/Sofia', dateStyle: 'medium', timeStyle: 'short' })} (text v${data.winterAcknowledgement.textVersion}, ${String(data.winterAcknowledgement.locale).toUpperCase()}).`}
+            />
+          ) : null}
         </div>
 
         {showSettlementCard ? (

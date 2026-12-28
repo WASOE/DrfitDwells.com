@@ -6,6 +6,7 @@ const { htmlEscape } = require('../../../utils/htmlEscape');
 const { renderGmaEmailHtml } = require('../gmaEmailHtmlRenderer');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
 const { resolveStayAccessCredentials } = require('../stayAccessCredentialResolver');
+const featureFlags = require('../../../utils/featureFlags');
 const {
   VALLEY_WINTER_PREPARATION_VERSION,
   requiresValleyWinterPreparation,
@@ -71,10 +72,20 @@ function isLinkParagraph(p) {
   return Boolean(p) && typeof p === 'object' && /^https:\/\/[^\s]+$/.test(String(p.href || ''));
 }
 
+/** Email-safe button (brand sage), used only for the personal booking-choice link. */
+function buttonHtml(p) {
+  const lang = /[\u0400-\u04ff]/.test(p.text) ? ' lang="bg"' : '';
+  return `<p${lang} style="margin:20px 0 24px;"><a href="${htmlEscape(p.href)}" ` +
+    'style="display:inline-block;padding:13px 24px;background-color:#81887A;color:#fdfcfa;' +
+    'text-decoration:none;border-radius:10px;font-weight:600;font-size:15px;line-height:1.3;">' +
+    `${htmlEscape(p.text)}</a></p>`;
+}
+
 function paragraphsToHtml(paragraphs) {
   return paragraphs
     .filter((p) => p != null && String(p).trim() !== '')
     .map((p) => {
+      if (isLinkParagraph(p) && p.button) return buttonHtml(p);
       if (isLinkParagraph(p)) {
         const lang = /[\u0400-\u04ff]/.test(p.text) ? ' lang="bg"' : '';
         return `<p${lang} style="margin:0 0 12px;">${htmlEscape(p.text)} <a href="${htmlEscape(p.href)}">${htmlEscape(p.href)}</a></p>`;
@@ -105,7 +116,7 @@ function paragraphsToText(paragraphs) {
   return paragraphs
     .filter((p) => p != null && String(p).trim() !== '')
     .map((p) => {
-      if (isLinkParagraph(p)) return `${p.text} ${p.href}`;
+      if (isLinkParagraph(p)) return p.button ? `${p.text}: ${p.href}` : `${p.text} ${p.href}`;
       const raw = String(p);
       if (raw.startsWith('## ')) return raw.slice(3).toUpperCase();
       return raw;
@@ -119,7 +130,8 @@ function buildValleyConfirmationParagraphs({
   checkInDate,
   checkOutDate,
   valleyStayFamily,
-  checkoutTime
+  checkoutTime,
+  winterFacilities = false
 }) {
   const lines = [
     `Hi ${guestFirstName},`,
@@ -139,7 +151,7 @@ function buildValleyConfirmationParagraphs({
     'Transfers must be arranged in advance and are subject to availability.',
     'Only suitable off-road vehicles should continue beyond the parking area, at the driver’s own risk.',
     '## Your accommodation',
-    ...valleyFacilitiesLines(valleyStayFamily).map((l) => `- ${l}`),
+    ...valleyFacilitiesLines(valleyStayFamily, winterFacilities).map((l) => `- ${l}`),
     '## Before you come',
     'There are no shops or restaurants nearby. Please bring the food and supplies you need for your stay.',
     'Practical arrival details are also in your guide. Closer to arrival, our team may send final access information for check-in.',
@@ -296,10 +308,18 @@ async function composeArrivalGuestEmail({ booking, purpose }) {
   let subject;
   let templateKey;
   // Winter preparation goes only in the Valley T-3 arrival email (and its corrections).
-  const winter = stay.propertyKind === 'valley' && purpose === 'arrival' &&
-    requiresValleyWinterPreparation(booking)
-    ? valleyWinterEmail(booking)
-    : null;
+  const winterStay = stay.propertyKind === 'valley' && requiresValleyWinterPreparation(booking);
+  // Winter confirmations use the same facility lines (no hot-shower promise).
+  const winterFacilities = winterStay && purpose === 'confirmation';
+  // With the winter choices flag, the T-3 email carries one personal button;
+  // if the link cannot be created the WhatsApp line stays.
+  let winter = null;
+  if (winterStay && purpose === 'arrival') {
+    const link = featureFlags.isValleyWinterChoicesEnabled()
+      ? await require('../../winterChoices/winterChoiceService').issueWinterChoiceLink(booking)
+      : null;
+    winter = valleyWinterEmail(booking, { choiceUrl: link?.url || null });
+  }
 
   if (stay.propertyKind === 'valley') {
     templateKey = purpose === 'confirmation' ? 'booking_confirmed_valley_prep' : 'arrival_3d_the_valley';
@@ -311,7 +331,8 @@ async function composeArrivalGuestEmail({ booking, purpose }) {
         checkInDate,
         checkOutDate,
         valleyStayFamily: stay.valleyStayFamily,
-        checkoutTime
+        checkoutTime,
+        winterFacilities
       });
     } else {
       subject = winter ? winter.subject : `Your arrival to The Valley — ${checkInDate}`;
@@ -364,9 +385,10 @@ async function composeArrivalGuestEmail({ booking, purpose }) {
     text,
     fragmentHtml,
     templateKey,
-    templateVersion: winter ? 2 : 1,
+    templateVersion: winter ? (winter.choiceLink ? 3 : 2) : winterFacilities ? 2 : 1,
     winterPreparationVersion: winter ? VALLEY_WINTER_PREPARATION_VERSION : null,
     winterPreparationLocale: winter ? winter.locale : null,
+    winterChoiceLink: winter ? winter.choiceLink : false,
     propertyKind: stay.propertyKind,
     propertyName: stay.propertyName,
     valleyStayFamily: stay.valleyStayFamily,
@@ -407,7 +429,13 @@ async function composeGroupArrivalGuestEmail({ locationBooking } = {}) {
   const adults = Number(locationBooking.adults) || 0;
   const children = Number(locationBooking.children) || 0;
   // LocationBooking has no legal-acceptance locale, so the group notice is English.
-  const winter = requiresValleyWinterPreparation(locationBooking) ? valleyWinterEmail(locationBooking) : null;
+  let winter = null;
+  if (requiresValleyWinterPreparation(locationBooking)) {
+    const link = featureFlags.isValleyWinterChoicesEnabled()
+      ? await require('../../winterChoices/winterChoiceService').issueWinterChoiceLinkForGroup(locationBooking)
+      : null;
+    winter = valleyWinterEmail(locationBooking, { choiceUrl: link?.url || null });
+  }
   const partyLine =
     `Your group of ${adults} adult${adults === 1 ? '' : 's'}` +
     (children > 0 ? ` and ${children} child${children === 1 ? '' : 'ren'}` : '') +
@@ -442,7 +470,8 @@ async function composeGroupArrivalGuestEmail({ locationBooking } = {}) {
     text,
     fragmentHtml,
     templateKey: 'arrival_group_the_valley',
-    templateVersion: winter ? 2 : 1,
+    templateVersion: winter ? (winter.choiceLink ? 3 : 2) : 1,
+    winterChoiceLink: winter ? winter.choiceLink : false,
     winterPreparationVersion: winter ? VALLEY_WINTER_PREPARATION_VERSION : null,
     winterPreparationLocale: winter ? winter.locale : null,
     propertyKind: 'valley',
