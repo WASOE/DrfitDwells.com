@@ -26,7 +26,7 @@ const DETAIL = {
   booking: { guestName: 'Ada Guest', status: 'confirmed' },
   dateChange: {
     propertyName: 'Stone House', oldDates: { checkIn: '2027-01-15', checkOut: '2027-01-17' },
-    newDates: { checkIn: '2027-01-22', checkOut: '2027-01-24' }, paidTotalCents: 20000, newDatesPriceCents: 24000, availableNow: true
+    newDates: { checkIn: '2027-01-22', checkOut: '2027-01-24' }, bookingTotalCents: 20000, paidSoFarCents: null, newDatesPriceCents: 24000, availableNow: true
   }
 };
 
@@ -61,6 +61,10 @@ describe('OPS guest requests', () => {
     expect(screen.getByTestId('date-change-old')).toHaveTextContent('15 Jan 2027 – 17 Jan 2027');
     expect(screen.getByTestId('date-change-new')).toHaveTextContent('22 Jan 2027 – 24 Jan 2027');
     expect(screen.getByTestId('date-change-price')).toHaveTextContent('€240.00');
+    // Booking total and paid amount are separate; an unproven payment is "Unknown".
+    expect(screen.getByTestId('date-change-total')).toHaveTextContent('€200.00');
+    expect(screen.getByTestId('date-change-paid')).toHaveTextContent('Unknown');
+    expect(detail).not.toHaveTextContent(/total paid/i);
     expect(detail).toHaveTextContent('No extra charge and no refund');
     fireEvent.click(screen.getByTestId('date-change-accept'));
     await waitFor(() => expect(postMock).toHaveBeenCalledWith('/ops/reservations/credit-requests/r1/approve', {}, expect.anything()));

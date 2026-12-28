@@ -207,13 +207,14 @@ export default function OpsCreditRequests() {
             <div><dt className="text-xs text-stone-500">Reservation status</dt><dd className="text-sm text-stone-900">{selected.booking?.status || '—'}</dd></div>
             <div><dt className="text-xs text-stone-500">Old dates</dt><dd className="text-sm text-stone-900" data-testid="date-change-old">{fmtRange(selected.dateChange?.oldDates)}</dd></div>
             <div><dt className="text-xs text-stone-500">New dates</dt><dd className="text-sm font-semibold text-stone-900" data-testid="date-change-new">{fmtRange(selected.dateChange?.newDates)}</dd></div>
-            <div><dt className="text-xs text-stone-500">Booking total paid</dt><dd className="text-sm text-stone-900">{selected.dateChange?.paidTotalCents != null ? fmtEuro(selected.dateChange.paidTotalCents) : '—'}</dd></div>
+            <div><dt className="text-xs text-stone-500">Booking total</dt><dd className="text-sm text-stone-900" data-testid="date-change-total">{selected.dateChange?.bookingTotalCents != null ? fmtEuro(selected.dateChange.bookingTotalCents) : 'Unknown'}</dd></div>
+            <div><dt className="text-xs text-stone-500">Paid so far</dt><dd className="text-sm text-stone-900" data-testid="date-change-paid">{selected.dateChange?.paidSoFarCents != null ? fmtEuro(selected.dateChange.paidSoFarCents) : 'Unknown'}</dd></div>
             <div>
               <dt className="text-xs text-stone-500">Current price of new dates (information only)</dt>
               <dd className="text-sm text-stone-900" data-testid="date-change-price">{selected.dateChange?.newDatesPriceCents != null ? fmtEuro(selected.dateChange.newDatesPriceCents) : '—'}</dd>
             </div>
           </dl>
-          <p className="mt-3 text-sm text-stone-600">No extra charge and no refund: the guest keeps the price already paid.</p>
+          <p className="mt-3 text-sm text-stone-600">No extra charge and no refund: the booking total stays the same.</p>
           {selected.status === 'pending' && selected.dateChange?.availableNow === false && (
             <p className="mt-3 rounded-md bg-amber-50 p-3 text-sm text-amber-900" data-testid="date-change-unavailable">
               The new dates are no longer available. Accepting will change nothing.
