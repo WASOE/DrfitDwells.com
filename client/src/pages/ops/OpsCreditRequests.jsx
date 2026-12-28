@@ -1,15 +1,35 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import api from '../../services/api';
+import OpsPage from '../../ops/primitives/OpsPage';
+import OpsPageHeader from '../../ops/primitives/OpsPageHeader';
+import OpsButton from '../../ops/primitives/OpsButton';
+import OpsBanner from '../../ops/primitives/OpsBanner';
+import OpsLoadingState from '../../ops/primitives/OpsLoadingState';
 
 /* Guest requests (approved OPS design): one list for date changes and credit,
- * one request screen with accept / deny. Problem cases keep their recovery and
- * review information. */
+ * one request view with accept / deny. Problem cases keep their recovery and
+ * review information. Phone: list, then the request with a Back link.
+ * PC (from 1024 px): list on the left, the open request on the right.
+ * Colours come only from the OPS tokens, so light and dark both work. */
 
-const INK = '#1f2623';
-const MUTED = '#56615a';
-const LINE = '#dde2de';
-const focusRing = 'focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#81887a]';
+const WIDE_QUERY = '(min-width: 1024px)';
+const focusRing = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ops-focus';
+
+function useWideLayout() {
+  const query = () => (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(WIDE_QUERY) : null);
+  const [wide, setWide] = useState(() => Boolean(query()?.matches));
+  useEffect(() => {
+    const mq = query();
+    if (!mq) return undefined;
+    const onChange = () => setWide(mq.matches);
+    onChange();
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+  return wide;
+}
 
 function authHeaders() {
   const token = localStorage.getItem('adminToken');
@@ -53,10 +73,11 @@ function asked(at) {
 
 const STATUS_NOTE = { processing: 'processing', needs_review: 'needs review', approved: 'accepted', denied: 'denied', withdrawn: 'withdrawn', expired: 'expired' };
 const nightsLabel = (n) => (n == null ? '' : `${n} night${n === 1 ? '' : 's'}`);
+const waitingText = (n) => (n === 0 ? 'No guests are waiting for your answer' : `${n} guest${n === 1 ? ' is' : 's are'} waiting for your answer`);
 
 function Chevron({ back = false }) {
   return (
-    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke={INK} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
       <path d={back ? 'M13 4l-6 6 6 6' : 'M7 4l6 6-6 6'} />
     </svg>
   );
@@ -64,7 +85,7 @@ function Chevron({ back = false }) {
 
 function Check() {
   return (
-    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke={INK} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 10.5l4 4 8-9" /></svg>
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 10.5l4 4 8-9" /></svg>
   );
 }
 
@@ -82,53 +103,50 @@ function rowLine(item) {
 
 /* ---------- list ---------- */
 
-function RequestList({ items, kept, waiting, showAnswered, setShowAnswered, open, loading }) {
+function RequestList({ items, kept, showAnswered, setShowAnswered, open, selectedId, loading }) {
   return (
     <div className="flex flex-col" data-testid="guest-requests-list">
-      <div className="flex flex-col gap-1 px-5 pb-[18px] pt-[26px]">
-        <h1 className="m-0 text-[30px] font-bold tracking-[-0.01em]">Guest requests</h1>
-        <p className="m-0 text-[16px]" style={{ color: MUTED }}>
-          {waiting === 0 ? 'No guests are waiting for your answer' : `${waiting} guest${waiting === 1 ? ' is' : 's are'} waiting for your answer`}
-        </p>
-      </div>
-      <div className="border-t" style={{ borderColor: LINE }}>
-        {loading && <p className="m-0 px-5 py-4" style={{ color: MUTED }}>Loading…</p>}
-        {!loading && items.length === 0 && <p className="m-0 border-b px-5 py-4" style={{ color: MUTED, borderColor: LINE }}>No requests here.</p>}
-        {items.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => open(item.id)}
-            className={`flex w-full items-center justify-between gap-3.5 border-b px-5 py-[18px] text-left hover:bg-[#f6f8f6] ${focusRing}`}
-            style={{ borderColor: LINE, color: INK }}
-            data-testid="request-row"
-          >
-            <span className="flex flex-col gap-1">
-              <span className="text-[18px] font-semibold">{rowTitle(item)}</span>
-              <span className="text-[16px]">{rowLine(item)}</span>
-              <span className="text-[14px]" style={{ color: MUTED }}>
-                {[item.propertyName, asked(item.requestedAt)].filter(Boolean).join(', ')}
-                {item.status !== 'pending' && STATUS_NOTE[item.status] ? ` · ${STATUS_NOTE[item.status]}` : ''}
-                {item.blockedCode ? ` · ${item.blockedCode}` : ''}
+      <div className="border-t border-ops-border">
+        {loading && items.length === 0 && <OpsLoadingState label="Loading requests…" />}
+        {!loading && items.length === 0 && <p className="m-0 border-b border-ops-border px-4 py-4 text-ops-text-secondary">No requests here.</p>}
+        {items.map((item) => {
+          const selected = item.id === selectedId;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => open(item.id)}
+              aria-current={selected ? 'true' : undefined}
+              className={`flex w-full items-center justify-between gap-3.5 border-b border-ops-border px-4 py-4 text-left text-ops-text ${selected ? 'bg-ops-surface-subtle' : 'bg-transparent hover:bg-ops-surface-subtle'} ${focusRing}`}
+              data-testid="request-row"
+            >
+              <span className="flex min-w-0 flex-col gap-1">
+                <span className="text-[17px] font-semibold">{rowTitle(item)}</span>
+                <span className="text-[15px]">{rowLine(item)}</span>
+                <span className="text-[13px] text-ops-text-secondary">
+                  {[item.propertyName, asked(item.requestedAt)].filter(Boolean).join(', ')}
+                  {item.status !== 'pending' && STATUS_NOTE[item.status] ? ` · ${STATUS_NOTE[item.status]}` : ''}
+                  {item.blockedCode ? ` · ${item.blockedCode}` : ''}
+                </span>
               </span>
-            </span>
-            <Chevron />
-          </button>
-        ))}
+              <span className="text-ops-text-secondary"><Chevron /></span>
+            </button>
+          );
+        })}
       </div>
       {kept && kept.length > 0 && (
-        <div className="flex flex-col gap-3.5 px-5 pt-[34px]" data-testid="winter-kept-list">
-          <h2 className="m-0 text-[19px] font-semibold">Keeping their winter booking</h2>
+        <div className="flex flex-col gap-3 px-4 pt-8" data-testid="winter-kept-list">
+          <h2 className="m-0 text-[17px] font-semibold text-ops-text">Keeping their winter booking</h2>
           {kept.map((row) => (
-            <div key={row.bookingId} className="flex justify-between gap-3 text-[16px]">
+            <div key={row.bookingId} className="flex justify-between gap-3 text-[15px] text-ops-text">
               <span>{(row.guestName || 'Guest').split(' ')[0]}, {row.wholeValley ? 'the whole Valley' : row.propertyName || 'The Valley'}</span>
-              <span style={{ color: MUTED }}>{shortRange(row)}</span>
+              <span className="text-ops-text-secondary">{shortRange(row)}</span>
             </div>
           ))}
         </div>
       )}
-      <div className="px-5 pb-6 pt-8">
-        <button type="button" onClick={() => setShowAnswered(!showAnswered)} className={`inline-flex min-h-[48px] items-center text-[16px] font-medium underline underline-offset-4 ${focusRing}`} data-testid="toggle-answered">
+      <div className="px-4 pb-6 pt-6">
+        <button type="button" onClick={() => setShowAnswered(!showAnswered)} className={`inline-flex min-h-[44px] items-center text-[15px] font-medium text-ops-text underline underline-offset-4 ${focusRing}`} data-testid="toggle-answered">
           {showAnswered ? 'Show open requests' : 'Show answered requests'}
         </button>
       </div>
@@ -136,59 +154,73 @@ function RequestList({ items, kept, waiting, showAnswered, setShowAnswered, open
   );
 }
 
-/* ---------- request screens ---------- */
+/* ---------- request views ---------- */
 
-function Shell({ back, title, subtitle, children, actions, footer }) {
+function Shell({ back, heading: Heading, title, subtitle, error, children, actions, footer }) {
   return (
-    <div className="flex min-h-full flex-col">
-      <div className="flex items-center pl-2 pr-5 pt-2.5">
-        <button type="button" onClick={back} className={`flex min-h-[48px] items-center gap-1.5 pl-1.5 pr-3 text-[16px] font-medium ${focusRing}`}>
-          <Chevron back />Requests
-        </button>
+    <div className="flex flex-col text-ops-text">
+      {back && (
+        <div className="-ml-1.5 flex items-center pb-2">
+          <button type="button" onClick={back} className={`flex min-h-[44px] items-center gap-1.5 pl-1.5 pr-3 text-[15px] font-medium text-ops-text ${focusRing}`}>
+            <Chevron back />Requests
+          </button>
+        </div>
+      )}
+      <div className="flex flex-col gap-1">
+        <Heading className="m-0 text-[28px] font-bold leading-[1.15] tracking-[-0.01em] text-ops-text">{title}</Heading>
+        {subtitle && <p className="m-0 text-[16px] text-ops-text-secondary">{subtitle}</p>}
       </div>
-      <div className="flex flex-col gap-1 px-5 pt-2.5">
-        <h1 className="m-0 text-[30px] font-bold leading-[1.15] tracking-[-0.01em]">{title}</h1>
-        {subtitle && <p className="m-0 text-[16px]" style={{ color: MUTED }}>{subtitle}</p>}
-      </div>
+      {error && <OpsBanner tone="danger" body={error} className="mt-4" />}
       {children}
       {(actions || footer) && (
-        <div className="mt-auto flex flex-col gap-2.5 px-5 pb-6 pt-4">
+        <div className="mt-6 flex flex-col gap-2.5 lg:flex-row lg:items-center lg:gap-3">
           {actions}
-          {footer && <p className="m-0 text-center text-[14px]" style={{ color: MUTED }}>{footer}</p>}
+          {footer && <p className="m-0 text-center text-[14px] text-ops-text-secondary lg:ml-2 lg:text-left">{footer}</p>}
         </div>
       )}
     </div>
   );
 }
 
-const acceptBtn = `min-h-[58px] rounded-[6px] bg-[#1f2623] text-[18px] font-semibold text-white disabled:opacity-50 ${focusRing}`;
-const denyBtn = `min-h-[52px] rounded-[6px] border border-[#81887a] bg-white text-[17px] font-medium text-[#1f2623] disabled:opacity-50 ${focusRing}`;
-
 function Box({ children }) {
-  return <div className="mx-5 mt-6 flex flex-col gap-3.5 rounded-[6px] bg-[#eef1ee] p-5">{children}</div>;
+  return <div className="mt-6 grid gap-4 rounded-[var(--ops-radius-surface)] bg-ops-surface-subtle p-5 lg:grid-cols-2 lg:p-6">{children}</div>;
 }
 function Field({ label, children, big = false }) {
   return (
-    <div className="flex flex-col gap-0.5">
-      <span className="text-[15px] text-[#505a54]">{label}</span>
-      <span className={big ? 'text-[25px] font-bold tracking-[-0.01em]' : 'text-[19px]'}>{children}</span>
+    <div className="flex flex-col gap-1">
+      <span className="text-[14px] text-ops-text-secondary">{label}</span>
+      <span className={big ? 'text-[24px] font-bold tracking-[-0.01em]' : 'text-[22px]'}>{children}</span>
     </div>
   );
 }
-function Line({ label, value, testId }) {
-  return <div className="flex justify-between gap-4"><span>{label}</span><span data-testid={testId}>{value}</span></div>;
+function BoxNote({ children, tone = 'neutral', testId }) {
+  const color = tone === 'success' ? 'text-ops-success' : tone === 'warning' ? 'text-ops-warning' : 'text-ops-text';
+  return <p className={`m-0 flex items-center gap-2 text-[15px] font-medium lg:col-span-2 ${color}`} data-testid={testId}>{children}</p>;
 }
-function Note({ tone = 'stone', title, children, testId }) {
-  const cls = tone === 'amber' ? 'bg-amber-50 text-amber-900' : 'bg-[#eef1ee]';
+function Lines({ children }) {
+  return <div className="mt-6 flex flex-col border-t border-ops-border text-[16px]">{children}</div>;
+}
+function Line({ label, value, testId }) {
   return (
-    <div className={`mx-5 mt-4 rounded-[6px] p-3 text-[15px] ${cls}`} data-testid={testId}>
-      {title && <p className="m-0 text-[13px] font-medium">{title}</p>}
+    <div className="flex justify-between gap-4 border-b border-ops-border py-3">
+      <span className="text-ops-text-secondary">{label}</span>
+      <span data-testid={testId}>{value}</span>
+    </div>
+  );
+}
+function Note({ tone = 'neutral', title, children, testId }) {
+  const cls = tone === 'warning' ? 'bg-ops-warning-soft text-ops-warning' : 'bg-ops-surface-subtle text-ops-text';
+  return (
+    <div className={`mt-4 rounded-[var(--ops-radius-control)] p-3 text-[14px] ${cls}`} data-testid={testId}>
+      {title && <p className="m-0 text-[13px] font-semibold">{title}</p>}
       <div className="mt-0.5">{children}</div>
     </div>
   );
 }
 
-function DateChangeRequest({ r, back, act, busy }) {
+const actionCls = 'w-full lg:w-auto';
+
+function DateChangeRequest({ r, back, heading, act, busy, error }) {
   const d = r.dateChange || {};
   const name = d.guest?.firstName || r.booking?.guestName || 'The guest';
   const pending = r.status === 'pending';
@@ -198,12 +230,14 @@ function DateChangeRequest({ r, back, act, busy }) {
   return (
     <Shell
       back={back}
+      heading={heading}
       title={`${name} wants other dates`}
       subtitle={[d.propertyName, nightsLabel(d.nights)].filter(Boolean).join(', ')}
+      error={error}
       actions={pending ? (
         <>
-          <button type="button" className={acceptBtn} disabled={busy} onClick={() => act('approve')} data-testid="date-change-accept">Accept new dates</button>
-          <button type="button" className={denyBtn} disabled={busy} onClick={() => act('deny')} data-testid="date-change-deny">Deny</button>
+          <OpsButton className={actionCls} disabled={busy} onClick={() => act('approve')} data-testid="date-change-accept">Accept new dates</OpsButton>
+          <OpsButton variant="secondary" className={actionCls} disabled={busy} onClick={() => act('deny')} data-testid="date-change-deny">Deny</OpsButton>
         </>
       ) : null}
       footer={pending ? `${name} gets an email either way.` : null}
@@ -211,32 +245,28 @@ function DateChangeRequest({ r, back, act, busy }) {
       <Box>
         <Field label="Now"><span data-testid="date-change-old">{weekdayRange(d.oldDates)}</span></Field>
         <Field label="New" big><span data-testid="date-change-new">{weekdayRange(d.newDates)}</span></Field>
-        {pending && d.availableNow === true && (
-          <p className="m-0 flex items-center gap-2 text-[16px] font-medium"><Check />These dates are still free</p>
-        )}
+        {pending && d.availableNow === true && <BoxNote tone="success"><Check />These dates are still free</BoxNote>}
         {pending && d.availableNow === false && (
-          <p className="m-0 text-[16px] font-medium text-amber-900" data-testid="date-change-unavailable">
-            The new dates are no longer available. Accepting will change nothing.
-          </p>
+          <BoxNote tone="warning" testId="date-change-unavailable">The new dates are no longer available. Accepting will change nothing.</BoxNote>
         )}
-        {!pending && <p className="m-0 text-[16px] font-medium">{STATUS_NOTE[r.status] ? `Request ${STATUS_NOTE[r.status]}` : r.status}</p>}
+        {!pending && <BoxNote>{STATUS_NOTE[r.status] ? `Request ${STATUS_NOTE[r.status]}` : r.status}</BoxNote>}
       </Box>
-      <div className="flex flex-col gap-3.5 px-5 pt-6 text-[17px]">
+      <Lines>
         <Line label="Booking total" value={fmtEuro(total)} testId="date-change-total" />
         <Line label="Paid so far" value={fmtEuro(d.paidSoFarCents)} testId="date-change-paid" />
         <Line label="New dates cost today" value={fmtEuro(newPrice)} testId="date-change-price" />
-        {givesUp != null && (
-          <p className="m-0 border-t pt-3.5 text-[16px] leading-[1.5]" style={{ borderColor: LINE }} data-testid="date-change-gives-up">
-            If you accept, {name} still pays {euroWhole(total)}. You give up {euroWhole(givesUp)}.
-          </p>
-        )}
-      </div>
+      </Lines>
+      {givesUp != null && (
+        <p className="m-0 mt-5 text-[16px] leading-[1.5]" data-testid="date-change-gives-up">
+          If you accept, {name} still pays {euroWhole(total)}. You give up {euroWhole(givesUp)}.
+        </p>
+      )}
       {r.decisionNotification?.status && <Note title="Guest email">{r.decisionNotification.status}</Note>}
     </Shell>
   );
 }
 
-function CreditRequest({ r, back, act, busy }) {
+function CreditRequest({ r, back, heading, act, busy, error }) {
   const name = r.booking?.guestFirstName || r.booking?.guestName || 'The guest';
   const leaseActive = r.status === 'processing' && r.processing?.leaseExpiresAt && new Date(r.processing.leaseExpiresAt) > new Date();
   const open = ['pending', 'processing', 'needs_review'].includes(r.status);
@@ -244,15 +274,17 @@ function CreditRequest({ r, back, act, busy }) {
   return (
     <Shell
       back={back}
+      heading={heading}
       title={`${name} wants credit`}
       subtitle={[r.booking?.propertyName, nightsLabel(r.booking?.nights)].filter(Boolean).join(', ')}
+      error={error}
       actions={open ? (
         <>
+          <OpsButton className={actionCls} disabled={busy} onClick={() => act('approve')} data-testid="credit-approve">Approve credit</OpsButton>
+          <OpsButton variant="secondary" className={actionCls} disabled={busy || r.status !== 'pending'} onClick={() => act('deny')} data-testid="credit-deny">Deny</OpsButton>
           {r.status === 'processing' && (
-            <button type="button" className={denyBtn} disabled={busy || leaseActive} onClick={() => act('recover')} data-testid="credit-recover">Recover expired lease</button>
+            <OpsButton variant="secondary" className={actionCls} disabled={busy || leaseActive} onClick={() => act('recover')} data-testid="credit-recover">Recover expired lease</OpsButton>
           )}
-          <button type="button" className={acceptBtn} disabled={busy} onClick={() => act('approve')} data-testid="credit-approve">Approve credit</button>
-          <button type="button" className={denyBtn} disabled={busy || r.status !== 'pending'} onClick={() => act('deny')} data-testid="credit-deny">Deny</button>
         </>
       ) : null}
       footer={open ? `${name} gets an email either way.` : null}
@@ -260,22 +292,22 @@ function CreditRequest({ r, back, act, busy }) {
       <Box>
         <Field label="Stay">{weekdayRange(r.booking?.stay)}</Field>
         <Field label="Credit" big><span data-testid="credit-amount">{fmtEuro(amount)}</span></Field>
-        <p className="m-0 flex items-center gap-2 text-[16px] font-medium">
+        <BoxNote tone={r.eligibility?.eligible ? 'success' : 'warning'}>
           {r.eligibility?.eligible ? <><Check />Still eligible</> : 'Not eligible now'}
           {r.origin === 'winter_choice' ? ' · winter choice' : ''}
-        </p>
+        </BoxNote>
       </Box>
-      <div className="flex flex-col gap-3.5 px-5 pt-6 text-[17px]">
+      <Lines>
         <Line label="New credit" value={fmtEuro(r.recoverable?.newCreditCents)} />
         <Line label="Restored credit" value={fmtEuro(r.recoverable?.restorationCents)} />
         <Line label="Reservation status" value={r.booking?.status || '—'} />
-      </div>
+      </Lines>
       {r.approvedAmounts && (
         <Note title="Persisted approval decision" testId="credit-approved-amounts">
           New credit {fmtEuro(r.approvedAmounts.newCreditCents)} · restored {fmtEuro(r.approvedAmounts.restorationCents)} · total {fmtEuro(r.approvedAmounts.totalRecoverableCents)}
         </Note>
       )}
-      {r.execution?.blockedCode && <Note tone="amber" title="Parked for review" testId="credit-blocked-reason">{r.execution.blockedCode}</Note>}
+      {r.execution?.blockedCode && <Note tone="warning" title="Parked for review" testId="credit-blocked-reason">{r.execution.blockedCode}</Note>}
       {r.status === 'processing' && (
         <Note title="Processing lease" testId="credit-lease-info">
           owner {r.processing?.owner || '—'} · fence {r.processing?.fence ?? '—'} · expires {r.processing?.leaseExpiresAt ? String(r.processing.leaseExpiresAt).slice(0, 19).replace('T', ' ') : '—'}
@@ -306,20 +338,26 @@ const ERRORS = {
 };
 
 export default function OpsCreditRequests() {
+  const wide = useWideLayout();
   const [items, setItems] = useState([]);
   const [waiting, setWaiting] = useState(0);
   const [showAnswered, setShowAnswered] = useState(false);
-  const [selected, setSelected] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState(null);
   const [kept, setKept] = useState(null);
+  // The request the user picked, and the loaded data for exactly that request.
+  const [selectedId, setSelectedId] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [detailError, setDetailError] = useState(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const wantedId = useRef(null);
+  const autoOpened = useRef(false);
   const [searchParams] = useSearchParams();
   const deepLinkId = searchParams.get('requestId');
 
   const loadList = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    setListLoading(true);
+    setListError(null);
     try {
       const res = await api.get('/ops/reservations/credit-requests', {
         params: { status: showAnswered ? 'all' : 'actionable' },
@@ -328,14 +366,14 @@ export default function OpsCreditRequests() {
       const data = res.data?.data || {};
       setItems(data.items || []);
       setWaiting(data.pendingCount || 0);
+      return data.items || [];
     } catch (err) {
-      setError(err?.response?.status === 404 ? 'Guest requests are not enabled.' : 'Could not load guest requests.');
+      setListError(err?.response?.status === 404 ? 'Guest requests are not enabled.' : 'Could not load guest requests.');
+      return null;
     } finally {
-      setLoading(false);
+      setListLoading(false);
     }
   }, [showAnswered]);
-
-  useEffect(() => { loadList(); }, [loadList]);
 
   useEffect(() => {
     api.get('/ops/reservations/winter-acknowledgements', { headers: authHeaders() })
@@ -344,55 +382,117 @@ export default function OpsCreditRequests() {
   }, []);
 
   const openDetail = useCallback(async (id) => {
-    setBusy(true);
-    setError(null);
+    wantedId.current = id;
+    setSelectedId(id);
+    setDetail(null);
+    setDetailError(null);
     try {
       const res = await api.get(`/ops/reservations/credit-requests/${id}`, { headers: authHeaders() });
-      setSelected(res.data?.data || null);
-      window.scrollTo?.(0, 0);
+      // A slower answer for a request that is no longer selected is ignored.
+      if (wantedId.current !== id) return;
+      setDetail(res.data?.data || null);
+      if (!wide) window.scrollTo?.(0, 0);
     } catch {
-      setError('Could not load request.');
-    } finally {
-      setBusy(false);
+      if (wantedId.current === id) setDetailError('Could not load request.');
     }
+  }, [wide]);
+
+  const closeDetail = useCallback(() => {
+    wantedId.current = null;
+    setSelectedId(null);
+    setDetail(null);
+    setDetailError(null);
   }, []);
+
+  // List load; on PC the first load opens the alert-link request or the first waiting one.
+  useEffect(() => {
+    let active = true;
+    loadList().then((list) => {
+      if (!active || autoOpened.current || !list) return;
+      autoOpened.current = true;
+      if (deepLinkId) return;
+      if (wide) {
+        const first = list.find((item) => item.status === 'pending');
+        if (first) openDetail(first.id);
+      }
+    });
+    return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadList]);
 
   // OPS alert links open the request directly.
   useEffect(() => { if (deepLinkId) openDetail(deepLinkId); }, [deepLinkId, openDetail]);
 
   const act = async (action) => {
-    if (!selected || busy) return;
-    setBusy(true);
-    setError(null);
+    const id = detail?.id;
+    if (!id || actionBusy || id !== wantedId.current) return;
+    setActionBusy(true);
+    setDetailError(null);
     try {
-      await api.post(`/ops/reservations/credit-requests/${selected.id}/${action}`, {}, { headers: authHeaders() });
-      setSelected(null);
+      await api.post(`/ops/reservations/credit-requests/${id}/${action}`, {}, { headers: authHeaders() });
+      // Never open the next request by itself: the next click must be a deliberate choice.
+      closeDetail();
       await loadList();
     } catch (err) {
-      setError(ERRORS[err?.response?.data?.code] || 'Action failed.');
+      if (wantedId.current === id) setDetailError(ERRORS[err?.response?.data?.code] || 'Action failed.');
     } finally {
-      setBusy(false);
+      setActionBusy(false);
     }
   };
 
+  const renderDetail = (heading, back) => {
+    if (!selectedId) return null;
+    if (!detail) {
+      return detailError
+        ? <OpsBanner tone="danger" body={detailError} />
+        : <OpsLoadingState label="Loading request…" />;
+    }
+    const props = { r: detail, back, heading, act, busy: actionBusy, error: detailError };
+    return detail.requestType === 'date_change'
+      ? <div data-testid="date-change-detail"><DateChangeRequest {...props} /></div>
+      : <div data-testid="credit-request-detail"><CreditRequest {...props} /></div>;
+  };
+
+  const list = (
+    <RequestList
+      items={items}
+      kept={kept}
+      showAnswered={showAnswered}
+      setShowAnswered={setShowAnswered}
+      open={openDetail}
+      selectedId={selectedId}
+      loading={listLoading}
+    />
+  );
+
+  if (wide) {
+    return (
+      <OpsPage width="wide">
+        <OpsPageHeader title="Guest requests" description={waitingText(waiting)} />
+        {listError && <OpsBanner tone="danger" body={listError} className="mt-4" />}
+        <div className="mt-6 grid grid-cols-[minmax(320px,400px)_minmax(0,1fr)]">
+          <div className="border-r border-ops-border pr-8">{list}</div>
+          <section aria-label="Selected request" className="min-w-0 pl-12" data-testid="request-pane">
+            {selectedId ? renderDetail('h2', null) : (
+              <p className="m-0 pt-2 text-[15px] text-ops-text-secondary" data-testid="request-pane-empty">
+                {items.length ? 'Choose a request on the left.' : ''}
+              </p>
+            )}
+          </section>
+        </div>
+      </OpsPage>
+    );
+  }
+
   return (
-    <main className="mx-auto flex w-full max-w-[640px] flex-col bg-white" style={{ color: INK, fontFamily: 'Inter, system-ui, sans-serif' }}>
-      {error && <p className="m-0 mx-5 mt-4 rounded-[6px] bg-red-50 p-3 text-[15px] text-red-800" role="alert">{error}</p>}
-      {selected ? (
-        selected.requestType === 'date_change'
-          ? <div data-testid="date-change-detail"><DateChangeRequest r={selected} back={() => setSelected(null)} act={act} busy={busy} /></div>
-          : <div data-testid="credit-request-detail"><CreditRequest r={selected} back={() => setSelected(null)} act={act} busy={busy} /></div>
-      ) : (
-        <RequestList
-          items={items}
-          kept={kept}
-          waiting={waiting}
-          showAnswered={showAnswered}
-          setShowAnswered={setShowAnswered}
-          open={openDetail}
-          loading={loading}
-        />
+    <OpsPage width="wide">
+      {selectedId ? renderDetail('h1', closeDetail) : (
+        <>
+          <OpsPageHeader title="Guest requests" description={waitingText(waiting)} />
+          {listError && <OpsBanner tone="danger" body={listError} className="mt-4" />}
+          <div className="-mx-4 mt-4">{list}</div>
+        </>
       )}
-    </main>
+    </OpsPage>
   );
 }

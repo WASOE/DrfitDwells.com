@@ -465,7 +465,7 @@
     "datesHeading": "When would you like to arrive?",
     "datesSub": "{{place}}, {{count}} night. You pay nothing extra.",
     "datesSub_plural": "{{place}}, {{count}} nights. You pay nothing extra.",
-    "calendarHint": "Bold days are free. Tap the day you want to arrive.",
+    "calendarHint": "Bold days are free. Choose the day you want to arrive.",
     "datesNote": "We confirm by email. Until then you keep your current dates.",
     "dayFree": "free",
     "dayTaken": "not available",
