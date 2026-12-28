@@ -159,14 +159,14 @@
     }
   },
   "choices": {
-    "version": 1,
+    "version": 2,
     "en": {
       "emailButton": "Confirm or change my booking",
-      "keepStatement": "I understand the winter conditions and keep my booking"
+      "keepStatement": "By tapping this you confirm that you understand the winter conditions and keep your booking."
     },
     "bg": {
       "emailButton": "Потвърдете или променете резервацията",
-      "keepStatement": "Разбирам зимните условия и запазвам резервацията си"
+      "keepStatement": "С натискането потвърждавате, че разбирате зимните условия и запазвате резервацията си."
     }
   }
 }

@@ -51,6 +51,8 @@ export default function SiteLayout() {
   const location = useLocation();
   const { t } = useTranslation('nav');
   const { bottomOffset } = useFloatingSafeArea();
+  const [siteChrome, setSiteChrome] = useState(null);
+  useEffect(() => setSiteChrome(null), [location.pathname]);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--floating-bottom-offset', `${bottomOffset}px`);
@@ -75,32 +77,43 @@ export default function SiteLayout() {
   const isHeroPage = HERO_PATHS.includes(basePath);
   const isGiftVoucherPage = basePath === '/gift-vouchers';
   const isAppPage = basePath === '/build';
+  /**
+   * Secure booking page (/reservation-credit-request/<token>): the winter
+   * booking choices are a standalone guest screen without site chrome. The page
+   * restores full chrome itself for the older credit-only view.
+   */
+  const isBookingChoiceRoute =
+    /^\/reservation-credit-request\/[^/]+$/.test(basePath) && basePath !== '/reservation-credit-request/lookup';
+  const bare = isBookingChoiceRoute && siteChrome !== 'full';
 
   return (
-    <div className={`relative overflow-x-hidden${isEditorialLanding ? ' ai-search-layout' : ''}`}>
+    // Bare mode keeps position: sticky working for the booking page's bottom actions.
+    <div className={`relative${bare ? '' : ' overflow-x-hidden'}${isEditorialLanding ? ' ai-search-layout' : ''}`}>
       <a
         href="#main"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:bg-white focus:px-4 focus:py-2 focus:rounded focus:shadow-lg focus:text-sm focus:font-medium"
       >
         {t('skipToContent')}
       </a>
-      <div
+      {bare ? null : <div
         className="pointer-events-none fixed inset-0 z-0 opacity-5 mix-blend-soft-light"
         style={{
           backgroundImage:
             "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E\")"
         }}
-      />
+      />}
       <div className="relative z-10">
-        {isPaidTrafficLanding ? <PaidTrafficHeader /> : <Header />}
+        {bare ? null : isPaidTrafficLanding ? <PaidTrafficHeader /> : <Header />}
         <main
           id="main"
-          style={isHeroPage || isGiftVoucherPage ? undefined : { paddingTop: 'var(--header-offset)' }}
-          className={isHeroPage || isGiftVoucherPage ? '' : 'min-h-0'}
+          style={isHeroPage || isGiftVoucherPage || bare ? undefined : { paddingTop: 'var(--header-offset)' }}
+          className={isHeroPage || isGiftVoucherPage || bare ? '' : 'min-h-0'}
         >
-          <Outlet />
+          <Outlet context={{ setSiteChrome }} />
         </main>
-        {!isHome && !isGuidePage && (
+        {bare ? (
+          <ConsentBanner compact />
+        ) : !isHome && !isGuidePage && (
           isAppPage ? (
             <div className="lg:hidden">
               {isPaidTrafficLanding ? <PaidTrafficFooter /> : <Footer />}
@@ -109,7 +122,7 @@ export default function SiteLayout() {
             isPaidTrafficLanding ? <PaidTrafficFooter /> : <Footer />
           )
         )}
-        {deferIdleChrome ? (
+        {bare ? null : deferIdleChrome ? (
           <>
             <BookingModalLazy />
             <ConsentBanner />

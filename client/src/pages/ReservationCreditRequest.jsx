@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useOutletContext, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import api from '../services/api';
 import { useSiteLanguage } from '../hooks/useSiteLanguage';
-import WinterBookingChoices from './WinterBookingChoices';
+import WinterBookingChoices, { WinterStatusScreen } from './WinterBookingChoices';
 
 const TERMINAL_COPY = {
   pending: 'requested',
@@ -24,6 +24,13 @@ export default function ReservationCreditRequest() {
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  // Site chrome: hidden for the winter screens (loading, invalid, choices);
+  // restored for the older credit-only view.
+  const setSiteChrome = useOutletContext()?.setSiteChrome;
+  const legacyView = state === 'ready' && !data?.winter;
+  useEffect(() => {
+    if (setSiteChrome) setSiteChrome(legacyView ? 'full' : null);
+  }, [legacyView, setSiteChrome]);
 
   const load = useCallback(async () => {
     try {
@@ -97,14 +104,10 @@ export default function ReservationCreditRequest() {
     : null;
 
   if (state === 'loading') {
-    return <main className="mx-auto w-full max-w-2xl px-4 py-12">{t('creditRequest.loading', { defaultValue: '…' })}</main>;
+    return <WinterStatusScreen language={language} t={t} busy title={t('creditRequest.loading', { defaultValue: '…' })} />;
   }
   if (state === 'disabled' || state === 'invalid' || state === 'expired') {
-    return (
-      <main className="mx-auto w-full max-w-2xl px-4 py-12 md:py-24">
-        <p className="text-stone-700">{t(`creditRequest.${state === 'expired' ? 'invalid' : state}`)}</p>
-      </main>
-    );
+    return <WinterStatusScreen language={language} t={t} title={t(`creditRequest.${state === 'expired' ? 'invalid' : state}`)} />;
   }
 
   if (data?.winter) {

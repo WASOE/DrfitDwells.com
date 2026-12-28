@@ -265,16 +265,33 @@ router.get('/credit-requests', async (req, res) => {
       ReservationCreditRequest.countDocuments({ ...typeFilter, status: 'processing' }),
       ReservationCreditRequest.countDocuments({ ...typeFilter, status: 'needs_review' })
     ]);
-    const bookings = await Booking.find({ _id: { $in: items.map((r) => r.bookingId) } })
-      .select('guestInfo checkIn checkOut').lean();
+    const bookings = await Booking.find({ _id: { $in: items.map((r) => r.bookingId) } }).lean();
     const byId = new Map(bookings.map((b) => [String(b._id), b]));
+    const { computeConvertibleValueBreakdown } = require('../../../services/creditRequests/convertibleValueService');
+    const mapped = await Promise.all(items.map(async (r) => {
+      const booking = byId.get(String(r.bookingId)) || null;
+      const item = mapCreditRequestListItem(r, booking);
+      const stay = await winterChoices.describeStayForOps(booking);
+      item.guestFirstName = booking?.guestInfo?.firstName || null;
+      item.propertyName = stay.propertyName;
+      item.nights = stay.nights;
+      if (item.requestType === 'credit') {
+        // Amount the guest would receive: the persisted decision, else today's breakdown.
+        if (item.approvedAmounts) item.creditCents = item.approvedAmounts.totalRecoverableCents;
+        else if (booking) {
+          const b = await computeConvertibleValueBreakdown({ booking }).catch(() => null);
+          item.creditCents = b?.ok ? b.totalRecoverableCents : null;
+        } else item.creditCents = null;
+      }
+      return item;
+    }));
     return res.json({
       success: true,
       data: {
         pendingCount,
         processingCount,
         needsReviewCount,
-        items: items.map((r) => mapCreditRequestListItem(r, byId.get(String(r.bookingId))))
+        items: mapped
       }
     });
   } catch (error) {
@@ -840,9 +857,8 @@ router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
     if (!(await requireCreditApprovalActivation(res))) return;
     const request = await ReservationCreditRequest.findById(req.params.id).lean();
     if (!request) return res.status(404).json({ success: false, message: 'Credit request not found' });
-    const booking = await Booking.findById(request.bookingId)
-      .select('checkIn checkOut status guestInfo totalPrice stripePaidAmountCents cabinId cabinTypeId')
-      .lean();
+    const booking = await Booking.findById(request.bookingId).lean();
+    const stayForOps = await winterChoices.describeStayForOps(booking);
     const reval = booking ? await revalidateForApproval({ requestId: request._id }) : { ok: false };
     const financial = reval?.eligibility?.financial || null;
     const execution = request.execution && typeof request.execution === 'object' ? request.execution : null;
@@ -864,7 +880,12 @@ router.get('/credit-requests/:id', validateId('id'), async (req, res) => {
               checkOut: booking.checkOut,
               status: booking.status,
               guestName: `${booking.guestInfo?.firstName || ''} ${booking.guestInfo?.lastName || ''}`.trim(),
-              guestEmail: booking.guestInfo?.email || null
+              guestFirstName: booking.guestInfo?.firstName || null,
+              guestEmail: booking.guestInfo?.email || null,
+              propertyName: stayForOps.propertyName,
+              nights: stayForOps.nights,
+              // Sofia calendar days for display.
+              stay: { checkIn: sofiaDayOrNull(booking.checkIn), checkOut: sofiaDayOrNull(booking.checkOut) }
             }
           : null,
         eligibility: reval?.eligibility

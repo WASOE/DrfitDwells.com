@@ -640,3 +640,32 @@ test('kept list shows only pending or confirmed bookings; cancelled ones disappe
   const ids = (await request(app).get('/api/ops/reservations/winter-acknowledgements')).body.data.items.map((r) => r.bookingId);
   assert.deepEqual(ids.sort(), [String(a._id), String(b._id)].sort());
 });
+
+// ---------------------------------------------------------------- design round
+
+test('page data for the approved design: first name, email, stay type; OPS list names, stay, nights and credit amount', async () => {
+  const stone = await makeBooking(await valleyCabin());
+  const token = await tokenFor(stone);
+  const page = (await request(app).get(`/api/public/reservation-credit-request/${token}`)).body.data.winter;
+  assert.deepEqual(page.guest, { firstName: 'Ada', email: 'ada@example.test' });
+  assert.equal(page.stay.family, 'stone_house');
+  assert.equal(page.textVersion, 2);
+
+  await winterChoices.requestDateChange({ booking: stone, checkIn: addDays(formatSofiaDateOnly(stone.checkIn), 5) });
+  const luxBooking = await makeBooking(await valleyCabin('lux-cabin'), {
+    checkIn: addDays(winterDay(), 14), nights: 3, guestInfo: { firstName: 'Boris', email: 'boris@example.test' }
+  });
+  assert.equal((await createRequest({ booking: luxBooking, origin: 'winter_choice' })).ok, true);
+  const items = (await request(app).get('/api/ops/reservations/credit-requests')).body.data.items;
+  const dateItem = items.find((i) => i.requestType === 'date_change');
+  const creditItem = items.find((i) => i.requestType === 'credit');
+  assert.equal(dateItem.guestFirstName, 'Ada');
+  assert.equal(dateItem.propertyName, 'Stone House');
+  assert.equal(dateItem.nights, 2);
+  assert.equal(creditItem.guestFirstName, 'Boris');
+  assert.equal(creditItem.nights, 3);
+  assert.equal(creditItem.creditCents, 20000);
+  const detail = (await request(app).get(`/api/ops/reservations/credit-requests/${creditItem.id}`)).body.data;
+  assert.equal(detail.booking.guestFirstName, 'Boris');
+  assert.deepEqual(detail.booking.stay, { checkIn: formatSofiaDateOnly(luxBooking.checkIn), checkOut: formatSofiaDateOnly(luxBooking.checkOut) });
+});
