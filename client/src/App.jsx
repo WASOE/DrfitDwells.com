@@ -26,6 +26,7 @@ const ValleyGuide = lazy(() => import('./pages/ValleyGuide'))
 const ValleyPublicGuide = lazy(() => import('./pages/guides/ValleyPublicGuide'))
 const TheCabinPublicGuide = lazy(() => import('./pages/guides/TheCabinPublicGuide'))
 const ValleyStayPublicGuide = lazy(() => import('./pages/guides/ValleyStayPublicGuide'))
+const ValleyWinterGuide = lazy(() => import('./pages/guides/ValleyWinterGuide'))
 const TheCabin = lazy(() => import('./pages/TheCabin'))
 const CabinFaqPage = lazy(() => import('./pages/CabinFaqPage'))
 const TheValleyPage = lazy(() => import('./pages/the-valley/TheValleyPage'))
@@ -199,6 +200,9 @@ function App() {
               <Route path="/guides/the-valley" element={<ValleyPublicGuide />} />
               <Route path="/guides/the-valley/:staySlug" element={<ValleyStayPublicGuide />} />
               <Route path="/guides/the-cabin" element={<TheCabinPublicGuide />} />
+              {/* Booked Valley guests only: noindex, not in the sitemap, linked from post-booking emails and guides. */}
+              <Route path="/guides/valley-winter" element={<ValleyWinterGuide />} />
+              <Route path="/bg/guides/valley-winter" element={<ValleyWinterGuide />} />
               <Route path="/guides/cabin/:slug" element={<Navigate to="/guides/the-valley" replace />} />
 
               {/* SEO landing pages */}

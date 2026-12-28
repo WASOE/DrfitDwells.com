@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { publicGuideAPI } from '../../services/api';
 import PublicArrivalGuideTemplate from './PublicArrivalGuideTemplate';
+import winterPreparation from '@shared/valley/winterPreparation.json';
 
 const defaultReality = [
   'Expect variable mobile signal close to remote properties.',
@@ -92,5 +93,5 @@ export default function ValleyStayPublicGuide() {
     );
   }
 
-  return <PublicArrivalGuideTemplate {...guideData} />;
+  return <PublicArrivalGuideTemplate {...guideData} winterPreparation={winterPreparation} />;
 }

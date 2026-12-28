@@ -1,8 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
+import { useLocation, useParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Battery, Droplet, Flame, Wifi, ChevronDown } from 'lucide-react';
 import { bookingAPI } from '../services/api';
+import winterPreparation from '@shared/valley/winterPreparation.json';
+import { getLanguageFromPath } from '../utils/localizedRoutes';
 import {
   CHERESHOVO_PARKING,
   FINAL_APPROACH,
@@ -103,13 +105,13 @@ const SYSTEMS = [
   {
     key: 'water',
     name: 'Water (mountain source)',
-    copy: 'Use normally but no oils/chemicals/glitter. All grey water returns directly to the valley soil.'
+    copy: 'Use water responsibly: no oils, chemicals or glitter. In the coldest months the water is switched off to protect the pipes; see the winter guide.'
   },
   {
     key: 'heat',
     name: 'Heating & hot water',
     copy:
-      'Wood stove/fireplace warms the cabin; gas/hybrid handles hot water. Learn vents/fuel placement and the hot-water switch when you arrive. Never leave the stove unattended.'
+      'A wood stove or fireplace heats the cabin; gas or hybrid systems heat water while the water is on. In winter, warm water on the stove for the camping shower. Never leave the stove unattended.'
   }
 ];
 
@@ -214,6 +216,7 @@ const calculateSunsetCountdown = () => {
 
 const ValleyGuide = () => {
   const { bookingId } = useParams();
+  const winterLanguage = getLanguageFromPath(useLocation().pathname);
 
   const [booking, setBooking] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -635,6 +638,13 @@ const ValleyGuide = () => {
             Booking <span className="font-semibold" style={{ color: COLORS.accent }}>{booking._id.slice(-6)}</span>
           </p>
         </header>
+
+        <BentoCard title={winterPreparation.guide[winterLanguage].cardTitle}>
+          <p>{winterPreparation.guide[winterLanguage].cardText}</p>
+          <a className="underline" href={winterPreparation.guidePaths[winterLanguage]}>
+            {winterPreparation.guide[winterLanguage].cardLink}
+          </a>
+        </BentoCard>
 
         <BentoCard title="Weather right now" kicker={weather.condition}>
           <div className="flex flex-wrap items-center gap-6">

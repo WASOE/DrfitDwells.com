@@ -342,7 +342,14 @@ test('group parent email is sent once through the V2 dispatch outbox', async () 
   }
 
   assert.equal(sends.length, 1);
-  assert.match(sends[0].subject, /group arrival/i);
+  // The stay is relative to today: between December and March it carries the winter subject.
+  const { requiresValleyWinterPreparation } = require('../services/messaging/arrival/valleyWinterPreparation');
+  assert.match(
+    sends[0].subject,
+    requiresValleyWinterPreparation(locationBooking)
+      ? /^Your winter stay at The Valley: how to prepare$/
+      : /group arrival/i
+  );
   assert.equal(sends[0].to, 'group@example.com');
   assert.equal(sends[0].bookingId, null);
 

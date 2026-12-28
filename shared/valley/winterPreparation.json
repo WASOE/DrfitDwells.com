@@ -1,0 +1,161 @@
+{
+  "version": 2,
+  "advisoryWindow": {
+    "startMonthDay": "12-01",
+    "endMonthDay": "04-01"
+  },
+  "guidePath": "/guides/valley-winter",
+  "guidePaths": {
+    "en": "/guides/valley-winter",
+    "bg": "/bg/guides/valley-winter"
+  },
+  "whatsappUrl": "https://wa.me/359876342540",
+  "email": {
+    "en": {
+      "subject": "Your winter stay at The Valley: how to prepare",
+      "paragraphs": [
+        "Winter at The Valley is quiet, white and properly off-grid. A little preparation makes it a great stay.",
+        "In the cold months we switch off the water to protect the pipes, so there is no running water or regular shower. You will have composting toilets and a portable camping shower, with water you warm on the stove.",
+        "Please bring drinking water for your whole stay, warm layers, winter shoes with good grip, a headlamp and a power bank. Solar power is limited, and the last 2.5 km can be snowy or icy."
+      ],
+      "whatsappLead": "Would you prefer other dates? Message us on WhatsApp before you travel:",
+      "guideLead": "Winter guide:"
+    },
+    "bg": {
+      "subject": "Вашият зимен престой в The Valley: как да се подготвите",
+      "paragraphs": [
+        "Зимата в The Valley е тиха, бяла и истински офгрид. С малко подготовка престоят ще бъде чудесен.",
+        "През студените месеци спираме водата, за да предпазим тръбите, затова няма течаща вода и обичаен душ. Има компостни тоалетни и преносим къмпинг душ с вода, която затопляте на печката.",
+        "Моля, носете питейна вода за целия престой, топли дрехи, зимни обувки с добро сцепление, челник и външна батерия. Слънчевата енергия е ограничена, а последните 2,5 км може да са заснежени или заледени."
+      ],
+      "whatsappLead": "Предпочитате други дати? Пишете ни в WhatsApp, преди да тръгнете:",
+      "guideLead": "Зимен наръчник:"
+    }
+  },
+  "guide": {
+    "en": {
+      "seoTitle": "Winter at The Valley: how to prepare | Drift & Dwells",
+      "title": "Winter at The Valley",
+      "lead": "Winter at The Valley is quiet, white and properly off-grid: snow on the trees, a warm stove and very few people. A little preparation makes it a great stay. Here is what to expect and what to bring.",
+      "sections": [
+        {
+          "id": "water",
+          "heading": "Water",
+          "body": [
+            "In the coldest months we switch off the water to protect the pipes from freezing. While it is off, there is no running water anywhere at The Valley, including the Stone House, the A-frames and the Lux Cabin.",
+            "The exact dates depend on the weather. Please bring drinking water for your whole stay. If you are not sure what to expect for your dates, message us and we will tell you honestly."
+          ]
+        },
+        {
+          "id": "washing",
+          "heading": "Washing",
+          "body": [
+            "There is no regular shower while the water is off. You will have a portable camping shower: warm water on the stove, fill the shower and wash. It is simple, and part of the off-grid experience."
+          ]
+        },
+        {
+          "id": "toilets",
+          "heading": "Toilets",
+          "body": [
+            "Composting toilets are available throughout your stay."
+          ]
+        },
+        {
+          "id": "power",
+          "heading": "Power",
+          "body": [
+            "Electricity comes from solar panels. Winter days are short, so power is limited. Please use it sparingly and bring a power bank for your phone and headlamp."
+          ]
+        },
+        {
+          "id": "packing",
+          "heading": "What to pack",
+          "items": [
+            "Drinking water for your whole stay",
+            "Warm layers, a hat and gloves",
+            "Winter shoes with good grip",
+            "A headlamp",
+            "A power bank",
+            "Food for your stay: there are no shops or restaurants nearby"
+          ]
+        },
+        {
+          "id": "last-2-5-km",
+          "heading": "The last 2.5 km",
+          "body": [
+            "From the parking area, the last 2.5 km to The Valley can be snowy or icy. Normal cars should stay at the designated parking. Allow extra time and try to arrive in daylight.",
+            "Message us before you set off and we will help with the approach. Off-road transfers must be arranged in advance and depend on availability and conditions."
+          ]
+        }
+      ],
+      "contactLead": "Questions, or would you prefer other dates? Message us on WhatsApp before you travel.",
+      "contactCta": "Message us on WhatsApp",
+      "otherLanguageLabel": "Български",
+      "cardTitle": "Winter stay",
+      "cardText": "Staying between December and March? Read how to prepare for winter at The Valley.",
+      "cardLink": "Winter guide"
+    },
+    "bg": {
+      "seoTitle": "Зимата в The Valley: как да се подготвите | Drift & Dwells",
+      "title": "Зимата в The Valley",
+      "lead": "Зимата в The Valley е тиха, бяла и истински офгрид: сняг по дърветата, топла печка и много малко хора. С малко подготовка престоят ще бъде чудесен. Ето какво да очаквате и какво да носите.",
+      "sections": [
+        {
+          "id": "water",
+          "heading": "Вода",
+          "body": [
+            "През най-студените месеци спираме водата, за да предпазим тръбите от замръзване. Докато е спряна, в The Valley няма течаща вода, включително в каменната къща, A-frame къщичките и Lux Cabin.",
+            "Точните дати зависят от времето. Моля, носете питейна вода за целия престой. Ако не сте сигурни какво да очаквате за вашите дати, пишете ни и ще ви кажем честно."
+          ]
+        },
+        {
+          "id": "washing",
+          "heading": "Къпане",
+          "body": [
+            "Докато водата е спряна, няма обичаен душ. Ще имате преносим къмпинг душ: затопляте вода на печката, пълните душа и се къпете. Просто е и е част от офгрид преживяването."
+          ]
+        },
+        {
+          "id": "toilets",
+          "heading": "Тоалетни",
+          "body": [
+            "През целия престой има компостни тоалетни."
+          ]
+        },
+        {
+          "id": "power",
+          "heading": "Ток",
+          "body": [
+            "Електричеството идва от слънчеви панели. Зимните дни са къси, затова енергията е ограничена. Моля, използвайте я пестеливо и носете външна батерия за телефона и челника."
+          ]
+        },
+        {
+          "id": "packing",
+          "heading": "Какво да носите",
+          "items": [
+            "Питейна вода за целия престой",
+            "Топли дрехи, шапка и ръкавици",
+            "Зимни обувки с добро сцепление",
+            "Челник",
+            "Външна батерия",
+            "Храна за престоя: наблизо няма магазини и ресторанти"
+          ]
+        },
+        {
+          "id": "last-2-5-km",
+          "heading": "Последните 2,5 км",
+          "body": [
+            "От паркинга последните 2,5 км до The Valley може да са заснежени или заледени. Обикновените коли трябва да останат на обозначения паркинг. Предвидете повече време и се опитайте да пристигнете по светло.",
+            "Пишете ни, преди да тръгнете, и ще ви помогнем с достъпа. Трансфер с офроуд автомобил се уговаря предварително и зависи от наличността и условията."
+          ]
+        }
+      ],
+      "contactLead": "Имате въпроси или предпочитате други дати? Пишете ни в WhatsApp, преди да тръгнете.",
+      "contactCta": "Пишете ни в WhatsApp",
+      "otherLanguageLabel": "English",
+      "cardTitle": "Зимен престой",
+      "cardText": "Идвате между декември и март? Вижте как да се подготвите за зимата в The Valley.",
+      "cardLink": "Зимен наръчник"
+    }
+  }
+}

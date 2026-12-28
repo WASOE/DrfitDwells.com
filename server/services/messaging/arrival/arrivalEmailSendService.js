@@ -119,6 +119,7 @@ async function markDefinitiveFailure(dispatchId, composed, classified, sendResul
           reconciliation: retriable ? 'not_needed' : 'needed',
           propertyKind: composed.propertyKind,
           propertyName: composed.propertyName,
+          winterPreparationVersion: composed.winterPreparationVersion || null,
           arrivalEmailV2: true,
           classification: classified.classification
         }
@@ -171,6 +172,7 @@ async function markUncertainFailure(dispatchId, composed, errorPayload) {
           reconciliation: 'needed',
           propertyKind: composed?.propertyKind || null,
           propertyName: composed?.propertyName || null,
+          winterPreparationVersion: composed?.winterPreparationVersion || null,
           arrivalEmailV2: true
         }
       }
@@ -391,6 +393,7 @@ async function sendArrivalEmailV2({
         retriable: true,
         propertyKind: composed.propertyKind,
         propertyName: composed.propertyName,
+        winterPreparationVersion: composed.winterPreparationVersion || null,
         arrivalEmailV2: true,
         arrivalEmailKind: purpose,
         kind,
@@ -631,6 +634,7 @@ async function sendGroupArrivalEmailV2({
         retriable: true,
         propertyKind: composed.propertyKind,
         propertyName: composed.propertyName,
+        winterPreparationVersion: composed.winterPreparationVersion || null,
         arrivalEmailV2: true,
         groupArrival: true,
         locationBookingId: String(locationBooking._id),
@@ -767,6 +771,7 @@ async function finishGroupSend({
             retriable: false,
             propertyKind: body.propertyKind,
             propertyName: body.propertyName,
+            winterPreparationVersion: body.winterPreparationVersion || null,
             arrivalEmailV2: true,
             groupArrival: true,
             locationBookingId: String(locationBooking._id),
@@ -918,6 +923,7 @@ async function claimDispatchForSmtp({ dispatchId, idempotencyKey, body, recipien
         'details.sendingAt': new Date(),
         'details.propertyKind': body.propertyKind,
         'details.propertyName': body.propertyName,
+        'details.winterPreparationVersion': body.winterPreparationVersion || null,
         'details.arrivalEmailV2': true,
         'details.retriable': true,
         'details.smtpClaimedByDispatchId': String(dispatchId)
@@ -1113,6 +1119,7 @@ async function finishSendWithDispatch({
             retriable: false,
             propertyKind: body.propertyKind,
             propertyName: body.propertyName,
+            winterPreparationVersion: body.winterPreparationVersion || null,
             arrivalEmailV2: true,
             arrivalEmailKind: purpose,
             classification: classified.classification
