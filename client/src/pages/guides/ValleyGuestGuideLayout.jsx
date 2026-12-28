@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Phone, Navigation, Printer, MessageCircle, Copy, FileText } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Phone, Navigation, Printer, MessageCircle, Copy, FileText, Snowflake } from 'lucide-react';
 import Seo from '../../components/Seo';
 import {
   SUPPORT_WHATSAPP_LINK,
@@ -11,6 +12,7 @@ import {
   HOW_TO_ARRIVE_PDF_PATH,
   GUEST_GUIDE_PDF_PATH
 } from '@shared/valley/accessFacts';
+import winterPreparation from '@shared/valley/winterPreparation.json';
 import './PublicArrivalGuide.css';
 import './ValleyGuestGuide.css';
 import '../the-valley/the-valley.css';
@@ -94,6 +96,11 @@ export default function ValleyGuestGuideLayout({
             your stay.
           </p>
         </header>
+
+        <Link className="valley-guest-guide__winter-link" to={winterPreparation.guidePaths.en}>
+          <Snowflake size={16} strokeWidth={1.75} aria-hidden />
+          Coming in winter? See how to prepare
+        </Link>
 
         <div className="public-guide-sticky-actions valley-guest-guide__actions">
           <div className="valley-guest-guide__action-stack">
