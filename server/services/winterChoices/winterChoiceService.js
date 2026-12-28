@@ -125,10 +125,16 @@ async function getWinterChoiceState(booking, { creditEligible = false, now = new
   return {
     stay: {
       propertyName: stay?.ok ? stay.propertyName : null,
+      // a_frame | stone_house | lux_cabin | valley_generic (chooses the page photo)
+      family: ctx.wholeValley ? 'whole_valley' : (stay?.ok ? stay.valleyStayFamily || null : null),
       checkIn: sofiaDay(booking.checkIn),
       checkOut: sofiaDay(booking.checkOut),
       nights: stayNights(booking),
       wholeValley: ctx.wholeValley
+    },
+    guest: {
+      firstName: booking.guestInfo?.firstName || null,
+      email: booking.guestInfo?.email || null
     },
     acknowledgement: booking.winterAcknowledgement?.acknowledgedAt
       ? { acknowledgedAt: booking.winterAcknowledgement.acknowledgedAt, locale: booking.winterAcknowledgement.locale }
@@ -480,13 +486,27 @@ async function getDateChangeDetail(request) {
     availableNow,
     guest: {
       name: `${booking.guestInfo?.firstName || ''} ${booking.guestInfo?.lastName || ''}`.trim(),
+      firstName: booking.guestInfo?.firstName || null,
       email: booking.guestInfo?.email || null
     },
+    nights: stayNights(booking),
     bookingStatus: booking.status
   };
 }
 
+/** OPS list/detail context for any request: stay name and nights. */
+async function describeStayForOps(booking) {
+  if (!booking) return { propertyName: null, nights: null };
+  const stay = await resolveArrivalStayContext(booking);
+  return {
+    propertyName: booking.locationBookingId ? 'The whole Valley' : (stay?.ok ? stay.propertyName : null),
+    nights: booking.checkIn && booking.checkOut ? stayNights(booking) : null
+  };
+}
+
 module.exports = {
+  describeStayForOps,
+  provenPaidSoFarCents,
   OPEN_INSTALLMENT_STATUSES,
   WHATSAPP_URL,
   loadChoiceContext,
