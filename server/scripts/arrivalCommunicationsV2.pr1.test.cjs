@@ -294,6 +294,179 @@ test('Valley / Cabin / unit facilities compose with standard 11:00 checkout', as
   assert.match(aframe.text, /shared Stone House/i);
 });
 
+
+test('winter preparation window: Valley stays with a Sofia night from 1 December to 31 March', () => {
+  const { requiresValleyWinterPreparation } = require('../services/messaging/arrival/valleyWinterPreparation');
+  const stay = (start, end) => ({ checkIn: new Date(start), checkOut: new Date(end) });
+  // 22:00 UTC on Nov 30 is Dec 1 in Sofia; checkout day is exclusive.
+  assert.equal(requiresValleyWinterPreparation(stay('2026-11-29T22:00:00Z', '2026-11-30T22:00:00Z')), false);
+  assert.equal(requiresValleyWinterPreparation(stay('2026-11-29T22:00:00Z', '2026-12-01T22:00:00Z')), true);
+  assert.equal(requiresValleyWinterPreparation(stay('2027-03-30T21:00:00Z', '2027-03-31T21:00:00Z')), true);
+  assert.equal(requiresValleyWinterPreparation(stay('2027-03-31T21:00:00Z', '2027-04-02T21:00:00Z')), false);
+  assert.equal(requiresValleyWinterPreparation(stay('2027-12-05T00:00:00Z', '2027-12-07T00:00:00Z')), true);
+  assert.equal(requiresValleyWinterPreparation({}), false);
+});
+
+const WINTER = { checkIn: new Date('2027-01-15T00:00:00Z'), checkOut: new Date('2027-01-17T00:00:00Z') };
+const SUMMER = { checkIn: new Date('2027-07-15T00:00:00Z'), checkOut: new Date('2027-07-17T00:00:00Z') };
+const WINTER_EN = [
+  'Winter at The Valley is quiet, white and properly off-grid. A little preparation makes it a great stay.',
+  'In the cold months we switch off the water to protect the pipes, so there is no running water or regular shower. You will have composting toilets and a portable camping shower, with water you warm on the stove.',
+  'Please bring drinking water for your whole stay, warm layers, winter shoes with good grip, a headlamp and a power bank. Solar power is limited, and the last 2.5 km can be snowy or icy.',
+  'Would you prefer other dates? Message us on WhatsApp before you travel: https://wa.me/359876342540'
+];
+const WINTER_BG = [
+  'Зимата в The Valley е тиха, бяла и истински офгрид. С малко подготовка престоят ще бъде чудесен.',
+  'През студените месеци спираме водата, за да предпазим тръбите, затова няма течаща вода и обичаен душ. Има компостни тоалетни и преносим къмпинг душ с вода, която затопляте на печката.',
+  'Моля, носете питейна вода за целия престой, топли дрехи, зимни обувки с добро сцепление, челник и външна батерия. Слънчевата енергия е ограничена, а последните 2,5 км може да са заснежени или заледени.',
+  'Предпочитате други дати? Пишете ни в WhatsApp, преди да тръгнете: https://wa.me/359876342540'
+];
+
+function assertWinterBlockBeforeRoute(text, lines) {
+  const checkout = text.indexOf('Checkout by');
+  const route = text.indexOf('\n\nROUTE\n\n');
+  assert.ok(checkout >= 0 && route > checkout, 'checkout line then route');
+  const block = text.slice(text.indexOf('\n\n', checkout) + 2, route);
+  assert.equal(block.split('\n\n').slice(0, lines.length).join('\n\n'), lines.join('\n\n'));
+}
+
+test('winter Valley T-3: approved EN text before route, no hot shower promise, one language', async () => {
+  const { composeArrivalGuestEmail } = require('../services/messaging/arrival/arrivalEmailComposer');
+  const cabinTypeId = await insertAFrameType();
+  const unitId = await insertUnit({ cabinTypeId, displayName: 'A-Frame 2', unitNumber: '2' });
+  for (const legalAcceptance of [undefined, { locale: 'en' }, { locale: 'en-GB' }, { locale: '' }]) {
+    const booking = await insertBooking({ cabinTypeId, unitId, overrides: { ...WINTER, legalAcceptance } });
+    const message = await composeArrivalGuestEmail({ booking, purpose: 'arrival' });
+    assert.equal(message.ok, true);
+    assert.equal(message.subject, 'Your winter stay at The Valley: how to prepare');
+    assert.equal(message.templateVersion, 2);
+    assert.equal(message.winterPreparationVersion, 2);
+    assert.equal(message.winterPreparationLocale, 'en');
+    assertWinterBlockBeforeRoute(message.text, WINTER_EN);
+    assert.match(message.text, /Winter guide: https:\/\/driftdwells\.com\/guides\/valley-winter\n\nROUTE/);
+    assert.doesNotMatch(message.text, /[\u0400-\u04ff]/);
+    assert.doesNotMatch(message.text, /hot shower/i);
+    assert.doesNotMatch(message.text, /toilets, and hot showers/i);
+    assert.match(message.text, /The kitchen is in the shared Stone House\./);
+    assert.match(message.html, /<a href="https:\/\/wa\.me\/359876342540">https:\/\/wa\.me\/359876342540<\/a>/);
+    assert.match(message.html, /<a href="https:\/\/driftdwells\.com\/guides\/valley-winter">/);
+    assert.doesNotMatch(message.html, /<p lang="bg"/);
+  }
+  for (const [name, slug, forbidden] of [['Lux Cabin', 'lux-cabin', /private bathroom/], ['Stone House', 'stone-house', /hot shower/i]]) {
+    const booking = await insertBooking({ cabinId: await insertValleyCabin({ name, slug }), overrides: WINTER });
+    const message = await composeArrivalGuestEmail({ booking, purpose: 'arrival' });
+    assertWinterBlockBeforeRoute(message.text, WINTER_EN);
+    assert.doesNotMatch(message.text, forbidden);
+    assert.doesNotMatch(message.text, /hot shower/i);
+  }
+});
+
+test('winter Valley T-3 in Bulgarian when legalAcceptance.locale starts with "bg"', async () => {
+  const { composeArrivalGuestEmail } = require('../services/messaging/arrival/arrivalEmailComposer');
+  for (const locale of ['bg', 'bg-BG', 'BG']) {
+    const booking = await insertBooking({
+      cabinId: await insertValleyCabin({ name: 'Stone House', slug: `stone-house-${locale}` }),
+      overrides: { ...WINTER, legalAcceptance: { locale } }
+    });
+    const message = await composeArrivalGuestEmail({ booking, purpose: 'arrival' });
+    assert.equal(message.subject, 'Вашият зимен престой в The Valley: как да се подготвите');
+    assert.equal(message.winterPreparationLocale, 'bg');
+    assertWinterBlockBeforeRoute(message.text, WINTER_BG);
+    assert.match(message.text, /Зимен наръчник: https:\/\/driftdwells\.com\/bg\/guides\/valley-winter\n\nROUTE/);
+    for (const line of WINTER_EN) assert.ok(!message.text.includes(line.slice(0, 40)), 'no English winter copy');
+    assert.match(message.html, /<p lang="bg"[^>]*>Зимата в The Valley/);
+    assert.match(message.html, /<p lang="bg"[^>]*>Предпочитате други дати\? Пишете ни в WhatsApp, преди да тръгнете: <a href="https:\/\/wa\.me\/359876342540">/);
+  }
+});
+
+test('winter notice is T-3 only: confirmation, access, summer and Cabin keep master content', async () => {
+  const { composeArrivalGuestEmail, composeAccessGuestEmail } = require('../services/messaging/arrival/arrivalEmailComposer');
+  const cabinTypeId = await insertAFrameType();
+  const unitId = await insertUnit({ cabinTypeId, displayName: 'A-Frame 2', unitNumber: '2' });
+  const noWinter = (message) => {
+    assert.equal(message.ok, true);
+    assert.equal(message.templateVersion, 1);
+    assert.equal(message.winterPreparationVersion, null);
+    assert.doesNotMatch(message.subject, /winter/i);
+    assert.doesNotMatch(message.text, /Winter at The Valley|valley-winter|wa\.me|[\u0400-\u04ff]/);
+  };
+  const winterConfirmation = await composeArrivalGuestEmail({
+    booking: await insertBooking({ cabinTypeId, unitId, overrides: { ...WINTER, legalAcceptance: { locale: 'bg' } } }),
+    purpose: 'confirmation'
+  });
+  noWinter(winterConfirmation);
+  assert.match(winterConfirmation.text, /Kitchen, toilets, and hot showers are in the shared Stone House\./);
+
+  const summer = await composeArrivalGuestEmail({
+    booking: await insertBooking({ cabinTypeId, unitId, overrides: SUMMER }),
+    purpose: 'arrival'
+  });
+  noWinter(summer);
+  assert.match(summer.subject, /^Your arrival to The Valley — /);
+  assert.match(summer.text, /Kitchen, toilets, and hot showers are in the shared Stone House\./);
+
+  const cabin = await composeArrivalGuestEmail({
+    booking: await insertBooking({ cabinId: await insertCabin(), overrides: { ...WINTER, legalAcceptance: { locale: 'bg' } } }),
+    purpose: 'arrival'
+  });
+  noWinter(cabin);
+  assert.match(cabin.subject, /^Your arrival to The Cabin — /);
+
+  const access = await composeAccessGuestEmail({
+    booking: await insertBooking({ cabinTypeId, unitId, overrides: WINTER })
+  });
+  if (access.ok) {
+    assert.equal(access.templateVersion, 1);
+    assert.doesNotMatch(access.text, /Winter at The Valley|valley-winter/);
+  }
+});
+
+test('winter group parent: one English notice; no duplicate SMTP for group or individual, even across template versions', async () => {
+  await withFlag('1', async () => {
+    const { sendArrivalEmailV2, sendGroupArrivalEmailV2 } = require('../services/messaging/arrival/arrivalEmailSendService');
+    const booking = await insertBooking({
+      cabinId: await insertValleyCabin({ name: 'Stone House', slug: 'stone-house' }),
+      overrides: { ...WINTER, legalAcceptance: { locale: 'bg-BG' } }
+    });
+    const group = {
+      _id: new mongoose.Types.ObjectId(), status: 'confirmed', locationKey: 'valley',
+      adults: 6, children: 0, guestInfo: { firstName: 'Group', email: 'winter.group@example.com' }, ...WINTER
+    };
+    const individual = await sendArrivalEmailV2({ booking, kind: 'send' });
+    assert.equal(individual.ok, true);
+    assert.equal((await sendArrivalEmailV2({ booking, kind: 'send' })).duplicate, true);
+    const parent = await sendGroupArrivalEmailV2({ locationBooking: group });
+    assert.equal(parent.ok, true);
+    assert.equal((await sendGroupArrivalEmailV2({ locationBooking: group })).duplicate, true);
+    assert.equal(sendEmailCalls.length, 2);
+    assert.equal(sendEmailCalls[0].subject, 'Вашият зимен престой в The Valley: как да се подготвите');
+    assert.equal(sendEmailCalls[1].subject, 'Your winter stay at The Valley: how to prepare');
+    assert.ok(sendEmailCalls[1].text.includes(WINTER_EN[0]));
+    assert.ok(sendEmailCalls[1].text.indexOf('has exclusive use of The Valley') < sendEmailCalls[1].text.indexOf(WINTER_EN[0]));
+    const rows = await MessageDispatch.find({ status: 'accepted' }).lean();
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((row) => row.templateVersion === 2 && row.details.winterPreparationVersion === 2));
+    const parentRow = rows.find((row) => row.details.groupArrival);
+    assert.equal(String(parentRow.details.locationBookingId), String(group._id));
+    assert.equal(parentRow.bookingId, null);
+
+    // An initial accepted by the old release (template 1, no winter notice) is
+    // still the same booking-scoped initial: the new release never re-sends it.
+    const old = await insertBooking({
+      cabinId: await insertValleyCabin({ name: 'Lux Cabin', slug: 'lux-cabin' }),
+      overrides: WINTER
+    });
+    assert.equal((await sendArrivalEmailV2({ booking: old, kind: 'send' })).ok, true);
+    await MessageDispatch.updateOne(
+      { idempotencyKey: buildInitialArrivalIdempotencyKey(old._id) },
+      { $set: { templateVersion: 1 }, $unset: { 'details.winterPreparationVersion': '' } }
+    );
+    const before = sendEmailCalls.length;
+    assert.equal((await sendArrivalEmailV2({ booking: old, kind: 'send' })).duplicate, true);
+    assert.equal(sendEmailCalls.length, before);
+  });
+});
+
 test('explicit approved late checkout appears only for that booking', async () => {
   const { composeArrivalGuestEmail } = require('../services/messaging/arrival/arrivalEmailComposer');
   const cabinId = await insertCabin();
