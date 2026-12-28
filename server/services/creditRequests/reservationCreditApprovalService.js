@@ -60,6 +60,21 @@ const {
 
 /** Server-side stay-credit issuance minimum (€100), shared with the settlement engine. */
 const MIN_CREDIT_AMOUNT_CENTS = 10000;
+/**
+ * Valley winter booking-choice conversions have no EUR 100 floor (any positive
+ * credit). Applied only to requests created through that flow for a Valley stay
+ * under the winter policy; every other credit keeps MIN_CREDIT_AMOUNT_CENTS.
+ */
+const WINTER_CHOICE_MIN_CREDIT_AMOUNT_CENTS = 1;
+
+function minimumCreditAmountCentsForRequest(request) {
+  const isWinterChoice =
+    request?.origin === 'winter_choice' &&
+    (request?.requestType || 'credit') === 'credit' &&
+    request?.destinationKey === 'valley' &&
+    request?.eligibilitySnapshot?.commercial?.policy === 'winter';
+  return isWinterChoice ? WINTER_CHOICE_MIN_CREDIT_AMOUNT_CENTS : MIN_CREDIT_AMOUNT_CENTS;
+}
 /** A 'sending' marker older than this is treated as a crashed send and reclaimed. */
 const NOTIFICATION_SEND_LEASE_MS = 60000;
 
@@ -164,7 +179,7 @@ async function withExecutionFence(requestId, fence, owner, work) {
 }
 
 /** Validate issuance limits and financial prerequisites before any mutation. */
-function validateIssuancePrerequisites(breakdown) {
+function validateIssuancePrerequisites(breakdown, { minimumCreditAmountCents = MIN_CREDIT_AMOUNT_CENTS } = {}) {
   const newCreditCents = Number(breakdown?.newCreditCents);
   const restorationCents = Number(breakdown?.restorationCents);
   const totalRecoverableCents = Number(breakdown?.totalRecoverableCents);
@@ -180,8 +195,8 @@ function validateIssuancePrerequisites(breakdown) {
   if (newCreditCents + restorationCents !== totalRecoverableCents) {
     return { ok: false, code: 'BREAKDOWN_INCONSISTENT' };
   }
-  if (newCreditCents > 0 && newCreditCents < MIN_CREDIT_AMOUNT_CENTS) {
-    return { ok: false, code: 'NEW_CREDIT_BELOW_MINIMUM', minimumCreditAmountCents: MIN_CREDIT_AMOUNT_CENTS };
+  if (newCreditCents > 0 && newCreditCents < minimumCreditAmountCents) {
+    return { ok: false, code: 'NEW_CREDIT_BELOW_MINIMUM', minimumCreditAmountCents };
   }
   return { ok: true };
 }
@@ -476,6 +491,8 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
 
   let request = await ReservationCreditRequest.findById(requestId);
   if (!request) return { ok: false, code: 'REQUEST_NOT_FOUND' };
+  // Date changes have their own approval (winterChoiceService); never convert them.
+  if ((request.requestType || 'credit') !== 'credit') return { ok: false, code: 'NOT_A_CREDIT_REQUEST' };
 
   // Idempotent: already approved → recover any incomplete notification/audit.
   if (request.status === 'approved') {
@@ -524,7 +541,8 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
 
   // Issuance limits and financial prerequisites are validated BEFORE any
   // mutation (including the claim when the request is already parked).
-  const prerequisites = validateIssuancePrerequisites(breakdown);
+  const minimumCreditAmountCents = minimumCreditAmountCentsForRequest(request);
+  const prerequisites = validateIssuancePrerequisites(breakdown, { minimumCreditAmountCents });
   if (!prerequisites.ok && prerequisites.code === 'NEW_CREDIT_BELOW_MINIMUM') {
     if (request.status === 'needs_review') {
       return { ok: false, code: prerequisites.code, minimumCreditAmountCents: prerequisites.minimumCreditAmountCents };
@@ -633,7 +651,9 @@ async function approveReservationCreditRequest({ requestId, ctx = {}, stripe = n
             reason: ctx.reason || 'management_approved_credit_conversion',
             settlement: {
               internalCreditConversion: true,
-              creditAmountCents: newCreditCents
+              creditAmountCents: newCreditCents,
+              // Explicit; the settlement engine and the deferred issuer apply it.
+              ...(minimumCreditAmountCents !== MIN_CREDIT_AMOUNT_CENTS ? { minimumCreditAmountCents } : {})
             },
             ctx: {
               user: ctx.user || { id: ctx.actorId || 'ops', role: 'admin' },
@@ -884,5 +904,8 @@ async function denyReservationCreditRequest({ requestId, ctx = {}, now = new Dat
 module.exports = {
   ReservationCreditApprovalError,
   approveReservationCreditRequest,
-  denyReservationCreditRequest
+  denyReservationCreditRequest,
+  MIN_CREDIT_AMOUNT_CENTS,
+  WINTER_CHOICE_MIN_CREDIT_AMOUNT_CENTS,
+  minimumCreditAmountCentsForRequest
 };

@@ -272,6 +272,19 @@ const featureFlags = {
       process.env.RESERVATION_CREDIT_APPROVAL_ENABLED,
       false
     );
+  },
+
+  /**
+   * Valley winter booking choices (keep / change dates / credit) on the secure
+   * reservation page, the button in the T-3 winter email, and OPS accept/deny
+   * of date changes. Default OFF. Keep and date change do not depend on the
+   * credit flags; the credit choice additionally needs the two flags above.
+   */
+  isValleyWinterChoicesEnabled() {
+    return this._parseBooleanWithDefault(
+      process.env.VALLEY_WINTER_CHOICES_ENABLED,
+      false
+    );
   }
 };
 

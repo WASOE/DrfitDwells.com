@@ -31,13 +31,28 @@ function normalizeObjectId(value, fieldName) {
   return new mongoose.Types.ObjectId(String(value));
 }
 
-function validateCreditAmountCents(creditAmountCents) {
+/**
+ * The standard minimum is EUR 100. A caller may pass a LOWER explicit minimum
+ * (never higher, never below 1 cent); only the internal Valley winter-choice
+ * credit conversion does so.
+ */
+function resolveMinimumCreditAmountCents(minimumCreditAmountCents) {
+  if (minimumCreditAmountCents == null) return MIN_CREDIT_AMOUNT_CENTS;
+  if (!Number.isInteger(minimumCreditAmountCents) || minimumCreditAmountCents < 1 ||
+      minimumCreditAmountCents > MIN_CREDIT_AMOUNT_CENTS) {
+    throw validationError('minimumCreditAmountCents is invalid', 'INVALID_MINIMUM_CREDIT_AMOUNT');
+  }
+  return minimumCreditAmountCents;
+}
+
+function validateCreditAmountCents(creditAmountCents, minimumCreditAmountCents = null) {
   if (!Number.isInteger(creditAmountCents)) {
     throw validationError('creditAmountCents must be an integer', 'INVALID_CREDIT_AMOUNT');
   }
-  if (creditAmountCents < MIN_CREDIT_AMOUNT_CENTS) {
+  const minimum = resolveMinimumCreditAmountCents(minimumCreditAmountCents);
+  if (creditAmountCents < minimum) {
     throw validationError(
-      `creditAmountCents must be at least ${MIN_CREDIT_AMOUNT_CENTS}`,
+      `creditAmountCents must be at least ${minimum}`,
       'CREDIT_AMOUNT_TOO_LOW'
     );
   }
@@ -106,10 +121,11 @@ async function issueCancellationCompensationVoucher({
   reason,
   expiresAt,
   idempotencyKey,
+  minimumCreditAmountCents = null,
   session = null
 } = {}) {
   const sourceReservationId = normalizeObjectId(reservationId, 'reservationId');
-  validateCreditAmountCents(creditAmountCents);
+  validateCreditAmountCents(creditAmountCents, minimumCreditAmountCents);
 
   const normalizedActor = String(actor || '').trim();
   if (!normalizedActor) {
