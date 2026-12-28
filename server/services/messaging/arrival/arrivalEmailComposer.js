@@ -7,6 +7,11 @@ const { renderGmaEmailHtml } = require('../gmaEmailHtmlRenderer');
 const { resolveArrivalStayContext } = require('./arrivalStayResolver');
 const { resolveStayAccessCredentials } = require('../stayAccessCredentialResolver');
 const {
+  VALLEY_WINTER_PREPARATION_VERSION,
+  requiresValleyWinterPreparation,
+  valleyWinterPreparationParagraphs
+} = require('./valleyWinterPreparation');
+const {
   GUEST_CHECK_IN_FROM,
   GUEST_CHECK_OUT_BY,
   SUPPORT_PHONE_DISPLAY,
@@ -26,12 +31,14 @@ function formatStayDate(value) {
   return formatSofiaDisplayDate(value, 'en-GB');
 }
 
-function valleyFacilitiesLines(valleyStayFamily) {
+function valleyFacilitiesLines(valleyStayFamily, winterPreparation = false) {
   switch (valleyStayFamily) {
     case 'a_frame':
       return [
         'Your A-frame sleeps two guests.',
-        'Kitchen, toilets, and hot showers are in the shared Stone House.',
+        winterPreparation
+          ? 'The shared Stone House has the kitchen; winter washing and toilet arrangements are described above.'
+          : 'Kitchen, toilets, and hot showers are in the shared Stone House when the water supply is operating.',
         'Outdoor BBQs are available.',
         'Dogs are welcome if kept under control and you follow house rules.'
       ];
@@ -42,13 +49,17 @@ function valleyFacilitiesLines(valleyStayFamily) {
       ];
     case 'lux_cabin':
       return [
-        'The Lux Cabin has its own kitchen and private bathroom.',
+        winterPreparation
+          ? 'The Lux Cabin has its own kitchen; its private bathroom has no running water during the freezing shutdown.'
+          : 'The Lux Cabin has its own kitchen and private bathroom.',
         'This cabin is strictly pet-free.'
       ];
     default:
       return [
         'The Valley includes A-frame cabins, the Stone House, and the Lux Cabin — your booking names your unit.',
-        'A-frames share Stone House kitchen, toilets, and hot showers.',
+        winterPreparation
+          ? 'A-frames share the Stone House kitchen; winter washing and toilet arrangements are described above.'
+          : 'A-frames share the Stone House kitchen, toilets, and hot showers when the water supply is operating.',
         'The Lux Cabin is strictly pet-free; A-frames and the Stone House permit dogs subject to house rules.'
       ];
   }
@@ -59,11 +70,12 @@ function paragraphsToHtml(paragraphs) {
     .filter((p) => p != null && String(p).trim() !== '')
     .map((p) => {
       const raw = String(p);
+      const lang = /[\u0400-\u04ff]/.test(raw) ? ' lang="bg"' : '';
       if (raw.startsWith('## ')) {
-        return `<h3 style="margin:20px 0 8px;font-size:16px;color:#1a1918;">${htmlEscape(raw.slice(3))}</h3>`;
+        return `<h3${lang} style="margin:20px 0 8px;font-size:16px;color:#1a1918;">${htmlEscape(raw.slice(3))}</h3>`;
       }
       if (raw.startsWith('- ')) {
-        return `<p style="margin:0 0 6px;padding-left:12px;">• ${htmlEscape(raw.slice(2))}</p>`;
+        return `<p${lang} style="margin:0 0 6px;padding-left:12px;">• ${htmlEscape(raw.slice(2))}</p>`;
       }
       // Allow a single trusted absolute URL line as a link
       const urlMatch = raw.match(/^(https:\/\/[^\s]+)$/);
@@ -71,7 +83,7 @@ function paragraphsToHtml(paragraphs) {
         const u = urlMatch[1];
         return `<p style="margin:0 0 12px;"><a href="${htmlEscape(u)}">${htmlEscape(u)}</a></p>`;
       }
-      return `<p style="margin:0 0 12px;">${htmlEscape(raw)}</p>`;
+      return `<p${lang} style="margin:0 0 12px;">${htmlEscape(raw)}</p>`;
     })
     .join('\n');
 }
@@ -93,11 +105,14 @@ function buildValleyConfirmationParagraphs({
   checkInDate,
   checkOutDate,
   valleyStayFamily,
-  checkoutTime
+  checkoutTime,
+  winterPreparation = false,
+  winterPreparationStay
 }) {
   const lines = [
     `Hi ${guestFirstName},`,
     `Your stay at ${propertyName} in The Valley is confirmed.`,
+    ...(winterPreparation ? valleyWinterPreparationParagraphs(winterPreparationStay) : []),
     '## Stay details',
     `Check-in: from ${GUEST_CHECK_IN_FROM} on ${checkInDate}`,
     `Checkout: by ${checkoutTime} on ${checkOutDate}`,
@@ -113,7 +128,7 @@ function buildValleyConfirmationParagraphs({
     'Transfers must be arranged in advance and are subject to availability.',
     'Only suitable off-road vehicles should continue beyond the parking area, at the driver’s own risk.',
     '## Your accommodation',
-    ...valleyFacilitiesLines(valleyStayFamily).map((l) => `- ${l}`),
+    ...valleyFacilitiesLines(valleyStayFamily, winterPreparation).map((l) => `- ${l}`),
     '## Before you come',
     'There are no shops or restaurants nearby. Please bring the food and supplies you need for your stay.',
     'Practical arrival details are also in your guide. Closer to arrival, our team may send final access information for check-in.',
@@ -165,11 +180,14 @@ function buildValleyArrivalParagraphs({
   checkInDate,
   checkOutDate,
   valleyStayFamily,
-  checkoutTime
+  checkoutTime,
+  winterPreparation = false,
+  winterPreparationStay
 }) {
   return [
     `Hi ${guestFirstName},`,
     `Here are practical arrival details for your stay at ${propertyName}.`,
+    ...(winterPreparation ? valleyWinterPreparationParagraphs(winterPreparationStay) : []),
     `Arrive from ${GUEST_CHECK_IN_FROM} on ${checkInDate}.`,
     `Checkout by ${checkoutTime} on ${checkOutDate}.`,
     '## Route',
@@ -187,7 +205,7 @@ function buildValleyArrivalParagraphs({
     'Only suitable off-road vehicles should continue beyond the parking, at the driver’s own risk.',
     '## Your unit',
     propertyName,
-    ...valleyFacilitiesLines(valleyStayFamily).map((l) => `- ${l}`),
+    ...valleyFacilitiesLines(valleyStayFamily, winterPreparation).map((l) => `- ${l}`),
     '## Prepare',
     'There are no shops or restaurants nearby. Bring food and everything you need.',
     'Wear shoes with grip for the final approach. Bring a light if you may arrive near dark.',
@@ -266,6 +284,7 @@ async function composeArrivalGuestEmail({ booking, purpose }) {
   let paragraphs;
   let subject;
   let templateKey;
+  const winterPreparation = stay.propertyKind === 'valley' && requiresValleyWinterPreparation(booking);
 
   if (stay.propertyKind === 'valley') {
     templateKey = purpose === 'confirmation' ? 'booking_confirmed_valley_prep' : 'arrival_3d_the_valley';
@@ -277,17 +296,23 @@ async function composeArrivalGuestEmail({ booking, purpose }) {
         checkInDate,
         checkOutDate,
         valleyStayFamily: stay.valleyStayFamily,
-        checkoutTime
+        checkoutTime,
+        winterPreparation,
+        winterPreparationStay: booking
       });
     } else {
-      subject = `Your arrival to The Valley — ${checkInDate}`;
+      subject = winterPreparation
+        ? `The Valley: important winter preparation / зимна подготовка — ${checkInDate}`
+        : `Your arrival to The Valley — ${checkInDate}`;
       paragraphs = buildValleyArrivalParagraphs({
         guestFirstName,
         propertyName: stay.propertyName,
         checkInDate,
         checkOutDate,
         valleyStayFamily: stay.valleyStayFamily,
-        checkoutTime
+        checkoutTime,
+        winterPreparation,
+        winterPreparationStay: booking
       });
     }
   } else if (stay.propertyKind === 'cabin') {
@@ -329,7 +354,8 @@ async function composeArrivalGuestEmail({ booking, purpose }) {
     text,
     fragmentHtml,
     templateKey,
-    templateVersion: 1,
+    templateVersion: stay.propertyKind === 'valley' ? 2 : 1,
+    winterPreparationVersion: winterPreparation ? VALLEY_WINTER_PREPARATION_VERSION : null,
     propertyKind: stay.propertyKind,
     propertyName: stay.propertyName,
     valleyStayFamily: stay.valleyStayFamily,
@@ -374,18 +400,23 @@ async function composeGroupArrivalGuestEmail({ locationBooking } = {}) {
     (children > 0 ? ` and ${children} child${children === 1 ? '' : 'ren'}` : '') +
     ' has exclusive use of The Valley.';
 
+  const winterPreparation = requiresValleyWinterPreparation(locationBooking);
   const paragraphs = buildValleyArrivalParagraphs({
     guestFirstName,
     propertyName: 'The Valley',
     checkInDate,
     checkOutDate,
     valleyStayFamily: 'valley_generic',
-    checkoutTime: GUEST_CHECK_OUT_BY
+    checkoutTime: GUEST_CHECK_OUT_BY,
+    winterPreparation,
+    winterPreparationStay: locationBooking
   });
   // Insert the group-specific context after the greeting.
   paragraphs.splice(1, 0, partyLine);
 
-  const subject = `Your group arrival to The Valley — ${checkInDate}`;
+  const subject = winterPreparation
+    ? `The Valley group: important winter preparation / зимна подготовка — ${checkInDate}`
+    : `Your group arrival to The Valley — ${checkInDate}`;
   const fragmentHtml = wrapFragment(paragraphs);
   const text = paragraphsToText(paragraphs);
   const html = renderGmaEmailHtml({
@@ -402,7 +433,8 @@ async function composeGroupArrivalGuestEmail({ locationBooking } = {}) {
     text,
     fragmentHtml,
     templateKey: 'arrival_group_the_valley',
-    templateVersion: 1,
+    templateVersion: 2,
+    winterPreparationVersion: winterPreparation ? VALLEY_WINTER_PREPARATION_VERSION : null,
     propertyKind: 'valley',
     propertyName: 'The Valley',
     valleyStayFamily: 'valley_generic'
@@ -451,10 +483,12 @@ async function composeAccessGuestEmail({ booking } = {}) {
     `From ${GUEST_CHECK_IN_FROM}`;
   const meetingPoint = stay.stayTarget?.meetingPoint || null;
   const guideUrl = absoluteUrl(stay.stayTarget?.arrivalGuideUrl || '');
+  const winterPreparation = stay.propertyKind === 'valley' && requiresValleyWinterPreparation(booking);
 
   const paragraphs = [
     `Hi ${guestFirstName},`,
     `You check in to ${stay.propertyName} on ${checkInDate}. Check-out is ${checkOutDate}.`,
+    ...(winterPreparation ? valleyWinterPreparationParagraphs(booking) : []),
     '## Check-in',
     arrivalWindow,
     '## Access code',
@@ -512,7 +546,8 @@ async function composeAccessGuestEmail({ booking } = {}) {
       stay.propertyKind === 'valley'
         ? 'arrival_access_the_valley'
         : 'arrival_access_the_cabin',
-    templateVersion: 1,
+    templateVersion: stay.propertyKind === 'valley' ? 2 : 1,
+    winterPreparationVersion: winterPreparation ? VALLEY_WINTER_PREPARATION_VERSION : null,
     propertyKind: stay.propertyKind,
     propertyName: stay.propertyName,
     checkoutTime,

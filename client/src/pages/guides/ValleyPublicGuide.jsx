@@ -1,4 +1,5 @@
 import ValleyGuestGuideLayout, { GuideSection, GuideSubheading } from './ValleyGuestGuideLayout';
+import winterPreparation from '@shared/valley/winterPreparation.json';
 import {
   VALLEY_LOCATION,
   CHERESHOVO_PARKING,
@@ -13,6 +14,38 @@ import {
 
 const CONTACT = '+359 876342540';
 
+function WinterPreparationSection() {
+  const update = winterPreparation.operationalUpdate;
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Sofia', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(new Date());
+  const day = ['year', 'month', 'day'].map((type) => parts.find((p) => p.type === type).value).join('-');
+  // This dated status is displayed during its advisory season, not as a forecast
+  // of when the water will be restored.
+  const showUpdate = update && day >= update.asOfDate && day < update.seasonEndExclusive;
+  return (
+    <GuideSection id={winterPreparation.sectionId} title="Winter preparation / Подготовка за зимен престой">
+      {['en', 'bg'].map((locale) => {
+        const copy = winterPreparation[locale];
+        return (
+          <div key={locale} lang={locale}>
+            <GuideSubheading>{copy.title}</GuideSubheading>
+            {showUpdate ? (
+              <div className="valley-guest-guide__callout valley-guest-guide__callout--warn">
+                <p><strong>{update[locale]}</strong></p>
+              </div>
+            ) : null}
+            <p>{copy.intro}</p>
+            <ul>
+              {copy.items.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+          </div>
+        );
+      })}
+    </GuideSection>
+  );
+}
+
 export default function ValleyPublicGuide() {
   return (
     <ValleyGuestGuideLayout
@@ -26,6 +59,7 @@ export default function ValleyPublicGuide() {
       supportContact={CONTACT}
       parkingCoordinates={CHERESHOVO_PARKING.coordinatesDisplay}
     >
+      <WinterPreparationSection />
       <GuideSection id="welcome" title="1. Welcome & location">
         <p>
           The Valley is {VALLEY_LOCATION.summary}. It is a small off-grid place with individual stays and
@@ -129,13 +163,17 @@ export default function ValleyPublicGuide() {
         </p>
         <GuideSubheading>Water</GuideSubheading>
         <p>
-          Water comes from the mountain and returns to local systems. Use it normally, keep showers
-          reasonable, and never pour oils, paint, harsh chemicals, or rubbish into sinks or toilets.
+          When the water supply is operating, water comes from the mountain and returns to local systems.
+          Keep showers reasonable, and never pour oils, paint, harsh chemicals, or rubbish into sinks or
+          toilets. During the freezing shutdown there is no running water anywhere at The Valley.
+          Read the <a href={`#${winterPreparation.sectionId}`}>winter preparation section</a> before you travel.
         </p>
         <GuideSubheading>Heating & hot water</GuideSubheading>
         <p>
-          Stays use a wood stove or fireplace for space heat, with gas or hybrid systems for hot water. On
-          arrival, learn how your stove and hot-water controls work. Never leave a fire unattended.
+          Stays use a wood stove or fireplace for space heat. Gas or hybrid hot-water systems depend
+          on the running water supply. During the winter shutdown, water for washing is heated separately
+          on the stove and used with a portable camping shower. On arrival, learn how your stove works.
+          Never leave a fire unattended.
         </p>
         <p className="valley-guest-guide__muted">
           Connectivity details for your unit are confirmed in your final arrival message.
@@ -187,6 +225,11 @@ export default function ValleyPublicGuide() {
             <a href={GUEST_GUIDE_PDF_PATH} target="_blank" rel="noopener noreferrer">
               https://driftdwells.com{GUEST_GUIDE_PDF_PATH}
             </a>
+          </li>
+          <li>
+            <strong>Travelling in winter?</strong>{' '}
+            <a href={`#${winterPreparation.sectionId}`}>Read and save the winter preparation section as well.</a>{' '}
+            The PDFs are not a current-condition update.
           </li>
           <li>
             <strong>Phone / WhatsApp:</strong> {CONTACT}

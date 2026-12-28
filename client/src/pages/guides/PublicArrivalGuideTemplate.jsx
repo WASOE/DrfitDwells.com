@@ -86,6 +86,7 @@ export default function PublicArrivalGuideTemplate({
   driftIntro,
   directBookMessage,
   seasonalRoadNote,
+  winterPreparation,
   offlineHint = 'Save this page to your phone before departure.',
   routeCopyLabel = 'Copy coordinates',
   showWeakSignalWarning = false,
@@ -146,6 +147,17 @@ export default function PublicArrivalGuideTemplate({
             <ActionButton href={SUPPORT_WHATSAPP_LINK} icon={MessageCircle} label="WhatsApp" secondary />
           </div>
         </div>
+
+        {winterPreparation ? (
+          <GuideSection title="Winter preparation / Подготовка за зимен престой">
+            <div className="public-guide-panel public-guide-note-warn">
+              <p>{winterPreparation.en.intro}</p>
+              <p>{winterPreparation.en.items[0]}</p>
+              <p lang="bg">{winterPreparation.bg.items[0]}</p>
+              <p><a href={winterPreparation.guidePath}>{winterPreparation.en.guideLink}</a></p>
+            </div>
+          </GuideSection>
+        ) : null}
 
         {hasArrivalEssentials ? (
           <GuideSection title="Arrival essentials">

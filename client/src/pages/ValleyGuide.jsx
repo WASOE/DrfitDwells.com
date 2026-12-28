@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Battery, Droplet, Flame, Wifi, ChevronDown } from 'lucide-react';
 import { bookingAPI } from '../services/api';
+import winterPreparation from '@shared/valley/winterPreparation.json';
 import {
   CHERESHOVO_PARKING,
   FINAL_APPROACH,
@@ -103,13 +104,13 @@ const SYSTEMS = [
   {
     key: 'water',
     name: 'Water (mountain source)',
-    copy: 'Use normally but no oils/chemicals/glitter. All grey water returns directly to the valley soil.'
+    copy: 'When the water supply is operating, use water responsibly; no oils, chemicals or glitter. During the freezing shutdown there is no running water anywhere at The Valley.'
   },
   {
     key: 'heat',
     name: 'Heating & hot water',
     copy:
-      'Wood stove/fireplace warms the cabin; gas/hybrid handles hot water. Learn vents/fuel placement and the hot-water switch when you arrive. Never leave the stove unattended.'
+      'A wood stove or fireplace provides space heat. Normal hot water depends on the water supply. During the winter shutdown, heat water separately on the stove and use a portable camping shower. Never leave the stove unattended.'
   }
 ];
 
@@ -635,6 +636,13 @@ const ValleyGuide = () => {
             Booking <span className="font-semibold" style={{ color: COLORS.accent }}>{booking._id.slice(-6)}</span>
           </p>
         </header>
+
+        <BentoCard title="Winter preparation / Подготовка за зимен престой">
+          <p>{winterPreparation.en.intro}</p>
+          <p>{winterPreparation.en.items[0]}</p>
+          <p lang="bg">{winterPreparation.bg.items[0]}</p>
+          <a className="underline" href={winterPreparation.guidePath}>{winterPreparation.en.guideLink}</a>
+        </BentoCard>
 
         <BentoCard title="Weather right now" kicker={weather.condition}>
           <div className="flex flex-wrap items-center gap-6">

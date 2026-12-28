@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "guidePath": "/guides/the-valley#winter-preparation",
+  "sectionId": "winter-preparation",
+  "advisoryWindow": {
+    "startMonthDay": "12-01",
+    "endMonthDay": "04-01"
+  },
+  "en": {
+    "title": "Important winter preparation",
+    "intro": "The Valley is off-grid in all seasons. During the coldest two to three months each winter, we shut off the water supply to protect the pipes from freezing. The exact shutdown and restoration dates depend on the conditions.",
+    "items": [
+      "During the freezing shutdown there is no running water anywhere at The Valley, including the Stone House, the A-frames and the Lux Cabin. Prepare for no running water unless our team confirms otherwise for your stay.",
+      "Composting toilets are available. For washing, use portable camping showers with water that you heat separately on the stove. Normal plumbed showers are not available during the shutdown.",
+      "Bring enough drinking water for your stay, warm layers, winter footwear with good grip, a headlamp and a power bank. Solar electricity is limited; be mindful of your power usage.",
+      "The final 2.5 km approach may be snowy or icy. Access depends on the weather and road conditions. Before departure, contact us to confirm the approach and arrange a suitable transfer if needed. Normal passenger cars must not continue beyond the designated parking.",
+      "Please contact us before departure and reply with one of these two options: “I understand the winter conditions and want to keep my booking” or “I would like to move my booking to another date.”"
+    ],
+    "guideLink": "Winter preparation (English / Български)"
+  },
+  "bg": {
+    "title": "Важна информация за престой през зимата",
+    "intro": "The Valley функционира в офгрид режим през всички сезони. През най-студените два до три месеца от зимата спираме водоподаването, за да предпазим тръбите от замръзване. Точните дати на спиране и пускане на водата зависят от условията.",
+    "items": [
+      "Когато водоподаването е спряно заради студа, в целия комплекс няма течаща вода, включително в каменната къща, малките къщички (A-frame) и луксозната къща (Lux Cabin). Подгответе се за престой без течаща вода, освен ако екипът ни не потвърди друго за вашите дати.",
+      "На разположение са компостни тоалетни. За къпане се използват преносими къмпинг душове, като водата се затопля отделно на печката. Обичайните душове с течаща вода не работят през този период.",
+      "Носете достатъчно питейна вода за целия престой, топли дрехи на няколко слоя, зимни обувки с добро сцепление, челник и преносима батерия. Електричеството от слънчевите панели е ограничено; използвайте го пестеливо.",
+      "Последните 2,5 км до The Valley може да са заснежени или заледени. Достъпът зависи от времето и състоянието на пътя. Преди да тръгнете, свържете се с нас, за да уточним достъпа и при нужда да организираме подходящ трансфер. Обикновените леки автомобили не бива да продължават след обозначения паркинг.",
+      "Моля, свържете се с нас преди отпътуване и ни отговорете с една от следните две възможности: „Запознат/а съм със зимните условия и желая да запазя резервацията си“ или „Бих искал/а да преместя резервацията си за друга дата.“"
+    ],
+    "guideLink": "Подготовка за зимен престой (English / Български)"
+  },
+  "operationalUpdate": {
+    "asOfDate": "2026-12-28",
+    "seasonStart": "2026-12-01",
+    "seasonEndExclusive": "2027-04-01",
+    "en": "Operational update, 28 December 2026: we have switched off the water supply at The Valley. No running water is currently available. We have not confirmed a restoration date. For this winter's stays, prepare for no running water unless our team confirms otherwise.",
+    "bg": "Актуална информация към 28 декември 2026 г.: водоподаването в The Valley е спряно и няма течаща вода. Все още нямаме потвърдена дата за пускането ѝ. За престой през тази зима се подгответе за условия без течаща вода, освен ако екипът ни не потвърди друго."
+  }
+}
