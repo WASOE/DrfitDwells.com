@@ -26,6 +26,8 @@ const RESERVATION_CREDIT_REQUEST_STATUSES = Object.freeze([
   'needs_review'
 ]);
 
+const RESERVATION_REQUEST_TYPES = Object.freeze(['credit', 'date_change']);
+
 /** Statuses that hold the single "open" slot for a booking (duplicate prevention). */
 const OPEN_STATUSES = Object.freeze(['pending', 'processing', 'needs_review']);
 
@@ -53,6 +55,24 @@ const schema = new mongoose.Schema(
       default: 'pending',
       index: true
     },
+    /**
+     * 'credit' converts the stay into credit (existing flow). 'date_change'
+     * moves the same booking to other dates of the same accommodation after
+     * OPS approval. Both share the single open slot per booking.
+     */
+    requestType: {
+      type: String,
+      enum: RESERVATION_REQUEST_TYPES,
+      default: 'credit',
+      index: true
+    },
+    /** 'winter_choice' when created from the Valley winter booking-choice page. */
+    origin: { type: String, trim: true, default: null },
+    /** Guest decision email for a date change: one send per request ({ status, at }). */
+    decisionNotification: { type: mongoose.Schema.Types.Mixed, default: null },
+    /** date_change only: requested Sofia stay, same number of nights. */
+    requestedCheckIn: { type: Date, default: null },
+    requestedCheckOut: { type: Date, default: null },
     /** Extensible reason (never mandatory for the guest). */
     reasonCode: { type: String, trim: true, default: null },
     reasonNote: { type: String, trim: true, maxlength: 2000, default: null },
@@ -142,3 +162,4 @@ schema.statics.generateExecutionId = function generateExecutionId(requestId) {
 module.exports = mongoose.model('ReservationCreditRequest', schema);
 module.exports.RESERVATION_CREDIT_REQUEST_STATUSES = RESERVATION_CREDIT_REQUEST_STATUSES;
 module.exports.OPEN_STATUSES = OPEN_STATUSES;
+module.exports.RESERVATION_REQUEST_TYPES = RESERVATION_REQUEST_TYPES;

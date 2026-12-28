@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import api from '../services/api';
 import { useSiteLanguage } from '../hooks/useSiteLanguage';
+import WinterBookingChoices from './WinterBookingChoices';
 
 const TERMINAL_COPY = {
   pending: 'requested',
@@ -104,6 +105,10 @@ export default function ReservationCreditRequest() {
         <p className="text-stone-700">{t(`creditRequest.${state === 'expired' ? 'invalid' : state}`)}</p>
       </main>
     );
+  }
+
+  if (data?.winter) {
+    return <WinterBookingChoices token={token} data={data} language={language} t={t} reload={load} />;
   }
 
   const requestStatus = data?.request?.status || 'none';

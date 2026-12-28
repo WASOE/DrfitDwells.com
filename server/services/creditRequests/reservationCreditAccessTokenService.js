@@ -16,15 +16,16 @@ function getPublicAppBaseUrl() {
   return String(u).replace(/\/$/, '');
 }
 
-function buildCreditRequestUrl(rawToken) {
-  return `${getPublicAppBaseUrl()}/reservation-credit-request/${encodeURIComponent(rawToken)}`;
+function buildCreditRequestUrl(rawToken, { language = 'en' } = {}) {
+  const prefix = language === 'bg' ? '/bg' : '';
+  return `${getPublicAppBaseUrl()}${prefix}/reservation-credit-request/${encodeURIComponent(rawToken)}`;
 }
 
 /**
  * Issue a secure access token for a booking. Raw token is returned once and is
  * never persisted; delivery is handled by the caller (email service).
  */
-async function issueAccessToken({ booking, ttlDays = DEFAULT_TTL_DAYS } = {}) {
+async function issueAccessToken({ booking, ttlDays = DEFAULT_TTL_DAYS, expiresAt: explicitExpiresAt = null } = {}) {
   if (!booking || !booking._id) {
     throw new Error('booking is required to issue an access token');
   }
@@ -34,9 +35,13 @@ async function issueAccessToken({ booking, ttlDays = DEFAULT_TTL_DAYS } = {}) {
   }
   const rawToken = createRawToken();
   const tokenHash = hashToken(rawToken);
-  const expiresAt = new Date(
-    Date.now() + Math.max(1, Number(ttlDays) || DEFAULT_TTL_DAYS) * 86400000
-  );
+  // An explicit expiry (winter choice link: valid until check-in) wins over the TTL.
+  const expiresAt = explicitExpiresAt instanceof Date && !Number.isNaN(explicitExpiresAt.getTime())
+    ? explicitExpiresAt
+    : new Date(Date.now() + Math.max(1, Number(ttlDays) || DEFAULT_TTL_DAYS) * 86400000);
+  if (expiresAt.getTime() <= Date.now()) {
+    return { ok: false, reason: 'already_expired' };
+  }
   const doc = await ReservationCreditAccessToken.create({
     tokenHash,
     bookingId: booking._id,

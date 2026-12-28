@@ -157,5 +157,16 @@
       "cardText": "Идвате между декември и март? Вижте как да се подготвите за зимата в The Valley.",
       "cardLink": "Зимен наръчник"
     }
+  },
+  "choices": {
+    "version": 1,
+    "en": {
+      "emailButton": "Confirm or change my booking",
+      "keepStatement": "I understand the winter conditions and keep my booking"
+    },
+    "bg": {
+      "emailButton": "Потвърдете или променете резервацията",
+      "keepStatement": "Разбирам зимните условия и запазвам резервацията си"
+    }
   }
 }

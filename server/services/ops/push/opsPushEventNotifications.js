@@ -397,7 +397,46 @@ async function notifyOpsPushReviewCreated({ reviewId }) {
   }
 }
 
+/**
+ * One OPS alert per new reservation request (credit or date change), linking
+ * straight to it in the requests list. Never fails the guest request.
+ */
+async function notifyOpsPushReservationRequestCreated({ requestId }) {
+  if (!requestId || !mongoose.Types.ObjectId.isValid(String(requestId))) return;
+  try {
+    const ReservationCreditRequest = require('../../../models/ReservationCreditRequest');
+    const request = await ReservationCreditRequest.findById(requestId).lean();
+    if (!request) return;
+    const booking = await Booking.findById(request.bookingId).select('guestInfo checkIn checkOut').lean();
+    const guest = formatGuestName(booking?.guestInfo) || 'Guest';
+    const dates = (from, to) => `${formatSofiaDisplayDate(from, 'en-GB')} – ${formatSofiaDisplayDate(to, 'en-GB')}`;
+    const isDateChange = request.requestType === 'date_change';
+    const body = isDateChange
+      ? `${guest} · ${dates(booking?.checkIn, booking?.checkOut)} → ${dates(request.requestedCheckIn, request.requestedCheckOut)}`
+      : `${guest} · ${booking ? dates(booking.checkIn, booking.checkOut) : ''}${request.origin === 'winter_choice' ? ' · winter' : ''}`;
+    await safePush({
+      role: 'admin',
+      title: isDateChange ? 'Date change request' : 'Credit request',
+      body,
+      url: `/ops/credit-requests?requestId=${String(request._id)}`,
+      tag: 'reservation-request',
+      dedupeKey: `reservation_request:${String(request._id)}`,
+      source: 'reservation_request_created'
+    });
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        source: 'ops-push',
+        phase: 'reservation_request_notify_error',
+        requestId: String(requestId),
+        error: err?.message || String(err)
+      })
+    );
+  }
+}
+
 module.exports = {
+  notifyOpsPushReservationRequestCreated,
   notifyOpsPushBookingCreated,
   notifyOpsPushManualReservationCreated,
   notifyOpsPushGiftVoucherSold,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import api from '../../services/api';
 
 function authHeaders() {
@@ -14,6 +15,18 @@ function fmtDate(value) {
   if (!value) return '—';
   return String(value).slice(0, 19).replace('T', ' ');
 }
+
+function fmtDay(value) {
+  if (!value) return '—';
+  return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
+    .format(new Date(`${String(value).slice(0, 10)}T00:00:00Z`));
+}
+
+function fmtRange(range) {
+  return range ? `${fmtDay(range.checkIn)} – ${fmtDay(range.checkOut)}` : '—';
+}
+
+const TYPE_LABEL = { credit: 'Credit', date_change: 'Date change' };
 
 const STATUS_FILTERS = [
   { value: 'actionable', label: 'Actionable' },
@@ -31,6 +44,9 @@ export default function OpsCreditRequests() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [kept, setKept] = useState(null);
+  const [searchParams] = useSearchParams();
+  const deepLinkId = searchParams.get('requestId');
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -58,6 +74,13 @@ export default function OpsCreditRequests() {
     loadList();
   }, [loadList]);
 
+  // Winter choice: guests who confirmed they keep their booking (404 when off).
+  useEffect(() => {
+    api.get('/ops/reservations/winter-acknowledgements', { headers: authHeaders() })
+      .then((res) => setKept(res.data?.data?.items || []))
+      .catch(() => setKept(null));
+  }, []);
+
   const openDetail = async (id) => {
     setBusy(true);
     setError(null);
@@ -71,8 +94,14 @@ export default function OpsCreditRequests() {
     }
   };
 
+  // OPS alert links open the request directly.
+  useEffect(() => {
+    if (deepLinkId) openDetail(deepLinkId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deepLinkId]);
+
   const act = async (action) => {
-    if (!selected) return;
+    if (!selected || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -81,7 +110,8 @@ export default function OpsCreditRequests() {
       await loadList();
     } catch (err) {
       const code = err?.response?.data?.code;
-      if (code === 'NOT_ELIGIBLE') setError('Reservation is no longer eligible.');
+      if (code === 'DATES_UNAVAILABLE') setError('The requested dates are no longer available. Nothing was changed. Deny the request or contact the guest.');
+      else if (code === 'NOT_ELIGIBLE') setError('Reservation is no longer eligible.');
       else if (code === 'LEASE_ACTIVE') setError('Another worker is still processing this request. Wait for its lease to expire.');
       else if (code === 'NEW_CREDIT_BELOW_MINIMUM') setError('New credit is below the €100 issuance minimum. Review and deny, or wait for the guest to pay more.');
       else if (code === 'CANCELLED_BY_OTHER_FLOW') setError('The reservation was already cancelled outside this flow. Review manually.');
@@ -101,7 +131,7 @@ export default function OpsCreditRequests() {
   return (
     <main className="mx-auto w-full max-w-5xl px-4 py-8 md:py-12">
       <div className="flex items-center justify-between gap-4">
-        <h1 className="text-xl font-semibold text-stone-900 md:text-2xl">Credit Requests</h1>
+        <h1 className="text-xl font-semibold text-stone-900 md:text-2xl">Guest requests</h1>
         <span className="rounded-full bg-stone-100 px-3 py-1 text-sm text-stone-700" data-testid="credit-pending-count">
           {counts.pending} pending · {counts.processing} processing · {counts.needsReview} review
         </span>
@@ -140,7 +170,11 @@ export default function OpsCreditRequests() {
                 className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-stone-50"
               >
                 <span className="text-sm text-stone-800">
-                  {item.destinationKey || 'stay'} · {item.reasonCode || 'no reason'}
+                  <span className="mr-2 rounded bg-stone-100 px-2 py-0.5 text-xs font-medium text-stone-700" data-testid="request-type">
+                    {TYPE_LABEL[item.requestType] || 'Credit'}{item.origin === 'winter_choice' ? ' · winter' : ''}
+                  </span>
+                  {item.guestName || item.destinationKey || 'stay'} · {fmtRange(item.stay)}
+                  {item.requestedDates ? <span className="ml-1">→ {fmtRange(item.requestedDates)}</span> : null}
                   {item.approvedAmounts ? (
                     <span className="ml-2 text-xs text-stone-500">
                       approved {fmtEuro(item.approvedAmounts.newCreditCents)} new +{' '}
@@ -163,7 +197,43 @@ export default function OpsCreditRequests() {
         </ul>
       )}
 
-      {selected && (
+      {selected && selected.requestType === 'date_change' && (
+        <div className="mt-8 rounded-lg border border-stone-200 bg-white p-4 md:p-6" data-testid="date-change-detail">
+          <h2 className="text-lg font-semibold text-stone-900">Date change request</h2>
+          <dl className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div><dt className="text-xs text-stone-500">Status</dt><dd className="text-sm text-stone-900">{selected.status}</dd></div>
+            <div><dt className="text-xs text-stone-500">Guest</dt><dd className="text-sm text-stone-900">{selected.booking?.guestName || '—'}</dd></div>
+            <div><dt className="text-xs text-stone-500">Accommodation</dt><dd className="text-sm text-stone-900">{selected.dateChange?.propertyName || '—'}</dd></div>
+            <div><dt className="text-xs text-stone-500">Reservation status</dt><dd className="text-sm text-stone-900">{selected.booking?.status || '—'}</dd></div>
+            <div><dt className="text-xs text-stone-500">Old dates</dt><dd className="text-sm text-stone-900" data-testid="date-change-old">{fmtRange(selected.dateChange?.oldDates)}</dd></div>
+            <div><dt className="text-xs text-stone-500">New dates</dt><dd className="text-sm font-semibold text-stone-900" data-testid="date-change-new">{fmtRange(selected.dateChange?.newDates)}</dd></div>
+            <div><dt className="text-xs text-stone-500">Booking total paid</dt><dd className="text-sm text-stone-900">{selected.dateChange?.paidTotalCents != null ? fmtEuro(selected.dateChange.paidTotalCents) : '—'}</dd></div>
+            <div>
+              <dt className="text-xs text-stone-500">Current price of new dates (information only)</dt>
+              <dd className="text-sm text-stone-900" data-testid="date-change-price">{selected.dateChange?.newDatesPriceCents != null ? fmtEuro(selected.dateChange.newDatesPriceCents) : '—'}</dd>
+            </div>
+          </dl>
+          <p className="mt-3 text-sm text-stone-600">No extra charge and no refund: the guest keeps the price already paid.</p>
+          {selected.status === 'pending' && selected.dateChange?.availableNow === false && (
+            <p className="mt-3 rounded-md bg-amber-50 p-3 text-sm text-amber-900" data-testid="date-change-unavailable">
+              The new dates are no longer available. Accepting will change nothing.
+            </p>
+          )}
+          {selected.decisionNotification?.status && (
+            <p className="mt-3 text-sm text-stone-600">Guest email: {selected.decisionNotification.status}</p>
+          )}
+          <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+            <button type="button" disabled={busy || selected.status !== 'pending'} onClick={() => act('approve')} className="inline-flex justify-center rounded-md bg-stone-900 px-6 py-2.5 font-medium text-white hover:bg-stone-800 disabled:opacity-50" data-testid="date-change-accept">
+              Accept new dates
+            </button>
+            <button type="button" disabled={busy || selected.status !== 'pending'} onClick={() => act('deny')} className="inline-flex justify-center rounded-md border border-stone-300 px-6 py-2.5 font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50" data-testid="date-change-deny">
+              Deny
+            </button>
+          </div>
+        </div>
+      )}
+
+      {selected && selected.requestType !== 'date_change' && (
         <div className="mt-8 rounded-lg border border-stone-200 bg-white p-4 md:p-6" data-testid="credit-request-detail">
           <h2 className="text-lg font-semibold text-stone-900">Request detail</h2>
           <dl className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -259,6 +329,28 @@ export default function OpsCreditRequests() {
             </button>
           </div>
         </div>
+      )}
+      {kept && (
+        <section className="mt-10" data-testid="winter-kept-list">
+          <h2 className="text-lg font-semibold text-stone-900">Kept winter bookings</h2>
+          <p className="mt-1 text-sm text-stone-500">Guests who confirmed they understand the winter conditions and keep their booking.</p>
+          {kept.length === 0 ? (
+            <p className="mt-3 text-sm text-stone-500">None yet.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-stone-200 rounded-lg border border-stone-200 bg-white">
+              {kept.map((row) => (
+                <li key={row.bookingId} className="flex flex-col gap-1 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <span className="text-sm text-stone-800">
+                    {row.guestName || 'Guest'} · {row.wholeValley ? 'Whole Valley' : row.propertyName || 'Valley'} · {fmtRange(row)}
+                  </span>
+                  <span className="text-xs text-stone-500">
+                    confirmed {new Date(row.acknowledgedAt).toLocaleString('en-GB', { timeZone: 'Europe/Sofia', dateStyle: 'medium', timeStyle: 'short' })} · text v{row.textVersion} · {String(row.locale).toUpperCase()}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       )}
     </main>
   );

@@ -111,7 +111,14 @@ const cancellationSettlementSchema = new mongoose.Schema(
      * Batch 3: compensation issuance is deferred until AFTER the cancellation
      * is durably persisted (cleared once the voucher is issued).
      */
-    creditIssuancePending: { type: Boolean, default: null }
+    creditIssuancePending: { type: Boolean, default: null },
+
+    /**
+     * Credit issuance minimum applied to THIS internal conversion. Set only by
+     * the server approval orchestrator (Valley winter choice: lower minimum);
+     * absent means the standard EUR 100 minimum.
+     */
+    minimumCreditAmountCents: { type: Number, default: null, min: [1, 'minimumCreditAmountCents must be positive'] }
   },
   { _id: false }
 );
@@ -593,6 +600,23 @@ const bookingSchema = new mongoose.Schema({
   },
   cancellationSettlement: {
     type: cancellationSettlementSchema,
+    default: undefined
+  },
+  /**
+   * Valley winter choice: the guest confirmed they understand the winter
+   * conditions and keep the booking. Exact statement and copy version kept.
+   */
+  winterAcknowledgement: {
+    type: new mongoose.Schema(
+      {
+        acknowledgedAt: { type: Date, required: true },
+        textVersion: { type: Number, required: true, min: 1 },
+        locale: { type: String, enum: ['en', 'bg'], required: true },
+        statement: { type: String, required: true, maxlength: 500 },
+        accessTokenId: { type: mongoose.Schema.Types.ObjectId, default: null }
+      },
+      { _id: false }
+    ),
     default: undefined
   },
   /** Permanent source-operation fence: only its REBOOK may consume this booking. */

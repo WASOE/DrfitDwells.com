@@ -32,17 +32,22 @@ function valleyWinterLocale(stay) {
 /**
  * Subject and paragraphs for the winter block. Link paragraphs are
  * `{ text, href }` objects; the composer renders them as a sentence followed
- * by a clickable URL.
+ * by a clickable URL. With a personal booking-choice link (`choiceUrl`), the
+ * "other dates" WhatsApp line becomes one button (`{ button: true, ... }`).
  */
-function valleyWinterEmail(stay) {
+function valleyWinterEmail(stay, { choiceUrl = null } = {}) {
   const locale = valleyWinterLocale(stay);
   const copy = preparation.email[locale];
+  const choice = choiceUrl
+    ? { button: true, text: preparation.choices[locale].emailButton, href: choiceUrl }
+    : { text: copy.whatsappLead, href: preparation.whatsappUrl };
   return {
     locale,
     subject: copy.subject,
+    choiceLink: Boolean(choiceUrl),
     paragraphs: [
       ...copy.paragraphs,
-      { text: copy.whatsappLead, href: preparation.whatsappUrl },
+      choice,
       { text: copy.guideLead, href: absoluteUrl(preparation.guidePaths[locale]) }
     ]
   };

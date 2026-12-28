@@ -394,8 +394,14 @@ test('winter notice is T-3 only: confirmation, access, summer and Cabin keep mas
     booking: await insertBooking({ cabinTypeId, unitId, overrides: { ...WINTER, legalAcceptance: { locale: 'bg' } } }),
     purpose: 'confirmation'
   });
-  noWinter(winterConfirmation);
-  assert.match(winterConfirmation.text, /Kitchen, toilets, and hot showers are in the shared Stone House\./);
+  // Release B: winter confirmations carry no winter block, but use the winter
+  // facility lines (no toilet / hot-shower promise) and template version 2.
+  assert.equal(winterConfirmation.ok, true);
+  assert.equal(winterConfirmation.templateVersion, 2);
+  assert.equal(winterConfirmation.winterPreparationVersion, null);
+  assert.doesNotMatch(winterConfirmation.text, /Winter at The Valley|valley-winter|wa\.me|[\u0400-\u04ff]/);
+  assert.doesNotMatch(winterConfirmation.text, /hot shower/i);
+  assert.match(winterConfirmation.text, /The kitchen is in the shared Stone House\./);
 
   const summer = await composeArrivalGuestEmail({
     booking: await insertBooking({ cabinTypeId, unitId, overrides: SUMMER }),
