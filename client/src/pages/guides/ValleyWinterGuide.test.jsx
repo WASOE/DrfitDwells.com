@@ -81,6 +81,8 @@ describe('Valley winter guide for booked guests', () => {
       'pages/WinterBookingChoices.jsx',
       'pages/guides/CabinPublicGuide.jsx',
       'pages/guides/PublicArrivalGuideTemplate.jsx',
+      // Owner decision (28 Dec 2026): permanent winter button on /guides/the-valley.
+      'pages/guides/ValleyGuestGuideLayout.jsx',
       'pages/guides/ValleyWinterGuide.jsx'
     ]);
   });

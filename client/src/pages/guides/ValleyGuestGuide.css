@@ -12,6 +12,41 @@
   }
 }
 
+/* —— Winter guide link (lighter than the main actions below) —— */
+
+.valley-guest-guide__winter-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  box-sizing: border-box;
+  margin-top: 18px;
+  padding: 10px 14px;
+  border: 1px solid rgba(28, 25, 23, 0.2);
+  border-radius: 8px;
+  background: #fff;
+  color: #1c1917;
+  font-family: var(--valley-font-primary, 'Montserrat', sans-serif);
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: center;
+  text-decoration: none;
+  touch-action: manipulation;
+}
+
+.valley-guest-guide__winter-link:hover {
+  background: #fafaf9;
+  border-color: rgba(129, 136, 122, 0.5);
+}
+
+.valley-guest-guide__winter-link:focus-visible {
+  outline: 2px solid var(--valley-accent, #81887a);
+  outline-offset: 2px;
+}
+
 /* —— Top action area (hierarchy: navigate → call/whatsapp → print) —— */
 
 .valley-guest-guide__actions.public-guide-sticky-actions {
