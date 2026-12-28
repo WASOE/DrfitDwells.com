@@ -629,10 +629,30 @@ async function syncArrivalAutomationForBooking({
   }
 }
 
+/**
+ * Resync both streams after a booking change (dates, status, reassignment).
+ * The T-3 sync cancels every active arrival job of the booking, including the
+ * T-24h access job, so the access stream must be resynced under the same
+ * schedule generation, exactly as the booking handoff does. Without this an
+ * accepted date change left no access-code email for the new dates.
+ */
+async function syncArrivalAndAccessForBooking({ bookingId, reason = 'sync', now = new Date() } = {}) {
+  const result = await syncArrivalAutomationForBooking({ bookingId, reason, now });
+  if (!result?.ran || result.scheduleGeneration == null) return { result, access: null };
+  const { syncAccessArrivalAutomationForBooking } = require('./arrivalAccessScheduler');
+  const access = await syncAccessArrivalAutomationForBooking({
+    bookingId,
+    scheduleGeneration: result.scheduleGeneration,
+    reason,
+    now
+  });
+  return { result, access };
+}
+
 function fireAndForgetSync(bookingId, reason) {
   if (!isArrivalAutomationAuthorized()) return;
   Promise.resolve()
-    .then(() => syncArrivalAutomationForBooking({ bookingId, reason }))
+    .then(() => syncArrivalAndAccessForBooking({ bookingId, reason }))
     .catch((err) => {
       logLine('error', 'async_sync_failed', {
         bookingId: String(bookingId),
@@ -643,6 +663,7 @@ function fireAndForgetSync(bookingId, reason) {
 
 module.exports = {
   syncArrivalAutomationForBooking,
+  syncArrivalAndAccessForBooking,
   fireAndForgetSync,
   cancelActiveArrivalJobs,
   markCommunicated,

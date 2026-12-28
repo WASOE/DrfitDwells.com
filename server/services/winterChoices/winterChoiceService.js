@@ -403,6 +403,7 @@ async function issueWinterChoiceLinkForGroup(locationBooking, { now = new Date()
 async function listWinterAcknowledgements({ now = new Date(), limit = 200 } = {}) {
   const rows = await Booking.find({
     'winterAcknowledgement.acknowledgedAt': { $exists: true },
+    status: { $in: ['pending', 'confirmed'] },
     checkOut: { $gte: moment.tz(now, PROPERTY_TIMEZONE).startOf('day').toDate() }
   }).sort({ checkIn: 1 }).limit(limit).lean();
   return Promise.all(rows.map(async (b) => {
@@ -420,6 +421,24 @@ async function listWinterAcknowledgements({ now = new Date(), limit = 200 } = {}
       statement: b.winterAcknowledgement.statement
     };
   }));
+}
+
+/**
+ * Amount paid so far from the existing payment records (the authoritative
+ * convertible-value breakdown: settled cash incl. installments, redeemed
+ * vouchers and stay credit, minus confirmed refunds). null = cannot be proven.
+ */
+async function provenPaidSoFarCents(booking) {
+  try {
+    const { computeConvertibleValueBreakdown } = require('../creditRequests/convertibleValueService');
+    const b = await computeConvertibleValueBreakdown({ booking });
+    if (!b?.ok) return null;
+    const cents = (b.settledCashCents || 0) + (b.redeemedVoucherCents || 0) +
+      (b.redeemedStayCreditCents || 0) - (b.confirmedRefundCents || 0);
+    return Number.isInteger(cents) && cents >= 0 ? cents : null;
+  } catch {
+    return null;
+  }
 }
 
 /** OPS detail for a date change: old/new dates, availability now, price of the new dates (information only). */
@@ -455,7 +474,8 @@ async function getDateChangeDetail(request) {
       { checkIn: sofiaDay(booking.checkIn), checkOut: sofiaDay(booking.checkOut) },
     newDates: { checkIn, checkOut },
     currentBookingDates: { checkIn: sofiaDay(booking.checkIn), checkOut: sofiaDay(booking.checkOut) },
-    paidTotalCents: Number.isFinite(Number(booking.totalPrice)) ? Math.round(Number(booking.totalPrice) * 100) : null,
+    bookingTotalCents: Number.isFinite(Number(booking.totalPrice)) ? Math.round(Number(booking.totalPrice) * 100) : null,
+    paidSoFarCents: await provenPaidSoFarCents(booking),
     newDatesPriceCents,
     availableNow,
     guest: {

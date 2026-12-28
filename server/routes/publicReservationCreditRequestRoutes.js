@@ -58,9 +58,14 @@ async function resolveOrReply(req, res, options) {
   return resolved;
 }
 
+/** The winter credit choice needs both credit flags: requests AND OPS approval. */
+function winterCreditEnabled() {
+  return creditRequestsEnabled() && featureFlags.isReservationCreditApprovalEnabled();
+}
+
 async function winterStateFor(booking, state) {
   return winterChoices.getWinterChoiceState(booking, {
-    creditEligible: creditRequestsEnabled() && Boolean(state?.view?.eligible)
+    creditEligible: winterCreditEnabled() && Boolean(state?.view?.eligible)
   });
 }
 
@@ -174,6 +179,9 @@ router.post('/reservation-credit-request/:token', tokenLimiter, async (req, res)
     // offers it (Valley winter stay); this is what lowers the issuance minimum.
     let origin = null;
     if (body.flow === 'winter_choice') {
+      if (!winterCreditEnabled()) {
+        return res.status(409).json({ success: false, code: 'NOT_ELIGIBLE', reasons: ['CREDIT_APPROVAL_DISABLED'] });
+      }
       const winter = await winterStateFor(resolved.booking, await getStateForBooking(resolved.booking));
       if (!winter?.choices?.credit?.available) {
         return res.status(409).json({ success: false, code: 'NOT_ELIGIBLE', reasons: [] });

@@ -590,3 +590,53 @@ test('winter Valley booking confirmation no longer promises hot showers; summer 
   assert.match(s.text, /Kitchen, toilets, and hot showers are in the shared Stone House\./);
   assert.equal(s.templateVersion, 1);
 });
+
+// ---------------------------------------------------------------- fix round
+
+test('credit choice needs BOTH credit flags; the server refuses the winter credit otherwise', async () => {
+  const booking = await makeBooking(await valleyCabin());
+  const token = await tokenFor(booking);
+  process.env.RESERVATION_CREDIT_APPROVAL_ENABLED = '0';
+  const page = await request(app).get(`/api/public/reservation-credit-request/${token}`);
+  assert.equal(page.body.data.winter.choices.credit.available, false);
+  assert.equal(page.body.data.winter.choices.keep.available, true);
+  const refused = await request(app).post(`/api/public/reservation-credit-request/${token}`).send({ flow: 'winter_choice' });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.body.reasons, ['CREDIT_APPROVAL_DISABLED']);
+  assert.equal(await ReservationCreditRequest.countDocuments({}), 0);
+  process.env.RESERVATION_CREDIT_APPROVAL_ENABLED = '1';
+  process.env.RESERVATION_CREDIT_REQUESTS_ENABLED = '0';
+  assert.equal((await request(app).get(`/api/public/reservation-credit-request/${token}`)).body.data.winter.choices.credit.available, false);
+  process.env.RESERVATION_CREDIT_REQUESTS_ENABLED = '1';
+  assert.equal((await request(app).get(`/api/public/reservation-credit-request/${token}`)).body.data.winter.choices.credit.available, true);
+});
+
+test('OPS date change shows booking total and paid so far separately; unproven payment is null (Unknown)', async () => {
+  const cabin = await valleyCabin();
+  const paid = await makeBooking(cabin, { totalPrice: 300, stripePaidAmountCents: 9000 });
+  const r1 = await winterChoices.requestDateChange({ booking: paid, checkIn: addDays(formatSofiaDateOnly(paid.checkIn), 6) });
+  const d1 = (await request(app).get(`/api/ops/reservations/credit-requests/${r1.request._id}`)).body.data.dateChange;
+  assert.equal(d1.bookingTotalCents, 30000);
+  assert.equal(d1.paidSoFarCents, 9000);
+  assert.equal('paidTotalCents' in d1, false);
+
+  const unknown = await makeBooking(cabin, {
+    checkIn: addDays(winterDay(), 12), totalPrice: 300, stripePaidAmountCents: null,
+    guestInfo: { firstName: 'U', lastName: 'U', email: 'u@example.test' }
+  });
+  const r2 = await winterChoices.requestDateChange({ booking: unknown, checkIn: addDays(formatSofiaDateOnly(unknown.checkIn), 6) });
+  const d2 = (await request(app).get(`/api/ops/reservations/credit-requests/${r2.request._id}`)).body.data.dateChange;
+  assert.equal(d2.bookingTotalCents, 30000);
+  assert.equal(d2.paidSoFarCents, null);
+});
+
+test('kept list shows only pending or confirmed bookings; cancelled ones disappear', async () => {
+  const cabin = await valleyCabin();
+  const a = await makeBooking(cabin);
+  const b = await makeBooking(cabin, { checkIn: addDays(winterDay(), 10), status: 'pending', guestInfo: { email: 'b@example.test' } });
+  const c = await makeBooking(cabin, { checkIn: addDays(winterDay(), 20), guestInfo: { email: 'c@example.test' } });
+  for (const booking of [a, b, c]) assert.equal((await winterChoices.keepBooking({ booking, locale: 'en' })).ok, true);
+  await Booking.updateOne({ _id: c._id }, { $set: { status: 'cancelled' } });
+  const ids = (await request(app).get('/api/ops/reservations/winter-acknowledgements')).body.data.items.map((r) => r.bookingId);
+  assert.deepEqual(ids.sort(), [String(a._id), String(b._id)].sort());
+});
