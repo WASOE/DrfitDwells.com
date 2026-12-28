@@ -804,3 +804,29 @@ test('deploy links a fresh release and a rollback to the same uploads store', ()
   fs.writeFileSync(path.join(fresh, 'uploads', 'later.jpg'), 'LATER');
   assert.equal(fs.readFileSync(path.join(rollback, 'uploads', 'later.jpg'), 'utf8'), 'LATER');
 });
+
+test('Valley winter Release A: arrival worker moved to a new release directory is accepted unchanged', () => {
+  const NEW_ROOT = '/home/illoc/releases/api-dce456f0000000000000000000000000000000000';
+  const OLD_ROOT = '/home/illoc/releases/api-cb1b11e3-arrival';
+  const moved = fixture();
+  const arrival = moved.apps.find(app => app.name === 'driftdwells-arrival-automation-worker');
+  arrival.pm2_env.pm_exec_path = `${NEW_ROOT}/server/scripts/runArrivalAutomationWorker.js`;
+  assert.equal(assertWorkerTopology(moved.apps).length, 6);
+  assert.equal(validateTopology(moved).length, 6);
+
+  // The checks are not weakened: old and new arrival workers together are refused,
+  const both = fixture([{ name: 'driftdwells-arrival-automation-worker-old',
+    exec: `${OLD_ROOT}/server/scripts/runArrivalAutomationWorker.js` }]);
+  assert.throws(() => assertWorkerTopology(both.apps), /missing or duplicated: arrival/);
+  // and so are wrong worker flags or missing runtime health on the new release.
+  const flags = fixture();
+  const flagged = flags.apps.find(app => app.name === 'driftdwells-arrival-automation-worker');
+  flagged.pm2_env.pm_exec_path = `${NEW_ROOT}/server/scripts/runArrivalAutomationWorker.js`;
+  flagged.pm2_env.ARRIVAL_EMAIL_V2 = '0';
+  assert.throws(() => assertWorkerTopology(flags.apps));
+  const unhealthy = fixture();
+  const stale = unhealthy.apps.find(app => app.name === 'driftdwells-arrival-automation-worker');
+  stale.pm2_env.pm_exec_path = `${NEW_ROOT}/server/scripts/runArrivalAutomationWorker.js`;
+  delete stale.arrivalHealth;
+  assert.throws(() => assertWorkerTopology(unhealthy.apps));
+});
