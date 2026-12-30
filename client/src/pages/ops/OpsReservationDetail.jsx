@@ -1305,6 +1305,7 @@ export default function OpsReservationDetail() {
 
         <ReassignmentSummaryCard
           reservationId={id}
+          reservationStatus={reservationStatus}
           reassignment={data.reassignment || null}
           canRecordPayment={canReassignReservation(session)}
           onRecorded={async () => {

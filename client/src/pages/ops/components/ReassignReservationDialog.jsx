@@ -31,6 +31,8 @@ export function reassignmentError(error) {
     PRICE_DIFFERENCE_CHANGED: 'The destination price changed. Refresh and review the price difference.',
     UPGRADE_SETTLEMENT_NOT_APPLICABLE: 'The destination price changed. Refresh and review the price difference.',
     DOWNGRADE_NOT_APPLICABLE: 'The destination price changed. Refresh and review the price difference.',
+    REASSIGNMENT_DIFFERENCE_OUTSTANDING: 'Mark the outstanding upgrade difference as paid before reassigning this reservation again.',
+    SPLIT_PAYMENT_OPEN: 'This reservation still has unpaid instalments. Reassign it after they are settled.',
     STAY_CHANGE_IDEMPOTENCY_INDEX_MISSING: 'Reassignment is unavailable: the required inventory configuration needs administrator review.'
   };
   if (error?.response?.status === 403) return 'You do not have permission to reassign reservations.';
@@ -144,7 +146,7 @@ export default function ReassignReservationDialog({ open, reservationId, sourceL
       onClose={close}
       dismissible={!busy}
       title="Reassign reservation"
-      description="Move this reservation to another accommodation type for the same guests and dates. Original payments and payment history stay linked. No guest notification is sent."
+      description="Move this reservation to another accommodation type for the same guests and dates. Original payments and payment history stay linked. No move or booking confirmation email is sent; scheduled guest messages continue for the new accommodation, including corrected arrival details if they were already sent."
       mobileSheet
       footer={<>
         <OpsButton variant="secondary" disabled={busy} onClick={close}>Cancel</OpsButton>

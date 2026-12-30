@@ -159,4 +159,13 @@ describe('reservation reassignment', () => {
       targetCabinId: 'cheap', downgradeDifferenceCents: 5000
     })));
   });
+
+  it('explains why a replacement with an unpaid upgrade difference cannot move again', async () => {
+    opsReadAPI.rebookCandidates.mockRejectedValue({
+      response: { status: 409, data: { details: { code: 'REASSIGNMENT_DIFFERENCE_OUTSTANDING' } } }
+    });
+    render(<ReassignReservationDialog open reservationId="source" onClose={vi.fn()} onSuccess={vi.fn()} />);
+    await screen.findByText(/Mark the outstanding upgrade difference as paid/);
+    expect(screen.getByRole('button', { name: 'Confirm reassignment' })).toBeDisabled();
+  });
 });

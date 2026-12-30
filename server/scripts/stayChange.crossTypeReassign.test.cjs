@@ -28,6 +28,7 @@ const AvailabilityBlock = require('../models/AvailabilityBlock');
 const AuditEvent = require('../models/AuditEvent');
 const ManualReviewItem = require('../models/ManualReviewItem');
 const OpsUser = require('../models/OpsUser');
+const BookingInstallment = require('../models/BookingInstallment');
 const ScheduledMessageJob = require('../models/ScheduledMessageJob');
 const MessageAutomationRule = require('../models/MessageAutomationRule');
 const {
@@ -191,7 +192,8 @@ test.beforeEach(async () => {
     UnitNightClaim.deleteMany({}), CabinType.deleteMany({}), Unit.deleteMany({}), Cabin.deleteMany({}),
     Payment.deleteMany({}), AvailabilityBlock.deleteMany({}), AuditEvent.collection.deleteMany({}),
     ManualReviewItem.deleteMany({}), OpsUser.deleteMany({}),
-    ScheduledMessageJob.deleteMany({}), MessageAutomationRule.deleteMany({})
+    ScheduledMessageJob.deleteMany({}), MessageAutomationRule.deleteMany({}),
+    BookingInstallment.collection.deleteMany({})
   ]);
   await cutover.ensureR1IndexesForTests();
 });
@@ -336,12 +338,12 @@ test('chained: A-Frame -> Luxury (paid upgrade) -> back to A-Frame keeps paid va
     upgradeSettlement: 'revolut', additionalChargeCents: 10000, ctx: adminCtx()
   });
 
-  // Before the difference is received, only the original 200 carries over.
-  let preview = await getRebookCandidatesReadModel(up.targetBookingId, adminCtx());
-  assert.equal(preview.transferableValueCents, 20000);
+  // Before the difference is received the replacement cannot move again.
+  await assert.rejects(() => getRebookCandidatesReadModel(up.targetBookingId, adminCtx()),
+    err => codeOf(err) === 'REASSIGNMENT_DIFFERENCE_OUTSTANDING');
 
   await recordRebookDifferencePayment({ bookingId: up.targetBookingId, method: 'revolut', ctx: adminCtx() });
-  preview = await getRebookCandidatesReadModel(up.targetBookingId, adminCtx());
+  const preview = await getRebookCandidatesReadModel(up.targetBookingId, adminCtx());
   assert.equal(preview.contractualTotalCents, 30000);
   assert.equal(preview.transferableValueCents, 30000);
   assert.ok(preview.candidates.some(c => c.targetUnitId === String(aFrame.units[0]._id)), 'original unit is free again');
@@ -653,4 +655,97 @@ test('reporting: channel of the original sale is kept for the replacement (JS an
   const insights = await aggregateInsightsBookings({ propertyKind: 'valley', from, to, revenueBasis: 'checkIn', channel: 'website', status: 'active' });
   assert.deepEqual(insights.rows.map(r => r.bookingId), [moved.targetBookingId]);
   assert.equal(insights.rows[0].channel, 'website');
+});
+
+// ---------------------------------------------------------------------------
+// Independent review findings (PR #119)
+// ---------------------------------------------------------------------------
+
+test('review M1: a replacement with an outstanding upgrade difference cannot be reassigned until it is paid', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const other = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  const up = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('m1-up'),
+    upgradeSettlement: 'bank_transfer', additionalChargeCents: 10000, ctx: adminCtx()
+  });
+  await assert.rejects(() => getRebookCandidatesReadModel(up.targetBookingId, adminCtx()),
+    err => codeOf(err) === 'REASSIGNMENT_DIFFERENCE_OUTSTANDING');
+  await assert.rejects(() => rebookReservation({
+    bookingId: up.targetBookingId, targetCabinId: other._id, idempotencyKey: idem('m1-again'), ctx: adminCtx()
+  }), err => codeOf(err) === 'REASSIGNMENT_DIFFERENCE_OUTSTANDING');
+  assert.equal(await StayChange.countDocuments({ bookingId: up.targetBookingId }), 0);
+  assert.equal((await Booking.findById(up.targetBookingId).lean()).status, 'confirmed');
+
+  await recordRebookDifferencePayment({ bookingId: up.targetBookingId, method: 'bank_transfer', ctx: adminCtx() });
+  const again = await rebookReservation({
+    bookingId: up.targetBookingId, targetCabinId: other._id, idempotencyKey: idem('m1-ok'), ctx: adminCtx()
+  });
+  assert.equal(again.settlementType, 'equal_price');
+  assert.equal(again.money.transferredValueCents, 30000);
+  const r2 = await Booking.findById(again.targetBookingId).lean();
+  assert.equal(r2.status, 'confirmed');
+  assert.equal(await classify(r2._id), 'paid');
+});
+
+test('review m1: no difference payment while a reassignment owns the booking', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  const up = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('m1b'),
+    upgradeSettlement: 'revolut', additionalChargeCents: 10000, ctx: adminCtx()
+  });
+  await Booking.updateOne({ _id: up.targetBookingId }, { $set: { rebookSourceOwnerId: new mongoose.Types.ObjectId() } });
+  await assert.rejects(() => recordRebookDifferencePayment({ bookingId: up.targetBookingId, method: 'revolut', ctx: adminCtx() }),
+    err => codeOf(err) === 'REASSIGNMENT_IN_PROGRESS');
+  assert.equal(await Payment.countDocuments({ reservationId: up.targetBookingId }), 0);
+});
+
+test('review m2: a recorded difference does not mark a partly paid replacement as paid', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200, paid: false });
+  const pi = `pi_xt_${crypto.randomBytes(6).toString('hex')}`;
+  await Booking.updateOne({ _id: booking._id }, { $set: { stripePaidAmountCents: 5000, paymentMethod: 'stripe', stripePaymentIntentId: pi } });
+  await Payment.create({ reservationId: booking._id, provider: 'stripe', providerReference: pi, status: 'paid', amount: 50, currency: 'eur', source: 'webhook' });
+  const up = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('m2'),
+    upgradeSettlement: 'bank_transfer', additionalChargeCents: 10000, ctx: adminCtx()
+  });
+  assert.equal(await classify(up.targetBookingId), 'partial');
+  await recordRebookDifferencePayment({ bookingId: up.targetBookingId, method: 'bank_transfer', ctx: adminCtx() });
+  assert.equal(await classify(up.targetBookingId), 'partial', '50 + 100 of 300 is not paid');
+  assert.equal((await getReservationDetailReadModel(up.targetBookingId)).paymentStatus, 'partial');
+});
+
+test('review m3: retrying a completed reassignment restores missing guest scheduling', withArrivalAutomation(async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  const args = { bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('m3'),
+    upgradeSettlement: 'complimentary', waiveUpgradeCents: 10000, ctx: adminCtx() };
+  const first = await rebookReservation(args);
+  await ScheduledMessageJob.deleteMany({ bookingId: first.targetBookingId }); // simulate interrupted projection
+  const retry = await rebookReservation(args);
+  assert.equal(retry.targetBookingId, first.targetBookingId);
+  assert.equal(await ScheduledMessageJob.countDocuments({ bookingId: first.targetBookingId, ruleKey: ARRIVAL_RULE, status: 'scheduled' }), 1);
+}));
+
+test('split payment: unpaid instalments block reassignment; settled instalments do not', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  await BookingInstallment.collection.insertMany([
+    { bookingId: booking._id, sequence: 1, status: 'paid', amountCents: 10000 },
+    { bookingId: booking._id, sequence: 2, status: 'scheduled', amountCents: 10000 }
+  ]);
+  const args = { bookingId: booking._id, targetCabinId: luxury._id, upgradeSettlement: 'complimentary', waiveUpgradeCents: 10000, ctx: adminCtx() };
+  await assert.rejects(() => rebookReservation({ ...args, idempotencyKey: idem('split-open') }),
+    err => codeOf(err) === 'SPLIT_PAYMENT_OPEN');
+  assert.equal(await StayChange.countDocuments(), 0);
+  await BookingInstallment.collection.updateOne({ bookingId: booking._id, sequence: 2 }, { $set: { status: 'paid' } });
+  const ok = await rebookReservation({ ...args, idempotencyKey: idem('split-done') });
+  assert.equal(ok.status, 'completed');
 });

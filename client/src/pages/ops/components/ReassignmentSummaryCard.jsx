@@ -33,7 +33,7 @@ function Fact({ label, children }) {
 }
 
 /** Cross-type reassignment facts on either side of the move, plus recording a received upgrade difference. */
-export default function ReassignmentSummaryCard({ reservationId, reassignment, canRecordPayment, onRecorded }) {
+export default function ReassignmentSummaryCard({ reservationId, reservationStatus, reassignment, canRecordPayment, onRecorded }) {
   const [open, setOpen] = useState(false);
   const [method, setMethod] = useState('');
   const [reference, setReference] = useState('');
@@ -44,7 +44,7 @@ export default function ReassignmentSummaryCard({ reservationId, reassignment, c
   const r = reassignment;
   const isReplacement = r.role === 'replacement';
   const difference = r.difference;
-  const outstanding = Boolean(isReplacement && difference && !difference.paid);
+  const outstanding = Boolean(isReplacement && difference && !difference.paid && reservationStatus !== 'cancelled');
 
   const openModal = () => {
     setMethod(difference?.agreedMethod || '');

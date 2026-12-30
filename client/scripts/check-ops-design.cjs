@@ -103,6 +103,8 @@ const MIGRATED_OPS_FILES = [
   'src/pages/ops/cabins/CabinUnitsEditor.jsx',
   'src/pages/ops/components/MoveUnitDialog.jsx',
   'src/pages/ops/components/MoveUnitDialog.css',
+  'src/pages/ops/components/ReassignReservationDialog.jsx',
+  'src/pages/ops/components/ReassignmentSummaryCard.jsx',
   'src/pages/ops/components/OpsEmailPreviewModal.jsx',
   'src/pages/ops/components/OpsWhatsappPreviewModal.jsx',
   'src/pages/ops/components/OpsMessagePreview.css',

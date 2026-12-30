@@ -64,6 +64,11 @@ async function recordRebookDifferencePayment({ bookingId, method, reference = nu
   if (booking.status === 'cancelled') {
     throw conflict('RESERVATION_CANCELLED', 'Cannot record a difference payment on a cancelled reservation');
   }
+  // A reassignment in progress has already snapshotted this booking's coverage.
+  // (A new reassignment cannot start while the difference is outstanding.)
+  if (booking.rebookSourceOwnerId) {
+    throw conflict('REASSIGNMENT_IN_PROGRESS', 'This reservation is being reassigned; no payment was recorded');
+  }
   const sc = await StayChange.findById(booking.settledByStayChangeId).lean();
   if (!sc || sc.kind !== REBOOK_KIND || sc.status !== 'completed' ||
       String(sc.targetBookingId) !== String(booking._id)) {

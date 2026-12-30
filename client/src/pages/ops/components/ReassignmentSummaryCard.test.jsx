@@ -57,4 +57,9 @@ describe('reassignment summary', () => {
     expect(screen.queryByRole('button', { name: 'Mark difference as paid' })).toBeNull();
     expect(screen.getByRole('link', { name: 'replacement reservation' })).toHaveAttribute('href', '/ops/reservations/repl');
   });
+
+  it('offers no payment action on a cancelled replacement', () => {
+    renderCard({ reassignment: replacement, reservationStatus: 'cancelled', canRecordPayment: true });
+    expect(screen.queryByRole('button', { name: 'Mark difference as paid' })).toBeNull();
+  });
 });

@@ -65,6 +65,9 @@ const {
   PROMO_REASON
 } = require('./rebookPromoEligibility');
 const { assertRebookEnabled } = require('./rebookWriteGate');
+const { differenceSummary } = require('./rebookDifferencePaymentService');
+const BookingInstallment = require('../../models/BookingInstallment');
+const TERMINAL_INSTALLMENT_STATUSES = Object.freeze(['paid', 'voided', 'cancelled', 'waived']);
 const KIND = REBOOK_KIND;
 const ELIGIBLE_STATUSES = Object.freeze(['pending', 'confirmed']);
 const MRI_CATEGORY = 'stay_change_rebook_reconciliation';
@@ -670,12 +673,15 @@ async function projectGuestCommunications(sc) {
   }));
   try {
     const orchestrator = require('../messaging/messageOrchestrator');
+    // Independent: a failure on the source must not block the replacement.
     Promise.resolve()
       .then(() => orchestrator.notifyBookingStatusChange({
         bookingId: sc.bookingId, previousStatus: 'confirmed', nextStatus: 'cancelled', transitionKind: 'rebook_source'
       }))
+      .catch(e => log('messaging_source_hook_error', e));
+    Promise.resolve()
       .then(() => orchestrator.notifyBookingCreated({ bookingId: sc.targetBookingId }))
-      .catch(e => log('messaging_hook_error', e));
+      .catch(e => log('messaging_target_hook_error', e));
   } catch (e) {
     log('messaging_hook_require_error', e);
   }
@@ -1196,6 +1202,8 @@ async function reconcileRebookStayChange(stayChangeId, ctx = {}) {
   }
   await assertSourceOperationOwnership(sc);
   if (sc.status === 'completed') {
+    // Idempotent: repairs communications if the completing call was interrupted.
+    await projectGuestCommunications(sc);
     return toResult(sc, { changed: false, resumed: true });
   }
   if (sc.status === 'needs_reconciliation') {
@@ -1775,6 +1783,36 @@ async function assertRebookSourceEligible(booking) {
     throw err('UNSUPPORTED_SOURCE', 'Source does not own expected inventory claims', 409, {
       ownership: sourceOwns
     });
+  }
+
+  // Unpaid instalments are collected against this booking; moving it would leave
+  // them charging a cancelled source that the replacement never sees.
+  const openInstallments = await BookingInstallment.countDocuments({
+    bookingId: booking._id,
+    status: { $nin: TERMINAL_INSTALLMENT_STATUSES }
+  });
+  if (openInstallments > 0) {
+    throw err('SPLIT_PAYMENT_OPEN', 'Reservation has unpaid instalments; reassign after they are settled', 409, {
+      openInstallments
+    });
+  }
+
+  // An agreed upgrade difference must be received before the replacement moves
+  // again; otherwise the obligation would silently disappear.
+  if (booking.settledByStayChangeId) {
+    const [inherited, payments] = await Promise.all([
+      StayChange.findById(booking.settledByStayChangeId).lean(),
+      Payment.find({ reservationId: booking._id }).lean()
+    ]);
+    const outstanding = differenceSummary(inherited, payments);
+    if (outstanding && !outstanding.paid) {
+      throw err(
+        'REASSIGNMENT_DIFFERENCE_OUTSTANDING',
+        'Mark the outstanding upgrade difference as paid before reassigning again',
+        409,
+        { outstandingCents: outstanding.outstandingCents }
+      );
+    }
   }
   return sourceShape;
 }

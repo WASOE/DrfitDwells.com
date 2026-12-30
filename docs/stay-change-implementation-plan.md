@@ -95,6 +95,16 @@ collected on predecessors (Stripe snapshot + recorded differences),
 `differencePaidCents`, `predecessorBookingIds` (Payment reconciliation) and
 `originSource` (channel). These fields are reporting-only, never payment evidence.
 
+Source eligibility additions: a replacement with an outstanding paid-upgrade
+difference cannot be reassigned again until it is marked paid
+(`REASSIGNMENT_DIFFERENCE_OUTSTANDING`); a booking with unpaid instalments
+cannot be reassigned (`SPLIT_PAYMENT_OPEN`), because the collector would keep
+invoicing the cancelled source. A difference cannot be recorded while a REBOOK
+owns the booking (`REASSIGNMENT_IN_PROGRESS`). Replacement payment status is
+transferred value + paid rows on the replacement versus its contractual total
+(disputed/failed/refunded rows still take precedence). A retry of a completed
+REBOOK re-runs the idempotent communications projection.
+
 Chained moves: a replacement used as a new REBOOK source carries the verified
 `transferredValueCents` of its completed creating REBOOK plus its verified
 difference Payment; unverifiable links fail closed. Its single-cabin claims are
