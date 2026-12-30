@@ -400,10 +400,13 @@ async function readRebookHistory(connection) {
     ? await connection.collection('bookings')
       .find({ _id: { $in: targetIds } }, { projection: { _id: 1, status: 1, settledByStayChangeId: 1 } }).toArray()
     : [];
+  const settledReplacementCount = stayChanges.length
+    ? await connection.collection('bookings').countDocuments({ settledByStayChangeId: { $in: stayChanges.map(sc => sc._id) } })
+    : 0;
   const openReviewItems = await connection.collection('manualreviewitems').countDocuments({
     category: 'stay_change_rebook_reconciliation', status: { $ne: 'resolved' }
   });
-  return { stayChanges, fencedSources, replacements, openReviewItems };
+  return { stayChanges, fencedSources, replacements, settledReplacementCount, openReviewItems };
 }
 
 async function loadRebookHistory(root, env) {
@@ -443,6 +446,10 @@ function assertRebookHistoryReconciled(plan, history) {
   if (history.fencedSources.length !== history.stayChanges.length) {
     fail('Unexpected REBOOK source fences');
   }
+  // Exactly one replacement per operation (mirrors the service's duplicate_replacement check).
+  if (history.settledReplacementCount !== history.stayChanges.length) {
+    fail('Unexpected or duplicate REBOOK replacement bookings');
+  }
   for (const sc of history.stayChanges) {
     const source = history.fencedSources.find(b => String(b._id) === String(sc.bookingId));
     const target = history.replacements.find(b => String(b._id) === String(sc.targetBookingId));
@@ -479,6 +486,9 @@ function assertRebookEnablementReady(plan, prepared, counts, history = null) {
     fail('Current, candidate and rollback must all be explicitly gate-disabled before enablement');
   }
   verifyOwnershipRelease(candidate.root);
+  if (plan.reconciledRebookStayChangeIds && counts.rebookChanges === 0 && counts.sourceOwners === 0) {
+    fail('reconciledRebookStayChangeIds lists operations that do not exist; remove the stale list');
+  }
   if (counts.rebookChanges !== 0 || counts.sourceOwners !== 0) {
     if (!plan.reconciledRebookStayChangeIds || !history) {
       fail('Historical REBOOK ownership state requires manual reconciliation before enablement');

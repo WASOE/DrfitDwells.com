@@ -987,6 +987,7 @@ function reconciledHistory(overrides = {}) {
     fencedSources: [{ _id: sc.bookingId, status: 'cancelled', rebookSourceOwnerId: sc._id,
       cancellationSettlement: { outcome: 'rebooked_or_moved', replacementBookingId: sc.targetBookingId } }],
     replacements: [{ _id: sc.targetBookingId, status: 'confirmed', settledByStayChangeId: sc._id }],
+    settledReplacementCount: 1,
     openReviewItems: 0,
     ...overrides
   };
@@ -1020,7 +1021,8 @@ test('only the exact verified historical REBOOK records pass first enablement', 
     h => { h.replacements[0].settledByStayChangeId = '3'.repeat(24); },
     h => { h.replacements = []; },
     h => { h.fencedSources.push({ _id: '4'.repeat(24), rebookSourceOwnerId: '5'.repeat(24) }); },
-    h => { h.openReviewItems = 1; }
+    h => { h.openReviewItems = 1; },
+    h => { h.settledReplacementCount = 2; } // duplicate replacement (review nit 1)
   ];
   for (const mutate of cases) {
     const h = reconciledHistory();
@@ -1042,6 +1044,8 @@ test('enablement with history still fails closed unless the history is reconcile
   const plan = { enableRebookOnCutover: true, reconciledRebookStayChangeIds: ['aaaaaaaaaaaaaaaaaaaaaaaa'] };
   assert.throws(() => assertRebookEnablementReady(plan, prepared, counts, null), /manual reconciliation/);
   assert.doesNotThrow(() => assertRebookEnablementReady(plan, prepared, counts, reconciledHistory()));
+  // Stale list with no history (review nit 3).
+  assert.throws(() => assertRebookEnablementReady(plan, prepared, { rebookChanges: 0, sourceOwners: 0 }, null), /stale list/);
 });
 
 test('REBOOK history read is read-only (find/countDocuments only)', async () => {
