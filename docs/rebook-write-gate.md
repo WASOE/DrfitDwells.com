@@ -63,6 +63,15 @@ cutover the guard verifies that the new API's effective PM2 value matches the
 mode (`true` for enable/keep, `false` otherwise). Never enable or keep REBOOK by
 editing the PM2 environment outside the guard.
 
+Owner-reconciled history (approved 2026-12-30): if REBOOK records already exist,
+first enablement additionally requires `reconciledRebookStayChangeIds` listing
+them. The guard then requires the production REBOOK StayChanges to be exactly
+that list, each `completed` with a matching source fence, cancelled
+`rebooked_or_moved` source linked to its replacement, replacement
+`settledByStayChangeId` link, no other source fences and no open REBOOK review
+items. Production's only historical record: `6ad1f2398905434e135a3973`
+(2026-10-16, The Cabin -> Stone House, complimentary upgrade).
+
 First production rollout of PR #119: (1) deploy the PR #119 release with no
 gate field (REBOOK stays off); (2) run a second guarded cutover of that same
 release with `enableRebookOnCutover: true` (requires zero REBOOK history);
