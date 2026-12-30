@@ -1,4 +1,5 @@
 const Booking = require('../../../models/Booking');
+const { CASH_COLLECTED_CENTS_EXPR } = require('../reporting/normalizedStayRow');
 const AvailabilityBlock = require('../../../models/AvailabilityBlock');
 const Payment = require('../../../models/Payment');
 const StayChange = require('../../../models/StayChange');
@@ -282,9 +283,8 @@ async function getDashboardReadModel() {
       {
         $group: {
           _id: null,
-          bookingStripeCashMTDCents: {
-            $sum: { $ifNull: ['$stripePaidAmountCents', 0] }
-          }
+          // Includes cash carried by reassigned (REBOOK) stays and recorded upgrade differences.
+          bookingStripeCashMTDCents: { $sum: CASH_COLLECTED_CENTS_EXPR }
         }
       }
     ]),

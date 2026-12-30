@@ -19,6 +19,12 @@ const preview = {
   candidates: [cabin, {
     id: 'unit', label: 'A-Frame - Unit 2', targetCabinTypeId: 'type', targetUnitId: 'unit',
     capacity: 3, canonicalTargetQuoteCents: 25000, differenceCents: 5000, externalHoldWarning: true
+  }, {
+    id: 'lux', label: 'Luxury Cabin', targetCabinId: 'lux',
+    capacity: 4, canonicalTargetQuoteCents: 30000, differenceCents: 10000
+  }, {
+    id: 'cheap', label: 'Small Cabin', targetCabinId: 'cheap',
+    capacity: 2, canonicalTargetQuoteCents: 15000, differenceCents: -5000
   }]
 };
 
@@ -65,7 +71,7 @@ describe('reservation reassignment', () => {
     expect(opsWriteAPI.reassignReservation).not.toHaveBeenCalled();
     expect(opsWriteAPI.rebookReservation).toHaveBeenCalledWith('source', {
       targetCabinId: 'target', idempotencyKey: expect.stringMatching(/^ops_rebook_/),
-      waiveUpgradeCents: 0, acceptExternalHoldWarnings: false, reason: 'ops_reassign'
+      acceptExternalHoldWarnings: false, reason: 'ops_reassign'
     });
   });
 
@@ -74,13 +80,14 @@ describe('reservation reassignment', () => {
     fireEvent.change(screen.getByLabelText('Destination accommodation'), { target: { value: 'unit' } });
     fireEvent.click(screen.getByLabelText(/Confirm reassignment to A-Frame/));
     expect(screen.getByRole('button', { name: 'Confirm reassignment' })).toBeDisabled();
-    fireEvent.click(screen.getByLabelText(/Approve a full complimentary upgrade/));
+    fireEvent.change(screen.getByLabelText('How is the upgrade difference settled?'), { target: { value: 'complimentary' } });
     expect(screen.getByRole('button', { name: 'Confirm reassignment' })).toBeDisabled();
     fireEvent.click(screen.getByLabelText(/I acknowledge the external channel hold/));
     opsWriteAPI.rebookReservation.mockResolvedValue({ data: { data: { status: 'completed', targetBookingId: 'replacement' } } });
     fireEvent.click(screen.getByRole('button', { name: 'Confirm reassignment' }));
     await waitFor(() => expect(opsWriteAPI.rebookReservation).toHaveBeenCalledWith('source',
-      expect.objectContaining({ targetCabinTypeId: 'type', targetUnitId: 'unit', waiveUpgradeCents: 5000, acceptExternalHoldWarnings: true })));
+      expect.objectContaining({ targetCabinTypeId: 'type', targetUnitId: 'unit', upgradeSettlement: 'complimentary',
+        waiveUpgradeCents: 5000, acceptExternalHoldWarnings: true })));
   });
 
   it('surfaces conflicts, locks the intent and reuses the identical key on retry', async () => {
@@ -116,5 +123,49 @@ describe('reservation reassignment', () => {
     await screen.findByText(/has not completed/);
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('shows original price, destination price and difference; a paid upgrade sends the exact amount and method', async () => {
+    opsWriteAPI.rebookReservation.mockResolvedValue({ data: { data: { status: 'completed', targetBookingId: 'replacement' } } });
+    await setup();
+    fireEvent.change(screen.getByLabelText('Destination accommodation'), { target: { value: 'lux' } });
+    const summary = screen.getByTestId('reassign-price-summary');
+    expect(summary).toHaveTextContent(/Original booking price.*200/);
+    expect(summary).toHaveTextContent(/Destination price.*300/);
+    expect(summary).toHaveTextContent(/Difference\+.*100/);
+    const settlement = screen.getByLabelText('How is the upgrade difference settled?');
+    expect([...settlement.options].map(o => o.value)).toEqual(['', 'bank_transfer', 'revolut', 'complimentary']);
+    fireEvent.click(screen.getByLabelText(/Confirm reassignment to Luxury Cabin/));
+    expect(screen.getByRole('button', { name: 'Confirm reassignment' })).toBeDisabled();
+    fireEvent.change(settlement, { target: { value: 'revolut' } });
+    expect(screen.getByText(/will be outstanding on the new reservation/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm reassignment' }));
+    await waitFor(() => expect(opsWriteAPI.rebookReservation).toHaveBeenCalledWith('source', expect.objectContaining({
+      targetCabinId: 'lux', upgradeSettlement: 'revolut', additionalChargeCents: 10000
+    })));
+    expect(opsWriteAPI.rebookReservation.mock.calls[0][1]).not.toHaveProperty('waiveUpgradeCents');
+  });
+
+  it('lists cheaper destinations and requires acknowledging that the difference is not refunded', async () => {
+    opsWriteAPI.rebookReservation.mockResolvedValue({ data: { data: { status: 'completed', targetBookingId: 'replacement' } } });
+    await setup();
+    fireEvent.change(screen.getByLabelText('Destination accommodation'), { target: { value: 'cheap' } });
+    expect(screen.getByTestId('reassign-price-summary')).toHaveTextContent(/Difference-.*50/);
+    fireEvent.click(screen.getByLabelText(/Confirm reassignment to Small Cabin/));
+    expect(screen.getByRole('button', { name: 'Confirm reassignment' })).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(/not refunded automatically/));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm reassignment' }));
+    await waitFor(() => expect(opsWriteAPI.rebookReservation).toHaveBeenCalledWith('source', expect.objectContaining({
+      targetCabinId: 'cheap', downgradeDifferenceCents: 5000
+    })));
+  });
+
+  it('explains why a replacement with an unpaid upgrade difference cannot move again', async () => {
+    opsReadAPI.rebookCandidates.mockRejectedValue({
+      response: { status: 409, data: { details: { code: 'REASSIGNMENT_DIFFERENCE_OUTSTANDING' } } }
+    });
+    render(<ReassignReservationDialog open reservationId="source" onClose={vi.fn()} onSuccess={vi.fn()} />);
+    await screen.findByText(/Mark the outstanding upgrade difference as paid/);
+    expect(screen.getByRole('button', { name: 'Confirm reassignment' })).toBeDisabled();
   });
 });

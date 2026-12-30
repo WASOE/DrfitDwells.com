@@ -22,8 +22,11 @@ const {
   assertArrivalConfiguration,
   productionStartEnvironment,
   verifyOwnershipRelease,
+  verifyRebookSettlementRelease,
   effectiveMongoUri,
   assertRebookEnablementReady,
+  assertRebookGatePlan,
+  validateRebookGatePlan,
   rebookGateForStart,
   readRebookOwnershipCounts,
   cutover,
@@ -830,3 +833,143 @@ test('Valley winter Release A: arrival worker moved to a new release directory i
   delete stale.arrivalHealth;
   assert.throws(() => assertWorkerTopology(unhealthy.apps));
 });
+
+test('REBOOK keep-enabled mode carries the gate across deploys, including a restored rollback', () => {
+  assert.equal(rebookGateForStart('candidate', { keepRebookEnabled: true }), 'true');
+  assert.equal(rebookGateForStart('rollback', { keepRebookEnabled: true }), 'true');
+  assert.equal(rebookGateForStart('rollback', { enableRebookOnCutover: true }), 'false');
+  assert.equal(rebookGateForStart('rollback', { disableRebook: true }), 'false');
+  assert.equal(rebookGateForStart('candidate', { disableRebook: true }), 'false');
+  const root = path.resolve(__dirname, '../..');
+  const prepared = (currentGate) => ({
+    current: { sha: 'a'.repeat(40), root, app: { pm2_env: { REBOOK_ENABLED: currentGate } } },
+    candidate: { sha: 'c'.repeat(40), root, env: { REBOOK_ENABLED: 'false' } },
+    rollback: { sha: 'a'.repeat(40), root, env: { REBOOK_ENABLED: 'false' } }
+  });
+  // A different (newer) candidate release is allowed in keep mode.
+  assert.doesNotThrow(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared('true')));
+  // Keep only what is already enabled.
+  assert.throws(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared('false')), /requires the current API/);
+  assert.throws(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared(undefined)), /requires the current API/);
+  // Probes must stay closed.
+  const openProbe = prepared('true');
+  openProbe.rollback.env.REBOOK_ENABLED = 'true';
+  assert.throws(() => assertRebookGatePlan({ keepRebookEnabled: true }, openProbe), /gate-disabled/);
+});
+
+test('REBOOK keep-enabled mode requires the ownership protocol in the candidate release', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'rebook-keep-'));
+  fs.mkdirSync(path.join(fake, 'server/models'), { recursive: true });
+  fs.mkdirSync(path.join(fake, 'server/services/stayChange'), { recursive: true });
+  fs.writeFileSync(path.join(fake, 'server/models/Booking.js'), 'module.exports = {};');
+  fs.writeFileSync(path.join(fake, 'server/services/stayChange/rebookStayChangeService.js'), 'module.exports = {};');
+  try {
+    const good = path.resolve(__dirname, '../..');
+    assert.throws(() => assertRebookGatePlan({ keepRebookEnabled: true }, {
+      current: { app: { pm2_env: { REBOOK_ENABLED: 'true' } } },
+      candidate: { root: fake, env: { REBOOK_ENABLED: 'false' } },
+      rollback: { root: good, env: { REBOOK_ENABLED: 'false' } }
+    }), /ownership CAS protocol/);
+    // A rollback release without the protocol must never be restored enabled.
+    assert.throws(() => assertRebookGatePlan({ keepRebookEnabled: true }, {
+      current: { app: { pm2_env: { REBOOK_ENABLED: 'true' } } },
+      candidate: { root: good, env: { REBOOK_ENABLED: 'false' } },
+      rollback: { root: fake, env: { REBOOK_ENABLED: 'false' } }
+    }), /ownership CAS protocol/);
+  } finally {
+    fs.rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+test('an enabled REBOOK gate is never turned off silently; explicit disable is preserved', () => {
+  const root = path.resolve(__dirname, '../..');
+  const prepared = (currentGate) => ({
+    current: { root, app: { pm2_env: { REBOOK_ENABLED: currentGate } } },
+    candidate: { root, env: { REBOOK_ENABLED: 'false' } },
+    rollback: { root, env: { REBOOK_ENABLED: 'false' } }
+  });
+  assert.throws(() => assertRebookGatePlan({}, prepared('true')), /must set keepRebookEnabled or disableRebook/);
+  assert.doesNotThrow(() => assertRebookGatePlan({ disableRebook: true }, prepared('true')));
+  assert.equal(rebookGateForStart('candidate', { disableRebook: true }), 'false');
+  // Disabled stays disabled by default; explicit disable of a disabled gate is harmless.
+  assert.doesNotThrow(() => assertRebookGatePlan({}, prepared('false')));
+  assert.doesNotThrow(() => assertRebookGatePlan({ disableRebook: true }, prepared('false')));
+});
+
+test('REBOOK gate modes are booleans and mutually exclusive', () => {
+  assert.doesNotThrow(() => validateRebookGatePlan({}));
+  assert.doesNotThrow(() => validateRebookGatePlan({ keepRebookEnabled: false, disableRebook: true }));
+  assert.throws(() => validateRebookGatePlan({ keepRebookEnabled: 'yes' }), /must be a boolean/);
+  for (const plan of [
+    { enableRebookOnCutover: true, keepRebookEnabled: true },
+    { keepRebookEnabled: true, disableRebook: true },
+    { enableRebookOnCutover: true, disableRebook: true }
+  ]) {
+    assert.throws(() => validateRebookGatePlan(plan), /Only one of/);
+  }
+});
+
+test('keep-enabled cutover starts the candidate enabled and a failed cutover restores the enabled previous state', async () => {
+  const plan = { keepRebookEnabled: true };
+  const events = [];
+  const io = {
+    preflight: async () => {}, checkpoint: async () => {},
+    stop: async (id) => events.push(['stop', id]),
+    remove: async (id) => events.push(['remove', id]),
+    start: async (role) => { events.push(['start', role, rebookGateForStart(role, plan)]); return role === 'candidate' ? 90 : 91; },
+    verify: async (id) => { if (id === 90) throw new Error('candidate unhealthy'); },
+    monitor: async () => {}, checkWorkers: async () => {}, currentHealthy: async () => false, save: async () => {}
+  };
+  await assert.rejects(() => cutover(io, { currentId: 1, candidateId: 2, rollbackId: 3 }), /verified rollback restored/);
+  assert.deepEqual(events.filter(e => e[0] === 'start'), [['start', 'candidate', 'true'], ['start', 'rollback', 'true']]);
+  const first = [];
+  const firstPlan = { enableRebookOnCutover: true };
+  await assert.rejects(() => cutover({ ...io,
+    stop: async () => {}, remove: async () => {},
+    start: async (role) => { first.push([role, rebookGateForStart(role, firstPlan)]); return role === 'candidate' ? 90 : 91; }
+  }, { currentId: 1, candidateId: 2, rollbackId: 3 }), /verified rollback restored/);
+  assert.deepEqual(first, [['candidate', 'true'], ['rollback', 'false']], 'first enablement still rolls back disabled');
+});
+
+test('keep mode refuses candidate or rollback releases without the cross-type settlement rules (review N1)', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const good = path.resolve(__dirname, '../..');
+  const old = fs.mkdtempSync(path.join(os.tmpdir(), 'rebook-pre119-'));
+  fs.mkdirSync(path.join(old, 'server/models'), { recursive: true });
+  fs.mkdirSync(path.join(old, 'server/services/stayChange'), { recursive: true });
+  fs.copyFileSync(path.join(good, 'server/models/Booking.js'), path.join(old, 'server/models/Booking.js'));
+  // Ownership fence and write gate present, settlement rules absent (pre-#119 shape).
+  const service = fs.readFileSync(path.join(good, 'server/services/stayChange/rebookStayChangeService.js'), 'utf8')
+    .replace(/resolveRebookSettlement/g, 'legacySettlement')
+    .replace(/REASSIGNMENT_DIFFERENCE_OUTSTANDING/g, 'LEGACY')
+    .replace(/OPTIONAL_FINGERPRINT_KEYS/g, 'LEGACY_KEYS');
+  fs.writeFileSync(path.join(old, 'server/services/stayChange/rebookStayChangeService.js'), service);
+  try {
+    assert.doesNotThrow(() => verifyOwnershipRelease(old), 'fixture keeps the ownership fence');
+    const prepared = (candidateRoot, rollbackRoot) => ({
+      current: { env: { REBOOK_ENABLED: 'true' }, app: { pm2_env: { REBOOK_ENABLED: 'true' } } },
+      candidate: { root: candidateRoot, env: { REBOOK_ENABLED: 'false' } },
+      rollback: { root: rollbackRoot, env: { REBOOK_ENABLED: 'false' } }
+    });
+    assert.throws(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared(good, old)), /settlement rules/);
+    assert.throws(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared(old, good)), /settlement rules/);
+    assert.doesNotThrow(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared(good, good)));
+  } finally {
+    fs.rmSync(old, { recursive: true, force: true });
+  }
+});
+
+test('current gate state uses the effective environment, including .env (review N2)', () => {
+  const root = path.resolve(__dirname, '../..');
+  const prepared = {
+    current: { root, env: { REBOOK_ENABLED: 'true' }, app: { pm2_env: {} } },
+    candidate: { root, env: { REBOOK_ENABLED: 'false' } },
+    rollback: { root, env: { REBOOK_ENABLED: 'false' } }
+  };
+  assert.throws(() => assertRebookGatePlan({}, prepared), /must set keepRebookEnabled or disableRebook/);
+  assert.doesNotThrow(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared));
+});
+

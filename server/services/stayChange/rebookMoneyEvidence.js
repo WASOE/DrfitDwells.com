@@ -77,6 +77,43 @@ function paymentAmountToCents(payment) {
   return cents;
 }
 
+/** Payment rows OPS records when an agreed REBOOK upgrade difference is received. */
+const STAY_CHANGE_DIFFERENCE_PROVIDER = 'ops_manual';
+const STAY_CHANGE_DIFFERENCE_KIND = 'stay_change_difference';
+
+function stayChangeDifferenceReference(stayChangeId) {
+  return `${STAY_CHANGE_DIFFERENCE_KIND}:${String(stayChangeId)}`;
+}
+
+/**
+ * Completed REBOOK that created this booking, verified against the booking's
+ * own settledByStayChangeId. Returns null when the booking is not a replacement,
+ * or { ok:false } when the link cannot be verified.
+ */
+function resolveInheritedStayChange(booking, stayChange) {
+  if (!booking?.settledByStayChangeId) return null;
+  const sc = stayChange;
+  const transferred = sc?.money?.transferredValueCents;
+  if (!sc || String(sc._id) !== String(booking.settledByStayChangeId) ||
+      sc.kind !== 'rebook' || sc.status !== 'completed' ||
+      String(sc.targetBookingId) !== String(booking._id) || !isNonNegInt(transferred)) {
+    return { ok: false };
+  }
+  return { ok: true, stayChange: sc, transferredValueCents: transferred };
+}
+
+function isVerifiedDifferencePayment(payment, cents, inherited) {
+  if (payment?.provider !== STAY_CHANGE_DIFFERENCE_PROVIDER) return false;
+  const sc = inherited?.ok ? inherited.stayChange : null;
+  return Boolean(sc) &&
+    String(payment.status) === 'paid' &&
+    payment.metadata?.kind === STAY_CHANGE_DIFFERENCE_KIND &&
+    String(payment.metadata?.stayChangeId) === String(sc._id) &&
+    payment.providerReference === stayChangeDifferenceReference(sc._id) &&
+    sc.money?.settlementType === 'paid_upgrade' &&
+    cents === sc.money?.additionalChargeCents;
+}
+
 /**
  * Derive recognized net settled coverage from source Booking + optional Payment trail.
  * Fail-closed on disputed / trail vs stripe disagreement / ambiguous manual paid.
@@ -102,8 +139,17 @@ function resolveRecognizedNetSettledCoverageCents(sourceBooking, paymentTrail = 
     };
   }
 
+  // A replacement booking carries the value its REBOOK transferred (not a Payment row).
+  const inherited = resolveInheritedStayChange(sourceBooking, evidence.inheritedStayChange);
+  if (inherited && !inherited.ok) {
+    return { ok: false, code: COVERAGE_FAIL_CODES.MANUAL_AMBIGUOUS, cents: null,
+      detail: { reason: 'inherited_stay_change_unverified' } };
+  }
+  const inheritedCoverageCents = inherited ? inherited.transferredValueCents : 0;
+
   let cashFromTrailCents = 0;
   let grossFromTrailCents = 0;
+  let differencePaidCents = 0;
   let trailHasRecognizedCash = false;
   const seen = new Set();
   for (const p of trail) {
@@ -125,6 +171,10 @@ function resolveRecognizedNetSettledCoverageCents(sourceBooking, paymentTrail = 
           cents: null,
           detail: { reason: 'invalid_payment_amount' }
         };
+      }
+      if (isVerifiedDifferencePayment(p, cents, inherited)) {
+        differencePaidCents += cents;
+        continue;
       }
       if (p.provider !== 'stripe' || !/^pi_[A-Za-z0-9_]+$/.test(p.providerReference)) {
         return { ok: false, code: COVERAGE_FAIL_CODES.MANUAL_AMBIGUOUS, cents: null,
@@ -241,7 +291,8 @@ function resolveRecognizedNetSettledCoverageCents(sourceBooking, paymentTrail = 
   }
 
   const recognizedNetSettledCoverageCents =
-    recognizedNetCashCoverageCents + recognizedVoucherCoverageCents + recognizedStayCreditCoverageCents;
+    recognizedNetCashCoverageCents + recognizedVoucherCoverageCents + recognizedStayCreditCoverageCents +
+    inheritedCoverageCents + differencePaidCents;
   if (!Number.isSafeInteger(recognizedNetSettledCoverageCents)) {
     return { ok: false, code: COVERAGE_FAIL_CODES.MANUAL_AMBIGUOUS, cents: null,
       detail: { reason: 'coverage_exceeds_safe_integer' } };
@@ -254,6 +305,8 @@ function resolveRecognizedNetSettledCoverageCents(sourceBooking, paymentTrail = 
       recognizedNetCashCoverageCents,
       recognizedVoucherCoverageCents,
       recognizedStayCreditCoverageCents,
+      inheritedCoverageCents,
+      differencePaidCents,
       cashSource,
       sourceContractualTotalCents: contractual.cents
     }
@@ -374,6 +427,10 @@ module.exports = {
   computeTransferredValueCents,
   computeContractualTargetTotalCents,
   validateMoneyEvidence,
+  STAY_CHANGE_DIFFERENCE_PROVIDER,
+  STAY_CHANGE_DIFFERENCE_KIND,
+  stayChangeDifferenceReference,
+  resolveInheritedStayChange,
   bookingRevenueCentsAlias: bookingRevenueCents,
   toNonNegIntOrNull,
   isNonNegInt

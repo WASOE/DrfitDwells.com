@@ -1,6 +1,7 @@
 'use strict';
 
 const Stripe = require('stripe');
+const StayChange = require('../../models/StayChange');
 const { STRIPE_API_VERSION } = require('../../config/stripeApiVersion');
 const { loadNonCardCoverageEvidence } = require('../ops/payment/nonCardCoverageEvidence');
 const { createDomainError } = require('../ops/domain/errors');
@@ -49,7 +50,11 @@ async function loadRebookCoverageEvidence(booking, payments, { stripe = null } =
       }
     }
   }
-  return { ...evidenceFor(booking), stripePaymentIntents, stripeRefundEvents };
+  // A replacement booking's own coverage lives on the REBOOK that created it.
+  const inheritedStayChange = booking.settledByStayChangeId
+    ? await StayChange.findById(booking.settledByStayChangeId).lean()
+    : null;
+  return { ...evidenceFor(booking), stripePaymentIntents, stripeRefundEvents, inheritedStayChange };
 }
 
 module.exports = { loadRebookCoverageEvidence };

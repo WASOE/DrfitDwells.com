@@ -47,7 +47,7 @@ async function buildInsightsDataQuality({ propertyKind }) {
 
   const maps = await loadPropertyKindMaps();
   const bookings = await Booking.find(baseBookingFilter())
-    .select('_id status totalPrice totalValueCents provenance cabinId cabinTypeId unitId')
+    .select('_id status totalPrice totalValueCents provenance rebookReporting cabinId cabinTypeId unitId')
     .lean();
 
   const issues = {

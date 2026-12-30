@@ -64,7 +64,7 @@ async function buildHistoricalDataQuality({ propertyKind }) {
     excludeFromRevenueReporting: { $ne: true }
   })
     .select(
-      '_id status checkIn checkOut createdAt totalPrice totalValueCents provenance cabinId cabinTypeId unitId cancellationSettlement'
+      '_id status checkIn checkOut createdAt totalPrice totalValueCents provenance rebookReporting cabinId cabinTypeId unitId cancellationSettlement'
     )
     .lean();
 

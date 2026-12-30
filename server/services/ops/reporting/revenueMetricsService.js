@@ -131,7 +131,7 @@ async function loadSummaryBookings(ctx) {
     ...ctx.bookingEntityMatch
   })
     .select(
-      '_id status checkIn checkOut totalPrice totalValueCents stripePaidAmountCents provenance cabinId cabinTypeId unitId createdAt excludeFromRevenueReporting'
+      '_id status checkIn checkOut totalPrice totalValueCents stripePaidAmountCents rebookReporting provenance cabinId cabinTypeId unitId createdAt excludeFromRevenueReporting'
     )
     .lean();
 }

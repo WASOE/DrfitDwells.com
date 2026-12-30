@@ -43,6 +43,32 @@ and saves only after verification. On failure it restores the gate-capable
 rollback release with REBOOK disabled. Never enable by an unguarded PM2
 environment update.
 
+## Keeping REBOOK enabled across deploys (owner-approved 2026-12-30)
+
+The private deployment plan states the REBOOK gate explicitly. At most one of
+these booleans may be `true`:
+
+| Plan field | Use | Preconditions (preflight) |
+|---|---|---|
+| `enableRebookOnCutover` | First enablement only | Same release for current and candidate; current, candidate and rollback gate-disabled; candidate has the ownership protocol; zero `rebook` StayChanges and zero source-owner fences |
+| `keepRebookEnabled` | Every routine deploy while Reassign is live | Current API runs with `REBOOK_ENABLED=true`; candidate and rollback probes gate-disabled; **both** candidate and rollback releases contain the ownership protocol (`verifyOwnershipRelease`) and the cross-type settlement rules of PR #119 (`verifyRebookSettlementRelease`). A newer candidate release is allowed |
+| `disableRebook` | Explicitly turn Reassign off | None |
+| none | Gate stays off | Refused if the current API is enabled (effective value: PM2 env over `.env`). An enabled gate is never turned off silently |
+
+Rollback is started with `REBOOK_ENABLED=false`, except in keep mode: there the
+rollback release has been verified to contain the ownership protocol and is
+restored enabled, so a failed deploy returns to the previous state instead of
+closing the gate permanently (first enablement still rolls back disabled). After
+cutover the guard verifies that the new API's effective PM2 value matches the
+mode (`true` for enable/keep, `false` otherwise). Never enable or keep REBOOK by
+editing the PM2 environment outside the guard.
+
+First production rollout of PR #119: (1) deploy the PR #119 release with no
+gate field (REBOOK stays off); (2) run a second guarded cutover of that same
+release with `enableRebookOnCutover: true` (requires zero REBOOK history);
+(3) every later deploy uses `keepRebookEnabled: true` with PR #119-or-newer
+candidate and rollback releases.
+
 ## Rollback
 
 Keep REBOOK disabled before and throughout rollback. The pre-gate API ignores

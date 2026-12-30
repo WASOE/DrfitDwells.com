@@ -6,7 +6,7 @@ import MoveUnitDialog from './components/MoveUnitDialog';
 import {
   OPS_RESERVATION_ACTIONS,
   canMoveUnit,
-  canShowLegacyReassign,
+  canReassignAcrossTypes,
   makeReallocateIdempotencyKey,
   mapReallocateErrorCode,
   interpretReallocateSuccessPayload,
@@ -124,11 +124,11 @@ describe('opsReservationPermissions R3 move/reassign', () => {
     );
   });
 
-  it('legacy Reassign only for single cabin with permission', () => {
+  it('cross-type Reassign for single cabin and allocated multi with permission', () => {
     const admin = { actions: [OPS_RESERVATION_ACTIONS.REASSIGN] };
-    expect(canShowLegacyReassign(admin, singleSummary)).toBe(true);
-    expect(canShowLegacyReassign(admin, multiSummary)).toBe(false);
-    expect(canShowLegacyReassign({ actions: [] }, singleSummary)).toBe(false);
+    expect(canReassignAcrossTypes(admin, 'confirmed', singleSummary)).toBe(true);
+    expect(canReassignAcrossTypes(admin, 'confirmed', multiSummary)).toBe(true);
+    expect(canReassignAcrossTypes({ actions: [] }, 'confirmed', singleSummary)).toBe(false);
   });
 
   it('idempotency key is UUID-based with prefix', () => {
@@ -171,7 +171,7 @@ describe('OpsReservationDetail Move Unit / Reassign visibility', () => {
     cleanup();
   });
 
-  it('shows Move Unit for admin confirmed allocated multi and hides Reassign', async () => {
+  it('shows Move Unit and cross-type Reassign for admin confirmed allocated multi', async () => {
     useOpsSession.mockReturnValue({ actions: [OPS_RESERVATION_ACTIONS.REASSIGN] });
     opsReadAPI.reservationDetail.mockResolvedValue({
       data: { data: reservationPayload('confirmed', multiSummary) }
@@ -184,7 +184,7 @@ describe('OpsReservationDetail Move Unit / Reassign visibility', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Move Unit' })).toBeTruthy();
     });
-    expect(screen.queryByRole('button', { name: 'Reassign' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Reassign' })).toBeTruthy();
     expect(screen.getByText(/A-Frame · A2/)).toBeTruthy();
   });
 

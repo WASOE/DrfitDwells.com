@@ -279,6 +279,7 @@ async function loadHistoricalStayFacts({
         'totalPrice',
         'totalValueCents',
         'stripePaidAmountCents',
+        'rebookReporting',
         'provenance',
         'cabinId',
         'cabinTypeId',

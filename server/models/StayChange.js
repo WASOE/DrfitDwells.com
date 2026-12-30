@@ -64,6 +64,8 @@ const moneyEvidenceSchema = new mongoose.Schema(
     canonicalTargetQuoteCents: { type: Number, default: null },
     waivedUpgradeCents: { type: Number, default: 0 },
     additionalChargeCents: { type: Number, default: 0 },
+    /** Agreed instrument for additionalChargeCents (paid_upgrade). Not a Payment. */
+    additionalChargeMethod: { type: String, enum: ['bank_transfer', 'revolut', null], default: null },
     refundCents: { type: Number, default: 0 },
     creditCents: { type: Number, default: 0 },
     retainedCents: { type: Number, default: 0 },
