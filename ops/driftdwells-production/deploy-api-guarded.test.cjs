@@ -29,6 +29,9 @@ const {
   validateRebookGatePlan,
   rebookGateForStart,
   readRebookOwnershipCounts,
+  readRebookHistory,
+  validateReconciledRebookPlan,
+  assertRebookHistoryReconciled,
   cutover,
   checkHttp,
   releasePaymentContract,
@@ -971,5 +974,84 @@ test('current gate state uses the effective environment, including .env (review 
   };
   assert.throws(() => assertRebookGatePlan({}, prepared), /must set keepRebookEnabled or disableRebook/);
   assert.doesNotThrow(() => assertRebookGatePlan({ keepRebookEnabled: true }, prepared));
+});
+
+// ---------------------------------------------------------------------------
+// Owner-reconciled REBOOK history (first enablement with existing records)
+// ---------------------------------------------------------------------------
+
+function reconciledHistory(overrides = {}) {
+  const sc = { _id: 'aaaaaaaaaaaaaaaaaaaaaaaa', status: 'completed', bookingId: 'bbbbbbbbbbbbbbbbbbbbbbbb', targetBookingId: 'cccccccccccccccccccccccc' };
+  return {
+    stayChanges: [sc],
+    fencedSources: [{ _id: sc.bookingId, status: 'cancelled', rebookSourceOwnerId: sc._id,
+      cancellationSettlement: { outcome: 'rebooked_or_moved', replacementBookingId: sc.targetBookingId } }],
+    replacements: [{ _id: sc.targetBookingId, status: 'confirmed', settledByStayChangeId: sc._id }],
+    openReviewItems: 0,
+    ...overrides
+  };
+}
+
+test('reconciled REBOOK list is explicit, enable-only and well formed', () => {
+  assert.doesNotThrow(() => validateReconciledRebookPlan({}));
+  assert.doesNotThrow(() => validateReconciledRebookPlan({ enableRebookOnCutover: true, reconciledRebookStayChangeIds: ['aaaaaaaaaaaaaaaaaaaaaaaa'] }));
+  assert.throws(() => validateReconciledRebookPlan({ keepRebookEnabled: true, reconciledRebookStayChangeIds: ['aaaaaaaaaaaaaaaaaaaaaaaa'] }), /only valid with enableRebookOnCutover/);
+  for (const ids of [[], ['nope'], 'aaaaaaaaaaaaaaaaaaaaaaaa', ['aaaaaaaaaaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaaaaaaaaaa']]) {
+    assert.throws(() => validateReconciledRebookPlan({ enableRebookOnCutover: true, reconciledRebookStayChangeIds: ids }), /non-empty list/);
+  }
+});
+
+test('only the exact verified historical REBOOK records pass first enablement', () => {
+  const plan = { enableRebookOnCutover: true, reconciledRebookStayChangeIds: ['aaaaaaaaaaaaaaaaaaaaaaaa'] };
+  assert.doesNotThrow(() => assertRebookHistoryReconciled(plan, reconciledHistory()));
+  // An extra, unlisted operation.
+  const extra = reconciledHistory();
+  extra.stayChanges.push({ _id: 'dddddddddddddddddddddddd', status: 'completed', bookingId: 'e'.repeat(24), targetBookingId: 'f'.repeat(24) });
+  assert.throws(() => assertRebookHistoryReconciled(plan, extra), /does not match the reconciled list/);
+  // A listed id that does not exist.
+  assert.throws(() => assertRebookHistoryReconciled({ ...plan, reconciledRebookStayChangeIds: ['9'.repeat(24)] }, reconciledHistory()), /does not match/);
+  // Not completed / broken links / extra fence / open review item.
+  const cases = [
+    h => { h.stayChanges[0].status = 'committed'; },
+    h => { h.fencedSources[0].rebookSourceOwnerId = '1'.repeat(24); },
+    h => { h.fencedSources[0].status = 'confirmed'; },
+    h => { h.fencedSources[0].cancellationSettlement.outcome = 'payment_retained'; },
+    h => { h.fencedSources[0].cancellationSettlement.replacementBookingId = '2'.repeat(24); },
+    h => { h.replacements[0].settledByStayChangeId = '3'.repeat(24); },
+    h => { h.replacements = []; },
+    h => { h.fencedSources.push({ _id: '4'.repeat(24), rebookSourceOwnerId: '5'.repeat(24) }); },
+    h => { h.openReviewItems = 1; }
+  ];
+  for (const mutate of cases) {
+    const h = reconciledHistory();
+    mutate(h);
+    assert.throws(() => assertRebookHistoryReconciled(plan, h));
+  }
+});
+
+test('enablement with history still fails closed unless the history is reconciled', () => {
+  const root = path.resolve(__dirname, '../..');
+  const app = { pm2_env: { REBOOK_ENABLED: 'false' } };
+  const prepared = {
+    current: { sha: 'a'.repeat(40), root, app },
+    candidate: { sha: 'a'.repeat(40), root, env: { REBOOK_ENABLED: 'false' } },
+    rollback: { sha: 'a'.repeat(40), root, env: { REBOOK_ENABLED: 'false' } }
+  };
+  const counts = { rebookChanges: 1, sourceOwners: 1 };
+  assert.throws(() => assertRebookEnablementReady({ enableRebookOnCutover: true }, prepared, counts), /manual reconciliation/);
+  const plan = { enableRebookOnCutover: true, reconciledRebookStayChangeIds: ['aaaaaaaaaaaaaaaaaaaaaaaa'] };
+  assert.throws(() => assertRebookEnablementReady(plan, prepared, counts, null), /manual reconciliation/);
+  assert.doesNotThrow(() => assertRebookEnablementReady(plan, prepared, counts, reconciledHistory()));
+});
+
+test('REBOOK history read is read-only (find/countDocuments only)', async () => {
+  const calls = [];
+  const connection = { collection(name) { return {
+    find: (filter, opts) => { calls.push(['find', name, filter]); return { toArray: async () => (name === 'staychanges' ? [{ _id: 'x', targetBookingId: 't' }] : []) }; },
+    countDocuments: async filter => { calls.push(['count', name, filter]); return 0; }
+  }; } };
+  const h = await readRebookHistory(connection);
+  assert.equal(h.stayChanges.length, 1);
+  assert.ok(calls.every(([op]) => ['find', 'count'].includes(op)));
 });
 

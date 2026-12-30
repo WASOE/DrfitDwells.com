@@ -383,6 +383,80 @@ async function loadArrivalRuntimeEvidence(apps, root, env) {
   return attachArrivalRuntimeEvidence(apps, { logText, counts, now: Date.now() });
 }
 
+/**
+ * Read-only detail of REBOOK history, used only when the plan explicitly lists
+ * owner-reconciled StayChanges (reconciledRebookStayChangeIds).
+ */
+async function readRebookHistory(connection) {
+  const stayChanges = await connection.collection('staychanges')
+    .find({ kind: 'rebook' }, { projection: { _id: 1, status: 1, bookingId: 1, targetBookingId: 1 } }).toArray();
+  const fencedSources = await connection.collection('bookings')
+    .find({ rebookSourceOwnerId: { $exists: true, $ne: null } }, { projection: {
+      _id: 1, status: 1, rebookSourceOwnerId: 1,
+      'cancellationSettlement.outcome': 1, 'cancellationSettlement.replacementBookingId': 1
+    } }).toArray();
+  const targetIds = stayChanges.map(sc => sc.targetBookingId).filter(Boolean);
+  const replacements = targetIds.length
+    ? await connection.collection('bookings')
+      .find({ _id: { $in: targetIds } }, { projection: { _id: 1, status: 1, settledByStayChangeId: 1 } }).toArray()
+    : [];
+  const openReviewItems = await connection.collection('manualreviewitems').countDocuments({
+    category: 'stay_change_rebook_reconciliation', status: { $ne: 'resolved' }
+  });
+  return { stayChanges, fencedSources, replacements, openReviewItems };
+}
+
+async function loadRebookHistory(root, env) {
+  const uri = effectiveMongoUri(root, env);
+  const mongoose = require(path.join(root, 'server/node_modules/mongoose'));
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000 });
+  try {
+    return await readRebookHistory(mongoose.connection);
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+function validateReconciledRebookPlan(plan) {
+  const ids = plan.reconciledRebookStayChangeIds;
+  if (ids === undefined) return;
+  if (plan.enableRebookOnCutover !== true) {
+    fail('reconciledRebookStayChangeIds is only valid with enableRebookOnCutover');
+  }
+  if (!Array.isArray(ids) || ids.length === 0 || ids.some(id => !/^[a-f0-9]{24}$/.test(String(id))) ||
+      new Set(ids).size !== ids.length) {
+    fail('reconciledRebookStayChangeIds must be a non-empty list of unique StayChange ObjectIds');
+  }
+}
+
+/**
+ * Exactly the owner-reconciled REBOOK operations may exist, each completed and
+ * consistently fenced/linked; no other fence and no open REBOOK review item.
+ */
+function assertRebookHistoryReconciled(plan, history) {
+  const listed = new Set(plan.reconciledRebookStayChangeIds.map(String));
+  const actual = history.stayChanges.map(sc => String(sc._id));
+  if (actual.length !== listed.size || actual.some(id => !listed.has(id))) {
+    fail('REBOOK history does not match the reconciled list exactly');
+  }
+  if (history.openReviewItems !== 0) fail('Open REBOOK review items require reconciliation');
+  if (history.fencedSources.length !== history.stayChanges.length) {
+    fail('Unexpected REBOOK source fences');
+  }
+  for (const sc of history.stayChanges) {
+    const source = history.fencedSources.find(b => String(b._id) === String(sc.bookingId));
+    const target = history.replacements.find(b => String(b._id) === String(sc.targetBookingId));
+    if (sc.status !== 'completed' || !source || !target ||
+        String(source.rebookSourceOwnerId) !== String(sc._id) ||
+        source.status !== 'cancelled' ||
+        source.cancellationSettlement?.outcome !== 'rebooked_or_moved' ||
+        String(source.cancellationSettlement?.replacementBookingId) !== String(sc.targetBookingId) ||
+        String(target.settledByStayChangeId) !== String(sc._id)) {
+      fail(`Reconciled REBOOK ${String(sc._id)} is not completed and consistently linked`);
+    }
+  }
+}
+
 async function readRebookOwnershipCounts(connection) {
   const [rebookChanges, sourceOwners] = await Promise.all([
     connection.collection('staychanges').countDocuments({ kind: 'rebook' }),
@@ -393,7 +467,7 @@ async function readRebookOwnershipCounts(connection) {
   return { rebookChanges, sourceOwners };
 }
 
-function assertRebookEnablementReady(plan, prepared, counts) {
+function assertRebookEnablementReady(plan, prepared, counts, history = null) {
   if (plan.enableRebookOnCutover !== true) return;
   const { current, candidate, rollback } = prepared;
   if (current.sha !== candidate.sha || current.root !== candidate.root) {
@@ -406,7 +480,10 @@ function assertRebookEnablementReady(plan, prepared, counts) {
   }
   verifyOwnershipRelease(candidate.root);
   if (counts.rebookChanges !== 0 || counts.sourceOwners !== 0) {
-    fail('Historical REBOOK ownership state requires manual reconciliation before enablement');
+    if (!plan.reconciledRebookStayChangeIds || !history) {
+      fail('Historical REBOOK ownership state requires manual reconciliation before enablement');
+    }
+    assertRebookHistoryReconciled(plan, history);
   }
 }
 
@@ -716,6 +793,7 @@ async function main() {
   if (fs.statSync(planPath).mode & 0o077) fail('Deployment plan must be private (0600)');
   const plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
   validateRebookGatePlan(plan);
+  validateReconciledRebookPlan(plan);
   if (plan.deferSave !== undefined && typeof plan.deferSave !== 'boolean') {
     fail('deferSave must be a boolean');
   }
@@ -765,7 +843,10 @@ async function main() {
     assertRebookGatePlan(plan, prepared);
     if (plan.enableRebookOnCutover) {
       const counts = await countRebookOwnershipState(prepared.candidate.root, prepared.candidate.env);
-      assertRebookEnablementReady(plan, prepared, counts);
+      const history = plan.reconciledRebookStayChangeIds
+        ? await loadRebookHistory(prepared.candidate.root, prepared.candidate.env)
+        : null;
+      assertRebookEnablementReady(plan, prepared, counts, history);
     }
     const environments = Object.fromEntries(Object.values(prepared).map(item => [item.app.pm2_env.pm_id, item.env]));
     const apps = getApps();
@@ -902,6 +983,9 @@ module.exports = {
   countRebookOwnershipState,
   effectiveMongoUri,
   readRebookOwnershipCounts,
+  readRebookHistory,
+  validateReconciledRebookPlan,
+  assertRebookHistoryReconciled,
   assertRebookEnablementReady,
   assertRebookGatePlan,
   validateRebookGatePlan,
