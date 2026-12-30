@@ -396,7 +396,52 @@ function assertRebookEnablementReady(plan, prepared, counts) {
   }
 }
 
+/**
+ * REBOOK gate modes (exactly one may be set; all are booleans):
+ *   enableRebookOnCutover - first enablement (same release, zero REBOOK history).
+ *   keepRebookEnabled     - carry an already-enabled gate onto a new release.
+ *   disableRebook         - explicitly turn the gate off.
+ * With none set the candidate starts disabled, which is only allowed when the
+ * current API is not enabled (see assertRebookGatePlan). Rollback starts
+ * disabled, except in keep mode: there both candidate and rollback releases must
+ * carry the ownership protocol, so a failed cutover restores the previous,
+ * enabled state instead of permanently closing the gate.
+ */
+const REBOOK_GATE_MODES = Object.freeze(['enableRebookOnCutover', 'keepRebookEnabled', 'disableRebook']);
+
+function validateRebookGatePlan(plan) {
+  for (const key of REBOOK_GATE_MODES) {
+    if (plan[key] !== undefined && typeof plan[key] !== 'boolean') fail(`${key} must be a boolean`);
+  }
+  if (REBOOK_GATE_MODES.filter(key => plan[key] === true).length > 1) {
+    fail(`Only one of ${REBOOK_GATE_MODES.join(', ')} may be set`);
+  }
+}
+
+/**
+ * Preflight for every cutover. Never silently turns an enabled gate off, and
+ * only keeps it on when the current API is enabled and the candidate carries the
+ * REBOOK ownership protocol.
+ */
+function assertRebookGatePlan(plan, prepared) {
+  validateRebookGatePlan(plan);
+  const currentEnabled = prepared.current.app.pm2_env.REBOOK_ENABLED === 'true';
+  if (plan.keepRebookEnabled === true) {
+    if (!currentEnabled) fail('keepRebookEnabled requires the current API to run with REBOOK_ENABLED=true');
+    if (prepared.candidate.env.REBOOK_ENABLED !== 'false' || prepared.rollback.env.REBOOK_ENABLED !== 'false') {
+      fail('Candidate and rollback probes must be gate-disabled');
+    }
+    verifyOwnershipRelease(prepared.candidate.root);
+    verifyOwnershipRelease(prepared.rollback.root);
+    return;
+  }
+  if (currentEnabled && plan.disableRebook !== true) {
+    fail('REBOOK is enabled on the current API; the plan must set keepRebookEnabled or disableRebook');
+  }
+}
+
 function rebookGateForStart(role, plan) {
+  if (plan.keepRebookEnabled === true) return ['candidate', 'rollback'].includes(role) ? 'true' : 'false';
   return role === 'candidate' && plan.enableRebookOnCutover === true ? 'true' : 'false';
 }
 
@@ -653,9 +698,7 @@ async function main() {
   const planPath = path.resolve(args[0]);
   if (fs.statSync(planPath).mode & 0o077) fail('Deployment plan must be private (0600)');
   const plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
-  if (plan.enableRebookOnCutover !== undefined && typeof plan.enableRebookOnCutover !== 'boolean') {
-    fail('enableRebookOnCutover must be a boolean');
-  }
+  validateRebookGatePlan(plan);
   if (plan.deferSave !== undefined && typeof plan.deferSave !== 'boolean') {
     fail('deferSave must be a boolean');
   }
@@ -702,6 +745,7 @@ async function main() {
       const attestation = verifyRelease(prepared[role].root, plan[role], role);
       assertReleaseArrivalSources(prepared[role].root, attestation);
     }
+    assertRebookGatePlan(plan, prepared);
     if (plan.enableRebookOnCutover) {
       const counts = await countRebookOwnershipState(prepared.candidate.root, prepared.candidate.env);
       assertRebookEnablementReady(plan, prepared, counts);
@@ -841,6 +885,8 @@ module.exports = {
   effectiveMongoUri,
   readRebookOwnershipCounts,
   assertRebookEnablementReady,
+  assertRebookGatePlan,
+  validateRebookGatePlan,
   rebookGateForStart,
   validateTopology,
   cutover,

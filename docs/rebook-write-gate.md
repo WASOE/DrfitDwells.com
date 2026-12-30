@@ -43,17 +43,25 @@ and saves only after verification. On failure it restores the gate-capable
 rollback release with REBOOK disabled. Never enable by an unguarded PM2
 environment update.
 
-## Known limitation after first use (recorded 2026-12-30, PR #119 review)
+## Keeping REBOOK enabled across deploys (owner-approved 2026-12-30)
 
-`deploy-api-guarded.cjs` starts every candidate with `REBOOK_ENABLED=false`
-unless the plan sets `enableRebookOnCutover`, and that mode is refused as soon as
-production contains any `kind: "rebook"` StayChange or source-owner fence.
-Consequence: after REBOOK has been used once, the next ordinary guarded deploy
-turns Reassign off and the guard will not turn it back on. Before relying on
-REBOOK in daily operations, the owner must approve a reviewed guard change
-(e.g. a "keep enabled" mode that requires the current process to already run
-with `REBOOK_ENABLED=true` and the candidate to contain the ownership protocol).
-Never work around this with an unguarded PM2 environment edit.
+The private deployment plan states the REBOOK gate explicitly. At most one of
+these booleans may be `true`:
+
+| Plan field | Use | Preconditions (preflight) |
+|---|---|---|
+| `enableRebookOnCutover` | First enablement only | Same release for current and candidate; current, candidate and rollback gate-disabled; candidate has the ownership protocol; zero `rebook` StayChanges and zero source-owner fences |
+| `keepRebookEnabled` | Every routine deploy while Reassign is live | Current API runs with `REBOOK_ENABLED=true`; candidate and rollback probes gate-disabled; **both** candidate and rollback releases contain the ownership protocol (`verifyOwnershipRelease`). A newer candidate release is allowed |
+| `disableRebook` | Explicitly turn Reassign off | None |
+| none | Gate stays off | Refused if the current API is enabled. An enabled gate is never turned off silently |
+
+Rollback is started with `REBOOK_ENABLED=false`, except in keep mode: there the
+rollback release has been verified to contain the ownership protocol and is
+restored enabled, so a failed deploy returns to the previous state instead of
+closing the gate permanently (first enablement still rolls back disabled). After
+cutover the guard verifies that the new API's effective PM2 value matches the
+mode (`true` for enable/keep, `false` otherwise). Never enable or keep REBOOK by
+editing the PM2 environment outside the guard.
 
 ## Rollback
 
