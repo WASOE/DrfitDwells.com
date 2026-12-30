@@ -43,6 +43,18 @@ and saves only after verification. On failure it restores the gate-capable
 rollback release with REBOOK disabled. Never enable by an unguarded PM2
 environment update.
 
+## Known limitation after first use (recorded 2026-12-30, PR #119 review)
+
+`deploy-api-guarded.cjs` starts every candidate with `REBOOK_ENABLED=false`
+unless the plan sets `enableRebookOnCutover`, and that mode is refused as soon as
+production contains any `kind: "rebook"` StayChange or source-owner fence.
+Consequence: after REBOOK has been used once, the next ordinary guarded deploy
+turns Reassign off and the guard will not turn it back on. Before relying on
+REBOOK in daily operations, the owner must approve a reviewed guard change
+(e.g. a "keep enabled" mode that requires the current process to already run
+with `REBOOK_ENABLED=true` and the candidate to contain the ownership protocol).
+Never work around this with an unguarded PM2 environment edit.
+
 ## Rollback
 
 Keep REBOOK disabled before and throughout rollback. The pre-gate API ignores

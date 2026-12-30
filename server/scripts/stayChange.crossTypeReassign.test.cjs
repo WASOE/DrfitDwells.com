@@ -749,3 +749,21 @@ test('split payment: unpaid instalments block reassignment; settled instalments 
   const ok = await rebookReservation({ ...args, idempotencyKey: idem('split-done') });
   assert.equal(ok.status, 'completed');
 });
+
+test('review nit: carried cash uses the verified difference Payment, not a stale reporting projection', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  const up = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('nit1'),
+    upgradeSettlement: 'revolut', additionalChargeCents: 10000, ctx: adminCtx()
+  });
+  await recordRebookDifferencePayment({ bookingId: up.targetBookingId, method: 'revolut', ctx: adminCtx() });
+  // Simulate the projection update failing after the Payment was written.
+  await Booking.updateOne({ _id: up.targetBookingId }, { $set: { 'rebookReporting.differencePaidCents': 0 } });
+  const back = await rebookReservation({
+    bookingId: up.targetBookingId, targetCabinTypeId: aFrame.cabinType._id, targetUnitId: aFrame.units[0]._id,
+    idempotencyKey: idem('nit1-back'), downgradeDifferenceCents: 10000, ctx: adminCtx()
+  });
+  assert.equal((await Booking.findById(back.targetBookingId).lean()).rebookReporting.carriedCashCents, 30000);
+});

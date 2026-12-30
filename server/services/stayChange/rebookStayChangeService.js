@@ -50,7 +50,9 @@ const {
   resolveSourceContractualTotalCents,
   resolveRecognizedNetSettledCoverageCents,
   computeTransferredValueCents,
-  computeContractualTargetTotalCents
+  computeContractualTargetTotalCents,
+  STAY_CHANGE_DIFFERENCE_PROVIDER,
+  stayChangeDifferenceReference
 } = require('./rebookMoneyEvidence');
 const {
   REBOOK_KIND,
@@ -704,12 +706,25 @@ async function projectGuestCommunications(sc) {
   }
 }
 
+/** Upgrade difference verifiably received on the source (its Payment row, not the reporting projection). */
+async function verifiedDifferencePaidCents(source) {
+  if (!source?.settledByStayChangeId) return 0;
+  const payment = await Payment.findOne({
+    reservationId: source._id,
+    provider: STAY_CHANGE_DIFFERENCE_PROVIDER,
+    providerReference: stayChangeDifferenceReference(source.settledByStayChangeId),
+    status: 'paid'
+  }).select('amount').lean();
+  const cents = payment ? Math.round(Number(payment.amount) * 100) : 0;
+  return Number.isSafeInteger(cents) && cents > 0 ? cents : 0;
+}
+
 /** Cash actually collected across the move chain, for reporting only (never payment evidence). */
-function buildRebookReporting(source) {
+function buildRebookReporting(source, sourceDifferencePaidCents = 0) {
   const prior = source.rebookReporting || {};
   const nonNeg = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : 0);
   return {
-    carriedCashCents: nonNeg(source.stripePaidAmountCents) + nonNeg(prior.carriedCashCents) + nonNeg(prior.differencePaidCents),
+    carriedCashCents: nonNeg(source.stripePaidAmountCents) + nonNeg(prior.carriedCashCents) + nonNeg(sourceDifferencePaidCents),
     differencePaidCents: 0,
     predecessorBookingIds: [...(prior.predecessorBookingIds || []), source._id],
     originSource: prior.originSource || source.provenance?.source || null
@@ -726,7 +741,7 @@ function replacementValueCents(sc) {
   return sc.money.contractualTargetTotalCents + (Number(sc.money.retainedCents) || 0);
 }
 
-function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
+function buildReplacementDoc(sc, source, contractualTargetTotalCents, status, sourceDifferencePaidCents = 0) {
   const srcSnap = sc.sourceSnapshot || {};
   const tgtSnap = sc.targetSnapshot || {};
   const totalPrice = contractualTargetTotalCents / 100;
@@ -762,7 +777,7 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
     totalPrice,
     totalValueCents: contractualTargetTotalCents,
     status,
-    rebookReporting: buildRebookReporting(source),
+    rebookReporting: buildRebookReporting(source, sourceDifferencePaidCents),
     settledByStayChangeId: sc._id,
     provenance: {
       source: 'stay_change_rebook',
@@ -816,7 +831,7 @@ async function createReplacementBooking(sc, source) {
     ? sc.money.sourceContractualTotalCents
     : contractual;
   const status = transferred >= Math.min(contractual, sourceContractual) ? 'confirmed' : 'pending';
-  const doc = buildReplacementDoc(sc, source, replacementValueCents(sc), status);
+  const doc = buildReplacementDoc(sc, source, replacementValueCents(sc), status, await verifiedDifferencePaidCents(source));
   try {
     const created = await Booking.create(doc);
     return { ok: true, booking: created, adopted: false };
