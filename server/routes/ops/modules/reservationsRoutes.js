@@ -34,6 +34,7 @@ const {
 const { reallocateReservation } = require('../../../services/stayChange/reallocateStayChangeService');
 const { rebookReservation } = require('../../../services/stayChange/rebookStayChangeService');
 const { assertRebookEnabled } = require('../../../services/stayChange/rebookWriteGate');
+const { recordRebookDifferencePayment } = require('../../../services/stayChange/rebookDifferencePaymentService');
 const { getRebookCandidatesReadModel } = require('../../../services/ops/readModels/rebookCandidatesReadModel');
 const { editGuestContact } = require('../../../services/ops/domain/guestWriteService');
 const {
@@ -618,7 +619,10 @@ router.post(
     body('targetUnitId').optional({ nullable: true }).isMongoId(),
     body('reason').optional({ nullable: true }).isString().isLength({ max: 500 }),
     body('acceptExternalHoldWarnings').optional().isBoolean(),
-    body('waiveUpgradeCents').optional({ nullable: true }).isInt({ min: 0 })
+    body('waiveUpgradeCents').optional({ nullable: true }).isInt({ min: 0 }),
+    body('upgradeSettlement').optional({ nullable: true }).isIn(['complimentary', 'bank_transfer', 'revolut']),
+    body('additionalChargeCents').optional({ nullable: true }).isInt({ min: 0 }),
+    body('downgradeDifferenceCents').optional({ nullable: true }).isInt({ min: 0 })
   ],
   async (req, res) => {
     try {
@@ -643,7 +647,10 @@ router.post(
       'targetUnitId',
       'reason',
       'acceptExternalHoldWarnings',
-      'waiveUpgradeCents'
+      'waiveUpgradeCents',
+      'upgradeSettlement',
+      'additionalChargeCents',
+      'downgradeDifferenceCents'
     ]);
     const unknown = Object.keys(req.body || {}).filter((k) => !allowed.has(k));
     if (unknown.length > 0) {
@@ -684,11 +691,50 @@ router.post(
         reason: req.body.reason || null,
         acceptExternalHoldWarnings: Boolean(req.body.acceptExternalHoldWarnings),
         waiveUpgradeCents: req.body.waiveUpgradeCents == null ? 0 : Number(req.body.waiveUpgradeCents),
+        upgradeSettlement: req.body.upgradeSettlement || null,
+        additionalChargeCents: req.body.additionalChargeCents == null ? 0 : Number(req.body.additionalChargeCents),
+        downgradeDifferenceCents:
+          req.body.downgradeDifferenceCents == null ? 0 : Number(req.body.downgradeDifferenceCents),
         ctx: {
           req,
           user: req.user,
           route: 'POST /api/ops/reservations/:id/actions/rebook',
           idempotencyKey: req.body.idempotencyKey
+        }
+      });
+      return res.json({ success: true, data });
+    } catch (error) {
+      return handleDomainError(res, error);
+    }
+  }
+);
+
+router.post(
+  '/:id/actions/rebook-difference-paid',
+  validateId('id'),
+  [
+    body('method').isIn(['bank_transfer', 'revolut']).withMessage('method must be bank_transfer or revolut'),
+    body('reference').optional({ nullable: true }).isString().isLength({ max: 200 })
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        errorType: 'validation',
+        message: 'Validation failed',
+        errors: errors.array()
+      });
+    }
+    try {
+      const data = await recordRebookDifferencePayment({
+        bookingId: req.params.id,
+        method: req.body.method,
+        reference: req.body.reference || null,
+        ctx: {
+          req,
+          user: req.user,
+          route: 'POST /api/ops/reservations/:id/actions/rebook-difference-paid'
         }
       });
       return res.json({ success: true, data });

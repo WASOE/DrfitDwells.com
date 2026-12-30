@@ -170,6 +170,8 @@ async function safeOpenManualReviewItem(params) {
   }
 }
 
+const { passesPaymentProofIncludingRebook } = require('./rebookPaymentProof');
+
 /**
  * Strict payment-proof guard (D-12). Mirrors the orchestrator's check so the
  * dispatcher rejects jobs whose underlying booking lost its payment proof
@@ -1210,7 +1212,8 @@ async function processClaimedJobInner({ job, now }) {
       });
       return { ran: true, terminal: 'skipped_status_guard', reason: 'status_guard' };
     }
-    if (shouldApplyPaymentProofGuard(rule, job) && !passesPaymentProofGuard(booking)) {
+    if (shouldApplyPaymentProofGuard(rule, job) &&
+        !(await passesPaymentProofIncludingRebook(booking, passesPaymentProofGuard))) {
       await transitionClaimedJob({
         jobId: job._id,
         $set: { status: 'failed', lastError: 'payment_proof_guard_blocked' }

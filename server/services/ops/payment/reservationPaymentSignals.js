@@ -12,7 +12,18 @@ function derivePaymentStatusFromTrail(payments) {
  * REBOOK-S2: coverage transferred via StayChange (not a Payment row).
  * Callers may pass the StayChange doc when booking.settledByStayChangeId is set.
  */
-function deriveStatusFromRebookTransfer({ booking, rebookStayChange }) {
+/** EUR cents actually paid on the replacement itself (e.g. a recorded upgrade difference). */
+function incrementalPaidCentsOnReplacement(linkedPaymentTrail) {
+  let cents = 0;
+  for (const p of linkedPaymentTrail || []) {
+    if (String(p?.status) !== 'paid') continue;
+    const amount = Math.round(Number(p.amount) * 100);
+    if (Number.isSafeInteger(amount) && amount > 0) cents += amount;
+  }
+  return cents;
+}
+
+function deriveStatusFromRebookTransfer({ booking, rebookStayChange, replacementIncrementalPaidCents = 0 }) {
   if (!booking?.settledByStayChangeId || !rebookStayChange) return null;
   if (String(rebookStayChange._id) !== String(booking.settledByStayChangeId)) return null;
 
@@ -26,7 +37,7 @@ function deriveStatusFromRebookTransfer({ booking, rebookStayChange }) {
 
   const coverage = resolveReplacementCoverageCents({
     rebookStayChange,
-    replacementIncrementalPaidCents: 0,
+    replacementIncrementalPaidCents,
     replacementVoucherCents: Number.isFinite(booking.giftVoucherAppliedCents)
       ? Math.max(0, Math.round(booking.giftVoucherAppliedCents))
       : 0
@@ -110,10 +121,20 @@ function assessReservationPaymentCoverage({
   const result = (paymentStatus, coverage = null) => ({ paymentStatus, coverage });
 
   const linkedStatus = derivePaymentStatusFromTrail(linkedPaymentTrail);
-  if (linkedStatus) return result(linkedStatus);
 
-  const rebookStatus = deriveStatusFromRebookTransfer({ booking, rebookStayChange });
-  if (rebookStatus) return result(rebookStatus);
+  // REBOOK replacement: transferred value + money paid on the replacement versus
+  // its contractual total. A single 'paid' row (e.g. a recorded upgrade
+  // difference) must not mark the whole stay paid. Attention states still win.
+  if (booking?.settledByStayChangeId && !['disputed', 'failed', 'refunded'].includes(linkedStatus)) {
+    const rebookStatus = deriveStatusFromRebookTransfer({
+      booking,
+      rebookStayChange,
+      replacementIncrementalPaidCents: incrementalPaidCentsOnReplacement(linkedPaymentTrail)
+    });
+    if (rebookStatus) return result(rebookStatus);
+  }
+
+  if (linkedStatus) return result(linkedStatus);
 
   const provenanceSource = String(booking?.provenance?.source || '').trim();
   const hasStripePaymentIntent = typeof booking?.stripePaymentIntentId === 'string' && booking.stripePaymentIntentId.trim().length > 0;

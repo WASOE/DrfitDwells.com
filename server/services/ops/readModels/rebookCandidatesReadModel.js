@@ -71,7 +71,7 @@ async function getRebookCandidatesReadModel(reservationId, ctx = {}) {
       : await CabinNightClaim.exists({ cabinId: target.cabinId, night: { $in: nights } });
     if (claimed) continue;
     const priceCents = await quoteRebookTarget(booking, target);
-    if (priceCents < contractual.cents) continue;
+    const differenceCents = priceCents - contractual.cents;
     candidates.push({
       id: String(target.unitId || target.cabinId),
       label: target.label,
@@ -80,8 +80,12 @@ async function getRebookCandidatesReadModel(reservationId, ctx = {}) {
       targetUnitId: target.unitId ? String(target.unitId) : null,
       capacity: target.entity.capacity,
       canonicalTargetQuoteCents: priceCents,
-      differenceCents: priceCents - contractual.cents,
-      settlementType: priceCents === contractual.cents ? 'equal_price' : 'complimentary_upgrade',
+      // Signed: positive = upgrade (complimentary, bank transfer or Revolut);
+      // negative = cheaper destination (difference is never refunded automatically).
+      differenceCents,
+      priceChange: differenceCents > 0 ? 'upgrade' : differenceCents < 0 ? 'downgrade' : 'equal',
+      // Already-paid value above the destination price that stays with the original payment.
+      notRefundedCents: differenceCents < 0 ? Math.max(0, transferred.cents - priceCents) : 0,
       externalHoldWarning: conflicts.warnings.length > 0
     });
   }

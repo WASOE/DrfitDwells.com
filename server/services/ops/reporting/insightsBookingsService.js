@@ -6,6 +6,8 @@ const { baseBookingFilter } = require('./reportingFilters');
 const {
   bookingRevenueCents,
   bookingCashCollectedCents,
+  CASH_COLLECTED_CENTS_EXPR,
+  CHANNEL_SOURCE_EXPR,
   resolveChannel
 } = require('./normalizedStayRow');
 const {
@@ -23,19 +25,19 @@ function idString(value) {
   return value ? String(value) : null;
 }
 
+const STAFF_SOURCES = ['admin_manual', 'operator_manual'];
+
+/** Matches the channel of the original sale (REBOOK replacements keep their origin's channel). */
 function bookingChannelMatch(channelFilter) {
   if (!channelFilter) return null;
   if (channelFilter === 'website') {
-    return { 'provenance.source': 'guest_portal' };
+    return { $expr: { $eq: [CHANNEL_SOURCE_EXPR, 'guest_portal'] } };
   }
   if (channelFilter === 'staff') {
-    return { 'provenance.source': { $in: ['admin_manual', 'operator_manual'] } };
+    return { $expr: { $in: [CHANNEL_SOURCE_EXPR, STAFF_SOURCES] } };
   }
   return {
-    $nor: [
-      { 'provenance.source': 'guest_portal' },
-      { 'provenance.source': { $in: ['admin_manual', 'operator_manual'] } }
-    ]
+    $expr: { $not: [{ $in: [{ $ifNull: [CHANNEL_SOURCE_EXPR, null] }, ['guest_portal', ...STAFF_SOURCES]] }] }
   };
 }
 
@@ -71,13 +73,8 @@ function projectBookingRow(basis) {
     channel: {
       $switch: {
         branches: [
-          { case: { $eq: ['$provenance.source', 'guest_portal'] }, then: 'website' },
-          {
-            case: {
-              $in: ['$provenance.source', ['admin_manual', 'operator_manual']]
-            },
-            then: 'staff'
-          }
+          { case: { $eq: [CHANNEL_SOURCE_EXPR, 'guest_portal'] }, then: 'website' },
+          { case: { $in: [CHANNEL_SOURCE_EXPR, STAFF_SOURCES] }, then: 'staff' }
         ],
         default: 'other'
       }
@@ -98,9 +95,7 @@ function projectBookingRow(basis) {
         }
       ]
     },
-    paymentSnapshotAtBookingCents: {
-      $max: [0, { $round: [{ $ifNull: ['$stripePaidAmountCents', 0] }, 0] }]
-    },
+    paymentSnapshotAtBookingCents: CASH_COLLECTED_CENTS_EXPR,
     cabinId: {
       $cond: [{ $ifNull: ['$cabinId', false] }, { $toString: '$cabinId' }, null]
     },
@@ -272,7 +267,7 @@ async function aggregateInsightsBookings({
         .skip(skip)
         .limit(pagination.limit)
         .select(
-          '_id status checkIn checkOut createdAt totalPrice totalValueCents stripePaidAmountCents provenance cabinId cabinTypeId unitId'
+          '_id status checkIn checkOut createdAt totalPrice totalValueCents stripePaidAmountCents rebookReporting provenance cabinId cabinTypeId unitId'
         )
         .lean()
     ]);
@@ -320,7 +315,7 @@ async function aggregateInsightsBookings({
     provenance: {
       revenueSource: 'Booking.totalValueCents|totalPrice; LocationBooking.totalPrice for valley masters',
       paymentSnapshotSource:
-        'Booking.stripePaidAmountCents finalize snapshot; LocationBooking uses totalPrice when stripePaymentIntentId present',
+        'Booking.stripePaidAmountCents finalize snapshot (+ carried cash and recorded upgrade difference for reassigned bookings); LocationBooking uses totalPrice when stripePaymentIntentId present',
       locationBookingIncluded: ctx.includeLocationBookings,
       locationBookingLimitations: ctx.includeLocationBookings
         ? 'Valley buyout masters included once. Child bookings with excludeFromRevenueReporting are omitted.'

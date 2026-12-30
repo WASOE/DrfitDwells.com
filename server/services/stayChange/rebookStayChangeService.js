@@ -50,7 +50,9 @@ const {
   resolveSourceContractualTotalCents,
   resolveRecognizedNetSettledCoverageCents,
   computeTransferredValueCents,
-  computeContractualTargetTotalCents
+  computeContractualTargetTotalCents,
+  STAY_CHANGE_DIFFERENCE_PROVIDER,
+  stayChangeDifferenceReference
 } = require('./rebookMoneyEvidence');
 const {
   REBOOK_KIND,
@@ -65,6 +67,9 @@ const {
   PROMO_REASON
 } = require('./rebookPromoEligibility');
 const { assertRebookEnabled } = require('./rebookWriteGate');
+const { differenceSummary } = require('./rebookDifferencePaymentService');
+const BookingInstallment = require('../../models/BookingInstallment');
+const TERMINAL_INSTALLMENT_STATUSES = Object.freeze(['paid', 'voided', 'cancelled', 'waived']);
 const KIND = REBOOK_KIND;
 const ELIGIBLE_STATUSES = Object.freeze(['pending', 'confirmed']);
 const MRI_CATEGORY = 'stay_change_rebook_reconciliation';
@@ -92,6 +97,20 @@ const FINGERPRINT_KEYS = Object.freeze([
   'acceptExternalHoldWarnings',
   'reason'
 ]);
+
+/**
+ * Settlement keys appended to the canonical fingerprint only when used, so
+ * operations created before paid upgrades/downgrades keep their exact hash.
+ */
+const OPTIONAL_FINGERPRINT_KEYS = Object.freeze([
+  'additionalChargeCents',
+  'additionalChargeMethod',
+  'downgradeDifferenceCents'
+]);
+
+/** Instruments OPS may record for an agreed upgrade difference. No Stripe charging. */
+const DIFFERENCE_PAYMENT_METHODS = Object.freeze(['bank_transfer', 'revolut']);
+const UPGRADE_SETTLEMENTS = Object.freeze(['complimentary', ...DIFFERENCE_PAYMENT_METHODS]);
 
 function auditDedupeKeyFor(stayChangeId) {
   return `reservation_rebook:${String(stayChangeId)}`;
@@ -149,8 +168,123 @@ function buildPayloadFingerprint(values) {
     acceptExternalHoldWarnings: Boolean(values.acceptExternalHoldWarnings),
     reason: normalizeReasonForFingerprint(values.reason)
   };
-  const canonical = `{${FINGERPRINT_KEYS.map((k) => `${JSON.stringify(k)}:${JSON.stringify(normalized[k])}`).join(',')}}`;
+  const keys = [...FINGERPRINT_KEYS];
+  if (Number(values.additionalChargeCents || 0) > 0) {
+    normalized.additionalChargeCents = Number(values.additionalChargeCents);
+    normalized.additionalChargeMethod = String(values.additionalChargeMethod || '');
+    keys.push('additionalChargeCents', 'additionalChargeMethod');
+  }
+  if (Number(values.downgradeDifferenceCents || 0) > 0) {
+    normalized.downgradeDifferenceCents = Number(values.downgradeDifferenceCents);
+    keys.push('downgradeDifferenceCents');
+  }
+  const canonical = `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(normalized[k])}`).join(',')}}`;
   return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * Price-difference settlement for a REBOOK. The difference is always measured
+ * against the original booking price (source contractual total).
+ *
+ * - equal price: nothing to settle.
+ * - upgrade: operator chooses complimentary (business waives the exact
+ *   difference) or bank transfer / Revolut (guest owes the exact difference,
+ *   recorded later as a Payment on the replacement once received).
+ * - downgrade: operator acknowledges the exact difference; nothing is refunded
+ *   automatically. Any already-paid surplus is recorded as retainedCents.
+ *
+ * Every amount must equal the server-computed difference (exact-content
+ * confirmation); a stale preview is rejected rather than re-priced.
+ */
+function resolveRebookSettlement({
+  sourceContractualCents,
+  transferredCents,
+  canonicalTargetQuoteCents,
+  upgradeSettlement = null,
+  waiveUpgradeCents = 0,
+  additionalChargeCents = 0,
+  downgradeDifferenceCents = 0
+}) {
+  const diff = canonicalTargetQuoteCents - sourceContractualCents;
+  const none = {
+    waivedUpgradeCents: 0,
+    additionalChargeCents: 0,
+    additionalChargeMethod: null,
+    retainedCents: 0
+  };
+  if (upgradeSettlement != null && !UPGRADE_SETTLEMENTS.includes(upgradeSettlement)) {
+    throw createDomainError('validation', 'upgradeSettlement must be complimentary, bank_transfer or revolut', {
+      code: 'UPGRADE_SETTLEMENT_INVALID'
+    });
+  }
+  if (diff <= 0 && (upgradeSettlement || additionalChargeCents > 0)) {
+    throw err('UPGRADE_SETTLEMENT_NOT_APPLICABLE', 'Destination is not more expensive; no upgrade settlement applies', 409);
+  }
+  if (diff >= 0 && downgradeDifferenceCents > 0) {
+    throw err('DOWNGRADE_NOT_APPLICABLE', 'Destination is not cheaper; no downgrade difference applies', 409);
+  }
+
+  if (diff === 0) {
+    if (waiveUpgradeCents > 0) {
+      throw err('WAIVER_NOT_APPLICABLE', 'Waiver not applicable for equal-price REBOOK', 409);
+    }
+    return { ...none, settlementType: 'equal_price' };
+  }
+
+  if (diff < 0) {
+    if (waiveUpgradeCents > 0) {
+      throw err('WAIVER_NOT_APPLICABLE', 'Waiver not applicable for a cheaper destination', 409);
+    }
+    if (downgradeDifferenceCents !== -diff) {
+      throw err(
+        'DOWNGRADE_ACK_REQUIRED',
+        'A cheaper destination requires acknowledging the exact price difference (not refunded automatically)',
+        409,
+        { expectedDowngradeDifferenceCents: -diff, downgradeDifferenceCents }
+      );
+    }
+    return {
+      ...none,
+      settlementType: 'downgrade_no_refund',
+      retainedCents: Math.max(0, transferredCents - canonicalTargetQuoteCents)
+    };
+  }
+
+  // Upgrade. A bare waiver without a named settlement is the original complimentary contract.
+  const settlement = upgradeSettlement || (waiveUpgradeCents > 0 ? 'complimentary' : null);
+  if (settlement === 'complimentary') {
+    if (additionalChargeCents > 0) {
+      throw err('UPGRADE_SETTLEMENT_INVALID', 'Complimentary upgrade cannot also charge the guest', 409);
+    }
+    if (waiveUpgradeCents !== diff) {
+      throw err('UPGRADE_WAIVER_REQUIRED', 'Complimentary upgrade must waive the exact difference', 409, {
+        expectedWaiverCents: diff,
+        waiveUpgradeCents
+      });
+    }
+    return { ...none, settlementType: 'complimentary_upgrade', waivedUpgradeCents: diff };
+  }
+  if (DIFFERENCE_PAYMENT_METHODS.includes(settlement)) {
+    if (waiveUpgradeCents > 0) {
+      throw err('UPGRADE_SETTLEMENT_INVALID', 'A paid upgrade cannot also waive the difference', 409);
+    }
+    if (additionalChargeCents !== diff) {
+      throw err('PRICE_DIFFERENCE_CHANGED', 'Paid upgrade must confirm the exact difference', 409, {
+        expectedAdditionalChargeCents: diff,
+        additionalChargeCents
+      });
+    }
+    return {
+      ...none,
+      settlementType: 'paid_upgrade',
+      additionalChargeCents: diff,
+      additionalChargeMethod: settlement
+    };
+  }
+  throw err('UPGRADE_WAIVER_REQUIRED', 'Choose how the upgrade difference is settled', 409, {
+    expectedWaiverCents: diff,
+    waiveUpgradeCents
+  });
 }
 
 function sameIntent(sc, fingerprint) {
@@ -171,6 +305,9 @@ function toResult(sc, extra = {}) {
           transferredValueCents: sc.money.transferredValueCents,
           canonicalTargetQuoteCents: sc.money.canonicalTargetQuoteCents,
           waivedUpgradeCents: sc.money.waivedUpgradeCents,
+          additionalChargeCents: sc.money.additionalChargeCents || 0,
+          additionalChargeMethod: sc.money.additionalChargeMethod || null,
+          retainedCents: sc.money.retainedCents || 0,
           contractualTargetTotalCents: sc.money.contractualTargetTotalCents,
           currency: sc.money.currency
         }
@@ -457,6 +594,8 @@ async function assertSourceOwnsClaims(booking) {
       bookingId: booking._id,
       checkIn: booking.checkIn,
       checkOut: booking.checkOut,
+      // A REBOOK replacement's cabin-nights are tagged with the REBOOK that created it.
+      stayChangeId: booking.settledByStayChangeId || null,
       mode: 'exact'
     });
   }
@@ -503,7 +642,106 @@ async function tombstoneSourceReservationBlocks(sourceBookingId) {
   );
 }
 
-function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
+/**
+ * What the guest has already been told about arrival/access. Carried to the
+ * replacement so the arrival scheduler's own revision logic decides: nothing
+ * sent yet -> initial for the new accommodation; already sent -> a correction
+ * because the accommodation (state key) changed. Scheduling/handoff fields are
+ * not copied; the replacement starts its own generation.
+ */
+function inheritedArrivalCommunicationState(source) {
+  const raw = source?.arrivalCommsV2;
+  if (!raw || typeof raw !== 'object') return undefined;
+  return {
+    communicationRevision: Number(raw.communicationRevision) || 0,
+    lastCommunicatedRevision: raw.lastCommunicatedRevision ?? null,
+    lastCommunicatedStateKey: raw.lastCommunicatedStateKey || null,
+    accessCommunicationRevision: Number(raw.accessCommunicationRevision) || 0,
+    lastAccessCommunicatedRevision: raw.lastAccessCommunicatedRevision ?? null,
+    lastAccessCommunicatedStateKey: raw.lastAccessCommunicatedStateKey || null
+  };
+}
+
+/**
+ * Post-completion messaging projection. Never throws; communication failures
+ * must not fail a completed move. Mirrors the hooks every other booking
+ * lifecycle path uses: the cancelled source stops its scheduled messages, the
+ * replacement is scheduled through the durable arrival handoff and the GMA
+ * orchestrator (which accepts the source's payment proof, see rebookPaymentProof).
+ */
+async function projectGuestCommunications(sc) {
+  const log = (phase, error) => console.error(JSON.stringify({
+    source: 'stay_change_rebook', phase, stayChangeId: String(sc._id), error: error?.message || String(error)
+  }));
+  try {
+    const orchestrator = require('../messaging/messageOrchestrator');
+    // Independent: a failure on the source must not block the replacement.
+    Promise.resolve()
+      .then(() => orchestrator.notifyBookingStatusChange({
+        bookingId: sc.bookingId, previousStatus: 'confirmed', nextStatus: 'cancelled', transitionKind: 'rebook_source'
+      }))
+      .catch(e => log('messaging_source_hook_error', e));
+    Promise.resolve()
+      .then(() => orchestrator.notifyBookingCreated({ bookingId: sc.targetBookingId }))
+      .catch(e => log('messaging_target_hook_error', e));
+  } catch (e) {
+    log('messaging_hook_require_error', e);
+  }
+  try {
+    // Cancelled original: the arrival scheduler cancels its T-3 and T-24h jobs.
+    const { syncArrivalAutomationForBooking } = require('../messaging/arrival/arrivalAutomationScheduler');
+    await syncArrivalAutomationForBooking({ bookingId: sc.bookingId, reason: 'stay_change_rebook_source' });
+  } catch (e) {
+    log('arrival_source_cancel_error', e);
+  }
+  try {
+    // A pending replacement is scheduled later by the normal Confirm hook.
+    const target = await Booking.findById(sc.targetBookingId).select('status').lean();
+    if (target?.status === 'confirmed') {
+      const { scheduleArrivalForConfirmedBookingSafely } = require('../messaging/arrival/arrivalScheduleHandoffService');
+      await scheduleArrivalForConfirmedBookingSafely({ bookingId: sc.targetBookingId, source: 'stay_change_rebook' });
+    }
+  } catch (e) {
+    log('arrival_handoff_error', e);
+  }
+}
+
+/** Upgrade difference verifiably received on the source (its Payment row, not the reporting projection). */
+async function verifiedDifferencePaidCents(source) {
+  if (!source?.settledByStayChangeId) return 0;
+  const payment = await Payment.findOne({
+    reservationId: source._id,
+    provider: STAY_CHANGE_DIFFERENCE_PROVIDER,
+    providerReference: stayChangeDifferenceReference(source.settledByStayChangeId),
+    status: 'paid'
+  }).select('amount').lean();
+  const cents = payment ? Math.round(Number(payment.amount) * 100) : 0;
+  return Number.isSafeInteger(cents) && cents > 0 ? cents : 0;
+}
+
+/** Cash actually collected across the move chain, for reporting only (never payment evidence). */
+function buildRebookReporting(source, sourceDifferencePaidCents = 0) {
+  const prior = source.rebookReporting || {};
+  const nonNeg = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : 0);
+  return {
+    carriedCashCents: nonNeg(source.stripePaidAmountCents) + nonNeg(prior.carriedCashCents) + nonNeg(sourceDifferencePaidCents),
+    differencePaidCents: 0,
+    predecessorBookingIds: [...(prior.predecessorBookingIds || []), source._id],
+    originSource: prior.originSource || source.provenance?.source || null
+  };
+}
+
+/**
+ * Replacement booking value: the contractual target total plus any already
+ * paid surplus kept on a cheaper move (not refunded automatically). This is
+ * what the guest has committed and what reporting counts; a later move of the
+ * replacement measures its difference against this value.
+ */
+function replacementValueCents(sc) {
+  return sc.money.contractualTargetTotalCents + (Number(sc.money.retainedCents) || 0);
+}
+
+function buildReplacementDoc(sc, source, contractualTargetTotalCents, status, sourceDifferencePaidCents = 0) {
   const srcSnap = sc.sourceSnapshot || {};
   const tgtSnap = sc.targetSnapshot || {};
   const totalPrice = contractualTargetTotalCents / 100;
@@ -514,6 +752,8 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
 
   const doc = {
     _id: sc.targetBookingId,
+    // The stay was booked when the original was booked; the move is in provenance.
+    createdAt: source.createdAt || undefined,
     guestInfo: {
       firstName: source.guestInfo.firstName,
       lastName: source.guestInfo.lastName,
@@ -537,6 +777,7 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
     totalPrice,
     totalValueCents: contractualTargetTotalCents,
     status,
+    rebookReporting: buildRebookReporting(source, sourceDifferencePaidCents),
     settledByStayChangeId: sc._id,
     provenance: {
       source: 'stay_change_rebook',
@@ -551,10 +792,15 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
     checkoutSessionId: null,
     stripePaidAmountCents: null,
     giftVoucherAppliedCents: 0,
-    confirmationEmailSentAt: null,
+    // Same guest, same stay: the guest keeps receiving the same scheduled
+    // communications. No new confirmation email is sent for the move itself.
+    confirmationEmailSentAt: source.confirmationEmailSentAt || null,
     metaPurchaseSentAt: null,
-    suppressGuestEmail: true,
+    suppressGuestEmail: source.suppressGuestEmail === true,
     sendGuestConfirmationEmail: false,
+    arrivalCommsV2: inheritedArrivalCommunicationState(source),
+    winterAcknowledgement: source.winterAcknowledgement?.acknowledgedAt ? source.winterAcknowledgement : undefined,
+    manualReservationPurpose: source.manualReservationPurpose || null,
     cancellationSettlement: undefined,
     locationBookingId: undefined,
     attribution: undefined
@@ -578,8 +824,14 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
 async function createReplacementBooking(sc, source) {
   const contractual = sc.money.contractualTargetTotalCents;
   const transferred = sc.money.transferredValueCents;
-  const status = transferred >= contractual ? 'confirmed' : 'pending';
-  const doc = buildReplacementDoc(sc, source, contractual, status);
+  // A fully paid original stays confirmed: an agreed paid-upgrade difference is an
+  // outstanding payment balance on the replacement, not a reservation downgrade.
+  // Equal/complimentary/downgrade moves reduce to the original rule (coverage >= contractual).
+  const sourceContractual = Number.isInteger(sc.money.sourceContractualTotalCents)
+    ? sc.money.sourceContractualTotalCents
+    : contractual;
+  const status = transferred >= Math.min(contractual, sourceContractual) ? 'confirmed' : 'pending';
+  const doc = buildReplacementDoc(sc, source, replacementValueCents(sc), status, await verifiedDifferencePaidCents(source));
   try {
     const created = await Booking.create(doc);
     return { ok: true, booking: created, adopted: false };
@@ -705,6 +957,8 @@ async function casSourceToRebooked(sc, sourceBooking) {
           settlementRecordedAt: new Date(),
           financialSnapshot
         },
+        // Not a lost sale: its value and cash are reported once, on the replacement.
+        excludeFromRevenueReporting: true,
         'provenance.lastTransition': 'rebook_source_projected',
         'provenance.lastTransitionAt': new Date()
       }
@@ -963,6 +1217,8 @@ async function reconcileRebookStayChange(stayChangeId, ctx = {}) {
   }
   await assertSourceOperationOwnership(sc);
   if (sc.status === 'completed') {
+    // Idempotent: repairs communications if the completing call was interrupted.
+    await projectGuestCommunications(sc);
     return toResult(sc, { changed: false, resumed: true });
   }
   if (sc.status === 'needs_reconciliation') {
@@ -1150,7 +1406,9 @@ async function runForwardFromCommitted(sc, source, ctx) {
   }
 
   await advanceToCompleted(sc, ctx);
-  return toResult(await StayChange.findById(sc._id), { changed: true, resumed: true });
+  const done = await StayChange.findById(sc._id);
+  if (done?.status === 'completed') await projectGuestCommunications(done);
+  return toResult(done, { changed: true, resumed: true });
 }
 
 async function resolveTargetEntity({ targetCabinId, targetCabinTypeId, targetUnitId }) {
@@ -1234,6 +1492,9 @@ async function rebookReservation({
   reason = null,
   acceptExternalHoldWarnings = false,
   waiveUpgradeCents = 0,
+  upgradeSettlement = null,
+  additionalChargeCents = 0,
+  downgradeDifferenceCents = 0,
   ctx = {}
 }) {
   assertRebookEnabled();
@@ -1253,6 +1514,21 @@ async function rebookReservation({
       code: 'WAIVER_INVALID'
     });
   }
+  const chargeCents = Number(additionalChargeCents || 0);
+  const downgradeCents = Number(downgradeDifferenceCents || 0);
+  for (const [name, value] of [['additionalChargeCents', chargeCents], ['downgradeDifferenceCents', downgradeCents]]) {
+    if (!Number.isInteger(value) || value < 0) {
+      throw createDomainError('validation', `${name} must be a non-negative integer`, {
+        code: 'SETTLEMENT_AMOUNT_INVALID'
+      });
+    }
+  }
+  if (upgradeSettlement != null && !UPGRADE_SETTLEMENTS.includes(upgradeSettlement)) {
+    throw createDomainError('validation', 'upgradeSettlement must be complimentary, bank_transfer or revolut', {
+      code: 'UPGRADE_SETTLEMENT_INVALID'
+    });
+  }
+  const chargeMethod = DIFFERENCE_PAYMENT_METHODS.includes(upgradeSettlement) ? upgradeSettlement : null;
 
   const booking = await Booking.findById(bookingId);
   if (!booking) {
@@ -1306,7 +1582,10 @@ async function rebookReservation({
       canonicalTargetQuoteCents: roundedQuote,
       waiveUpgradeCents: waiverCents,
       acceptExternalHoldWarnings,
-      reason
+      reason,
+      additionalChargeCents: chargeCents,
+      additionalChargeMethod: chargeMethod,
+      downgradeDifferenceCents: downgradeCents
     });
     if (!sameIntent(existing, fingerprint)) {
       throw err(
@@ -1329,30 +1608,16 @@ async function rebookReservation({
   });
   const canonicalTargetQuoteCents = await quoteRebookTarget(booking, target);
 
-  let settlementType;
-  let waivedUpgradeCents = 0;
-  if (canonicalTargetQuoteCents < contractual.cents) {
-    throw err('DOWNGRADE_UNSUPPORTED', 'Cheaper target is not supported in S3', 409);
-  }
-  if (canonicalTargetQuoteCents === contractual.cents) {
-    if (waiverCents > 0) {
-      throw err('WAIVER_NOT_APPLICABLE', 'Waiver not applicable for equal-price REBOOK', 409);
-    }
-    settlementType = 'equal_price';
-    waivedUpgradeCents = 0;
-  } else {
-    const expectedWaiver = canonicalTargetQuoteCents - contractual.cents;
-    if (waiverCents !== expectedWaiver) {
-      throw err(
-        'UPGRADE_WAIVER_REQUIRED',
-        'S3 requires full complimentary waiver of the upgrade delta',
-        409,
-        { expectedWaiverCents: expectedWaiver, waiveUpgradeCents: waiverCents }
-      );
-    }
-    settlementType = 'complimentary_upgrade';
-    waivedUpgradeCents = expectedWaiver;
-  }
+  const settlement = resolveRebookSettlement({
+    sourceContractualCents: contractual.cents,
+    transferredCents: transferred.cents,
+    canonicalTargetQuoteCents,
+    upgradeSettlement,
+    waiveUpgradeCents: waiverCents,
+    additionalChargeCents: chargeCents,
+    downgradeDifferenceCents: downgradeCents
+  });
+  const { settlementType, waivedUpgradeCents } = settlement;
 
   const contractualTarget = computeContractualTargetTotalCents(
     canonicalTargetQuoteCents,
@@ -1391,7 +1656,10 @@ async function rebookReservation({
     canonicalTargetQuoteCents,
     waiveUpgradeCents: waivedUpgradeCents,
     acceptExternalHoldWarnings,
-    reason
+    reason,
+    additionalChargeCents: settlement.additionalChargeCents,
+    additionalChargeMethod: settlement.additionalChargeMethod,
+    downgradeDifferenceCents: settlementType === 'downgrade_no_refund' ? downgradeCents : 0
   });
 
   const sourceSnap = buildSourceSnapshot({
@@ -1461,10 +1729,11 @@ async function rebookReservation({
       transferredValueCents: transferred.cents,
       canonicalTargetQuoteCents,
       waivedUpgradeCents,
-      additionalChargeCents: 0,
+      additionalChargeCents: settlement.additionalChargeCents,
+      additionalChargeMethod: settlement.additionalChargeMethod,
       refundCents: 0,
       creditCents: 0,
-      retainedCents: 0,
+      retainedCents: settlement.retainedCents,
       contractualTargetTotalCents: contractualTarget.cents,
       settlementType,
       currency: 'eur'
@@ -1529,6 +1798,36 @@ async function assertRebookSourceEligible(booking) {
     throw err('UNSUPPORTED_SOURCE', 'Source does not own expected inventory claims', 409, {
       ownership: sourceOwns
     });
+  }
+
+  // Unpaid instalments are collected against this booking; moving it would leave
+  // them charging a cancelled source that the replacement never sees.
+  const openInstallments = await BookingInstallment.countDocuments({
+    bookingId: booking._id,
+    status: { $nin: TERMINAL_INSTALLMENT_STATUSES }
+  });
+  if (openInstallments > 0) {
+    throw err('SPLIT_PAYMENT_OPEN', 'Reservation has unpaid instalments; reassign after they are settled', 409, {
+      openInstallments
+    });
+  }
+
+  // An agreed upgrade difference must be received before the replacement moves
+  // again; otherwise the obligation would silently disappear.
+  if (booking.settledByStayChangeId) {
+    const [inherited, payments] = await Promise.all([
+      StayChange.findById(booking.settledByStayChangeId).lean(),
+      Payment.find({ reservationId: booking._id }).lean()
+    ]);
+    const outstanding = differenceSummary(inherited, payments);
+    if (outstanding && !outstanding.paid) {
+      throw err(
+        'REASSIGNMENT_DIFFERENCE_OUTSTANDING',
+        'Mark the outstanding upgrade difference as paid before reassigning again',
+        409,
+        { outstandingCents: outstanding.outstandingCents }
+      );
+    }
   }
   return sourceShape;
 }
@@ -1616,6 +1915,10 @@ module.exports = {
   evaluateExternalAndHardConflicts,
   rebookReservation,
   reconcileRebookStayChange,
+  resolveRebookSettlement,
+  DIFFERENCE_PAYMENT_METHODS,
+  UPGRADE_SETTLEMENTS,
+  OPTIONAL_FINGERPRINT_KEYS,
   buildPayloadFingerprint,
   canonicalStayDateOnly,
   KIND,
