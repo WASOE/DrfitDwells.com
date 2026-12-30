@@ -25,6 +25,53 @@ const {
   computeMaxCashRefundableCents,
   computePreviouslyRefundedCents
 } = require('../domain/bookingRefundability');
+const StayChange = require('../../../models/StayChange');
+const { assessReservationPaymentCoverage } = require('../payment/reservationPaymentSignals');
+const { differenceSummary } = require('../../stayChange/rebookDifferencePaymentService');
+
+/**
+ * Cross-type reassignment (REBOOK) summary for either side of the move.
+ * Payments stay on the original booking; the replacement links to them here.
+ */
+async function loadReassignmentSummary(booking, payments) {
+  const isReplacement = Boolean(booking.settledByStayChangeId);
+  const isSource = booking.cancellationSettlement?.outcome === 'rebooked_or_moved' &&
+    Boolean(booking.rebookSourceOwnerId);
+  if (!isReplacement && !isSource) return { reassignment: null, paymentStatus: null };
+
+  const sc = await StayChange.findById(isReplacement ? booking.settledByStayChangeId : booking.rebookSourceOwnerId).lean();
+  if (!sc || sc.kind !== 'rebook') return { reassignment: null, paymentStatus: null };
+  const money = sc.money || {};
+  const original = money.sourceContractualTotalCents;
+  const destination = money.canonicalTargetQuoteCents;
+  const reassignment = {
+    role: isReplacement ? 'replacement' : 'original',
+    stayChangeId: String(sc._id),
+    status: sc.status,
+    originalBookingId: String(sc.bookingId),
+    replacementBookingId: sc.targetBookingId ? String(sc.targetBookingId) : null,
+    completedAt: sc.completedAt || null,
+    settlementType: money.settlementType || null,
+    originalPriceCents: Number.isInteger(original) ? original : null,
+    destinationPriceCents: Number.isInteger(destination) ? destination : null,
+    differenceCents: Number.isInteger(original) && Number.isInteger(destination) ? destination - original : null,
+    transferredValueCents: money.transferredValueCents ?? null,
+    waivedUpgradeCents: money.waivedUpgradeCents || 0,
+    additionalChargeCents: money.additionalChargeCents || 0,
+    additionalChargeMethod: money.additionalChargeMethod || null,
+    notRefundedCents: money.retainedCents || 0,
+    newTotalCents: money.contractualTargetTotalCents ?? null,
+    difference: isReplacement ? differenceSummary(sc, payments) : null
+  };
+  if (!isReplacement) return { reassignment, paymentStatus: null };
+  const { paymentStatus } = assessReservationPaymentCoverage({
+    booking,
+    linkedPaymentTrail: payments,
+    hasUnlinkedStripePayment: false,
+    rebookStayChange: sc
+  });
+  return { reassignment, paymentStatus };
+}
 
 async function resolveStayPropertyKindForBooking(booking) {
   try {
@@ -216,6 +263,9 @@ async function getReservationDetailReadModel(reservationId) {
     StayCredit.find({ originBookingId: booking._id }).sort({ originInstallmentSequence: 1 }).lean()
   ]);
 
+  const { reassignment, paymentStatus: reassignmentPaymentStatus } =
+    await loadReassignmentSummary(booking, payments);
+
   const strictIcs = isPublicIcsStrictEligibility();
   const paidSet = await loadPaidOrPartialReservationIdSet([String(booking._id)]);
   const exportSafety = resolveBookingExportSafety(booking, paidSet);
@@ -290,6 +340,10 @@ async function getReservationDetailReadModel(reservationId) {
     financialSummary,
     cleaningNotes: booking.cleaningNotes || null,
     cancellationSettlement: mapCancellationSettlementForOps(booking),
+    reassignment,
+    // Replacement bookings carry coverage via their REBOOK, not a Payment row;
+    // without this the status badge would fall back to an empty payment trail.
+    ...(reassignmentPaymentStatus ? { paymentStatus: reassignmentPaymentStatus } : {}),
     // Valley winter choice: guest confirmed the winter conditions and kept the booking.
     winterAcknowledgement: booking?.winterAcknowledgement?.acknowledgedAt
       ? {

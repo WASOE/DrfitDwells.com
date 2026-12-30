@@ -6,7 +6,7 @@ import {
   canMoveUnit,
   canReassignReservation,
   canResolveCancellationSettlement,
-  canShowLegacyReassign,
+  canReassignAcrossTypes,
   OPS_RESERVATION_ACTIONS,
   showCompletedNotCancellableMessage
 } from './opsReservationPermissions';
@@ -67,8 +67,11 @@ describe('opsReservationPermissions', () => {
     expect(canMoveUnit(adminSession, 'in_house', multi)).toBe(false);
     expect(canMoveUnit(operatorSession, 'confirmed', multi)).toBe(false);
     expect(canMoveUnit(adminSession, 'confirmed', single)).toBe(false);
-    expect(canShowLegacyReassign(adminSession, single)).toBe(true);
-    expect(canShowLegacyReassign(adminSession, multi)).toBe(false);
+    expect(canReassignAcrossTypes(adminSession, 'confirmed', single)).toBe(true);
+    expect(canReassignAcrossTypes(adminSession, 'pending', multi)).toBe(true);
+    expect(canReassignAcrossTypes(adminSession, 'in_house', multi)).toBe(false);
+    expect(canReassignAcrossTypes(operatorSession, 'confirmed', single)).toBe(false);
+    expect(canReassignAcrossTypes(adminSession, 'confirmed', { cabinId: null, cabinTypeId: 't1', unitId: null })).toBe(false);
   });
 
   it('allows settlement resolve only with cancel action on cancelled booking', () => {

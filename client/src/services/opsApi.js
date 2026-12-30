@@ -185,6 +185,8 @@ const opsWriteAPI = {
   reassignReservation: (id, payload) => api.post(`/ops/reservations/${id}/actions/reassign`, payload, { headers: authHeaders() }),
   rebookReservation: (id, payload) =>
     api.post(`/ops/reservations/${id}/actions/rebook`, payload, { headers: authHeaders() }),
+  markRebookDifferencePaid: (id, payload) =>
+    api.post(`/ops/reservations/${id}/actions/rebook-difference-paid`, payload, { headers: authHeaders() }),
   reallocateReservation: (id, payload) => {
     const body = {
       targetUnitId: payload.targetUnitId,

@@ -51,11 +51,14 @@ export function canReassignReservation(session) {
 }
 
 /**
- * Legacy cabin Reassign (toCabinId). Single-cabin only.
+ * Cross-type Reassign (REBOOK) — single cabin or allocated multi-unit source,
+ * pending|confirmed. Same-type unit moves stay on Move Unit.
  */
-export function canShowLegacyReassign(session, cabinSummary, reservation = null) {
+export function canReassignAcrossTypes(session, reservationStatus, cabinSummary, reservation = null) {
   if (!canReassignReservation(session)) return false;
-  return resolveInventoryShape(cabinSummary, reservation) === 'single_cabin';
+  if (!MOVE_ELIGIBLE_STATUSES.has(reservationStatus)) return false;
+  const shape = resolveInventoryShape(cabinSummary, reservation);
+  return shape === 'single_cabin' || shape === 'allocated_cabin_type';
 }
 
 /**

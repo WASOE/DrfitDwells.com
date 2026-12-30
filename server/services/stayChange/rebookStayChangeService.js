@@ -93,6 +93,20 @@ const FINGERPRINT_KEYS = Object.freeze([
   'reason'
 ]);
 
+/**
+ * Settlement keys appended to the canonical fingerprint only when used, so
+ * operations created before paid upgrades/downgrades keep their exact hash.
+ */
+const OPTIONAL_FINGERPRINT_KEYS = Object.freeze([
+  'additionalChargeCents',
+  'additionalChargeMethod',
+  'downgradeDifferenceCents'
+]);
+
+/** Instruments OPS may record for an agreed upgrade difference. No Stripe charging. */
+const DIFFERENCE_PAYMENT_METHODS = Object.freeze(['bank_transfer', 'revolut']);
+const UPGRADE_SETTLEMENTS = Object.freeze(['complimentary', ...DIFFERENCE_PAYMENT_METHODS]);
+
 function auditDedupeKeyFor(stayChangeId) {
   return `reservation_rebook:${String(stayChangeId)}`;
 }
@@ -149,8 +163,123 @@ function buildPayloadFingerprint(values) {
     acceptExternalHoldWarnings: Boolean(values.acceptExternalHoldWarnings),
     reason: normalizeReasonForFingerprint(values.reason)
   };
-  const canonical = `{${FINGERPRINT_KEYS.map((k) => `${JSON.stringify(k)}:${JSON.stringify(normalized[k])}`).join(',')}}`;
+  const keys = [...FINGERPRINT_KEYS];
+  if (Number(values.additionalChargeCents || 0) > 0) {
+    normalized.additionalChargeCents = Number(values.additionalChargeCents);
+    normalized.additionalChargeMethod = String(values.additionalChargeMethod || '');
+    keys.push('additionalChargeCents', 'additionalChargeMethod');
+  }
+  if (Number(values.downgradeDifferenceCents || 0) > 0) {
+    normalized.downgradeDifferenceCents = Number(values.downgradeDifferenceCents);
+    keys.push('downgradeDifferenceCents');
+  }
+  const canonical = `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(normalized[k])}`).join(',')}}`;
   return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * Price-difference settlement for a REBOOK. The difference is always measured
+ * against the original booking price (source contractual total).
+ *
+ * - equal price: nothing to settle.
+ * - upgrade: operator chooses complimentary (business waives the exact
+ *   difference) or bank transfer / Revolut (guest owes the exact difference,
+ *   recorded later as a Payment on the replacement once received).
+ * - downgrade: operator acknowledges the exact difference; nothing is refunded
+ *   automatically. Any already-paid surplus is recorded as retainedCents.
+ *
+ * Every amount must equal the server-computed difference (exact-content
+ * confirmation); a stale preview is rejected rather than re-priced.
+ */
+function resolveRebookSettlement({
+  sourceContractualCents,
+  transferredCents,
+  canonicalTargetQuoteCents,
+  upgradeSettlement = null,
+  waiveUpgradeCents = 0,
+  additionalChargeCents = 0,
+  downgradeDifferenceCents = 0
+}) {
+  const diff = canonicalTargetQuoteCents - sourceContractualCents;
+  const none = {
+    waivedUpgradeCents: 0,
+    additionalChargeCents: 0,
+    additionalChargeMethod: null,
+    retainedCents: 0
+  };
+  if (upgradeSettlement != null && !UPGRADE_SETTLEMENTS.includes(upgradeSettlement)) {
+    throw createDomainError('validation', 'upgradeSettlement must be complimentary, bank_transfer or revolut', {
+      code: 'UPGRADE_SETTLEMENT_INVALID'
+    });
+  }
+  if (diff <= 0 && (upgradeSettlement || additionalChargeCents > 0)) {
+    throw err('UPGRADE_SETTLEMENT_NOT_APPLICABLE', 'Destination is not more expensive; no upgrade settlement applies', 409);
+  }
+  if (diff >= 0 && downgradeDifferenceCents > 0) {
+    throw err('DOWNGRADE_NOT_APPLICABLE', 'Destination is not cheaper; no downgrade difference applies', 409);
+  }
+
+  if (diff === 0) {
+    if (waiveUpgradeCents > 0) {
+      throw err('WAIVER_NOT_APPLICABLE', 'Waiver not applicable for equal-price REBOOK', 409);
+    }
+    return { ...none, settlementType: 'equal_price' };
+  }
+
+  if (diff < 0) {
+    if (waiveUpgradeCents > 0) {
+      throw err('WAIVER_NOT_APPLICABLE', 'Waiver not applicable for a cheaper destination', 409);
+    }
+    if (downgradeDifferenceCents !== -diff) {
+      throw err(
+        'DOWNGRADE_ACK_REQUIRED',
+        'A cheaper destination requires acknowledging the exact price difference (not refunded automatically)',
+        409,
+        { expectedDowngradeDifferenceCents: -diff, downgradeDifferenceCents }
+      );
+    }
+    return {
+      ...none,
+      settlementType: 'downgrade_no_refund',
+      retainedCents: Math.max(0, transferredCents - canonicalTargetQuoteCents)
+    };
+  }
+
+  // Upgrade. A bare waiver without a named settlement is the original complimentary contract.
+  const settlement = upgradeSettlement || (waiveUpgradeCents > 0 ? 'complimentary' : null);
+  if (settlement === 'complimentary') {
+    if (additionalChargeCents > 0) {
+      throw err('UPGRADE_SETTLEMENT_INVALID', 'Complimentary upgrade cannot also charge the guest', 409);
+    }
+    if (waiveUpgradeCents !== diff) {
+      throw err('UPGRADE_WAIVER_REQUIRED', 'Complimentary upgrade must waive the exact difference', 409, {
+        expectedWaiverCents: diff,
+        waiveUpgradeCents
+      });
+    }
+    return { ...none, settlementType: 'complimentary_upgrade', waivedUpgradeCents: diff };
+  }
+  if (DIFFERENCE_PAYMENT_METHODS.includes(settlement)) {
+    if (waiveUpgradeCents > 0) {
+      throw err('UPGRADE_SETTLEMENT_INVALID', 'A paid upgrade cannot also waive the difference', 409);
+    }
+    if (additionalChargeCents !== diff) {
+      throw err('PRICE_DIFFERENCE_CHANGED', 'Paid upgrade must confirm the exact difference', 409, {
+        expectedAdditionalChargeCents: diff,
+        additionalChargeCents
+      });
+    }
+    return {
+      ...none,
+      settlementType: 'paid_upgrade',
+      additionalChargeCents: diff,
+      additionalChargeMethod: settlement
+    };
+  }
+  throw err('UPGRADE_WAIVER_REQUIRED', 'Choose how the upgrade difference is settled', 409, {
+    expectedWaiverCents: diff,
+    waiveUpgradeCents
+  });
 }
 
 function sameIntent(sc, fingerprint) {
@@ -171,6 +300,9 @@ function toResult(sc, extra = {}) {
           transferredValueCents: sc.money.transferredValueCents,
           canonicalTargetQuoteCents: sc.money.canonicalTargetQuoteCents,
           waivedUpgradeCents: sc.money.waivedUpgradeCents,
+          additionalChargeCents: sc.money.additionalChargeCents || 0,
+          additionalChargeMethod: sc.money.additionalChargeMethod || null,
+          retainedCents: sc.money.retainedCents || 0,
           contractualTargetTotalCents: sc.money.contractualTargetTotalCents,
           currency: sc.money.currency
         }
@@ -457,6 +589,8 @@ async function assertSourceOwnsClaims(booking) {
       bookingId: booking._id,
       checkIn: booking.checkIn,
       checkOut: booking.checkOut,
+      // A REBOOK replacement's cabin-nights are tagged with the REBOOK that created it.
+      stayChangeId: booking.settledByStayChangeId || null,
       mode: 'exact'
     });
   }
@@ -578,7 +712,13 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
 async function createReplacementBooking(sc, source) {
   const contractual = sc.money.contractualTargetTotalCents;
   const transferred = sc.money.transferredValueCents;
-  const status = transferred >= contractual ? 'confirmed' : 'pending';
+  // A fully paid original stays confirmed: an agreed paid-upgrade difference is an
+  // outstanding payment balance on the replacement, not a reservation downgrade.
+  // Equal/complimentary/downgrade moves reduce to the original rule (coverage >= contractual).
+  const sourceContractual = Number.isInteger(sc.money.sourceContractualTotalCents)
+    ? sc.money.sourceContractualTotalCents
+    : contractual;
+  const status = transferred >= Math.min(contractual, sourceContractual) ? 'confirmed' : 'pending';
   const doc = buildReplacementDoc(sc, source, contractual, status);
   try {
     const created = await Booking.create(doc);
@@ -1234,6 +1374,9 @@ async function rebookReservation({
   reason = null,
   acceptExternalHoldWarnings = false,
   waiveUpgradeCents = 0,
+  upgradeSettlement = null,
+  additionalChargeCents = 0,
+  downgradeDifferenceCents = 0,
   ctx = {}
 }) {
   assertRebookEnabled();
@@ -1253,6 +1396,21 @@ async function rebookReservation({
       code: 'WAIVER_INVALID'
     });
   }
+  const chargeCents = Number(additionalChargeCents || 0);
+  const downgradeCents = Number(downgradeDifferenceCents || 0);
+  for (const [name, value] of [['additionalChargeCents', chargeCents], ['downgradeDifferenceCents', downgradeCents]]) {
+    if (!Number.isInteger(value) || value < 0) {
+      throw createDomainError('validation', `${name} must be a non-negative integer`, {
+        code: 'SETTLEMENT_AMOUNT_INVALID'
+      });
+    }
+  }
+  if (upgradeSettlement != null && !UPGRADE_SETTLEMENTS.includes(upgradeSettlement)) {
+    throw createDomainError('validation', 'upgradeSettlement must be complimentary, bank_transfer or revolut', {
+      code: 'UPGRADE_SETTLEMENT_INVALID'
+    });
+  }
+  const chargeMethod = DIFFERENCE_PAYMENT_METHODS.includes(upgradeSettlement) ? upgradeSettlement : null;
 
   const booking = await Booking.findById(bookingId);
   if (!booking) {
@@ -1306,7 +1464,10 @@ async function rebookReservation({
       canonicalTargetQuoteCents: roundedQuote,
       waiveUpgradeCents: waiverCents,
       acceptExternalHoldWarnings,
-      reason
+      reason,
+      additionalChargeCents: chargeCents,
+      additionalChargeMethod: chargeMethod,
+      downgradeDifferenceCents: downgradeCents
     });
     if (!sameIntent(existing, fingerprint)) {
       throw err(
@@ -1329,30 +1490,16 @@ async function rebookReservation({
   });
   const canonicalTargetQuoteCents = await quoteRebookTarget(booking, target);
 
-  let settlementType;
-  let waivedUpgradeCents = 0;
-  if (canonicalTargetQuoteCents < contractual.cents) {
-    throw err('DOWNGRADE_UNSUPPORTED', 'Cheaper target is not supported in S3', 409);
-  }
-  if (canonicalTargetQuoteCents === contractual.cents) {
-    if (waiverCents > 0) {
-      throw err('WAIVER_NOT_APPLICABLE', 'Waiver not applicable for equal-price REBOOK', 409);
-    }
-    settlementType = 'equal_price';
-    waivedUpgradeCents = 0;
-  } else {
-    const expectedWaiver = canonicalTargetQuoteCents - contractual.cents;
-    if (waiverCents !== expectedWaiver) {
-      throw err(
-        'UPGRADE_WAIVER_REQUIRED',
-        'S3 requires full complimentary waiver of the upgrade delta',
-        409,
-        { expectedWaiverCents: expectedWaiver, waiveUpgradeCents: waiverCents }
-      );
-    }
-    settlementType = 'complimentary_upgrade';
-    waivedUpgradeCents = expectedWaiver;
-  }
+  const settlement = resolveRebookSettlement({
+    sourceContractualCents: contractual.cents,
+    transferredCents: transferred.cents,
+    canonicalTargetQuoteCents,
+    upgradeSettlement,
+    waiveUpgradeCents: waiverCents,
+    additionalChargeCents: chargeCents,
+    downgradeDifferenceCents: downgradeCents
+  });
+  const { settlementType, waivedUpgradeCents } = settlement;
 
   const contractualTarget = computeContractualTargetTotalCents(
     canonicalTargetQuoteCents,
@@ -1391,7 +1538,10 @@ async function rebookReservation({
     canonicalTargetQuoteCents,
     waiveUpgradeCents: waivedUpgradeCents,
     acceptExternalHoldWarnings,
-    reason
+    reason,
+    additionalChargeCents: settlement.additionalChargeCents,
+    additionalChargeMethod: settlement.additionalChargeMethod,
+    downgradeDifferenceCents: settlementType === 'downgrade_no_refund' ? downgradeCents : 0
   });
 
   const sourceSnap = buildSourceSnapshot({
@@ -1461,10 +1611,11 @@ async function rebookReservation({
       transferredValueCents: transferred.cents,
       canonicalTargetQuoteCents,
       waivedUpgradeCents,
-      additionalChargeCents: 0,
+      additionalChargeCents: settlement.additionalChargeCents,
+      additionalChargeMethod: settlement.additionalChargeMethod,
       refundCents: 0,
       creditCents: 0,
-      retainedCents: 0,
+      retainedCents: settlement.retainedCents,
       contractualTargetTotalCents: contractualTarget.cents,
       settlementType,
       currency: 'eur'
@@ -1616,6 +1767,10 @@ module.exports = {
   evaluateExternalAndHardConflicts,
   rebookReservation,
   reconcileRebookStayChange,
+  resolveRebookSettlement,
+  DIFFERENCE_PAYMENT_METHODS,
+  UPGRADE_SETTLEMENTS,
+  OPTIONAL_FINGERPRINT_KEYS,
   buildPayloadFingerprint,
   canonicalStayDateOnly,
   KIND,

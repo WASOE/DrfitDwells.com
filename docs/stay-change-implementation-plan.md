@@ -43,6 +43,43 @@ the corrected service; do not run mixed old/new REBOOK writers. Rollback must
 keep REBOOK disabled/quiesced, because old code does not honor the fence.
 This correction introduces no new REBOOK eligibility or settlement capability.
 
+## Cross-type Reassign settlement extension (2026-12-30, owner request)
+
+OPS **Reassign** (REBOOK) is offered for single-cabin **and** allocated
+multi-unit sources (pending/confirmed). Same-type unit moves remain **Move
+Unit** (REALLOCATE), unchanged. Candidates list every available accommodation
+with sufficient capacity, including cheaper ones, with original price,
+destination price and signed difference. The difference is always measured
+against the source contractual total.
+
+| Case | `settlementType` | Money |
+|------|------------------|-------|
+| equal | `equal_price` | unchanged |
+| upgrade, complimentary | `complimentary_upgrade` | `waivedUpgradeCents = diff`, contractual = source |
+| upgrade, bank transfer / Revolut | `paid_upgrade` | `additionalChargeCents = diff`, `additionalChargeMethod`, contractual = quote |
+| downgrade | `downgrade_no_refund` | contractual = quote; `retainedCents = max(0, transferred - quote)`; **no refund, credit or Payment write** |
+
+Every amount must equal the server difference (exact-content confirmation:
+`waiveUpgradeCents` / `additionalChargeCents` / `downgradeDifferenceCents`).
+Optional fingerprint keys are appended only when used so pre-existing
+operations keep their hash. No Stripe charge is ever created.
+
+Replacement status: `confirmed` iff transferred >= min(contractual, source
+contractual) - a fully paid original stays confirmed and an agreed paid-upgrade
+difference is a payment balance (`partial`), not a reservation downgrade.
+
+Receiving the difference: `POST /api/ops/reservations/:id/actions/rebook-difference-paid`
+(`method: bank_transfer|revolut`, optional `reference`, reassign permission)
+creates exactly one new Payment on the **replacement** (§8): provider
+`ops_manual`, providerReference `stay_change_difference:<stayChangeId>`,
+amount = `additionalChargeCents`, audit `reservation_rebook_difference_paid`.
+Original Payments never move.
+
+Chained moves: a replacement used as a new REBOOK source carries the verified
+`transferredValueCents` of its completed creating REBOOK plus its verified
+difference Payment; unverifiable links fail closed. Its single-cabin claims are
+checked with that REBOOK's `stayChangeId`.
+
 ## Financial foundation correction (2026-10-16)
 
 REBOOK source coverage uses booking-linked EUR Payment ledger rows, not a

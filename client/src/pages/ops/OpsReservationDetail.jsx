@@ -8,11 +8,13 @@ import { OpsEmailPreviewModal } from './components/OpsEmailPreviewModal';
 import { OpsWhatsappPreviewModal } from './components/OpsWhatsappPreviewModal';
 import MoveUnitDialog from './components/MoveUnitDialog';
 import ReassignReservationDialog from './components/ReassignReservationDialog';
+import ReassignmentSummaryCard from './components/ReassignmentSummaryCard';
 import { buildGmaPreviewRuleOptions } from '../../../../shared/messaging/gmaPreviewRules.js';
 import {
   canCancelReservation,
   canMarkCashRefunded,
-  canShowLegacyReassign,
+  canReassignAcrossTypes,
+  canReassignReservation,
   canMoveUnit,
   canResolveCancellationSettlement,
   showCompletedNotCancellableMessage
@@ -1234,8 +1236,7 @@ export default function OpsReservationDetail() {
   const reservationStatus = reservation.reservationStatus || '';
   const cabinSummary = data.cabinSummary || null;
   const canCancel = canCancelReservation(session, reservationStatus);
-  const canShowReassign = canShowLegacyReassign(session, cabinSummary, reservation) &&
-    ['pending', 'confirmed'].includes(reservationStatus);
+  const canShowReassign = canReassignAcrossTypes(session, reservationStatus, cabinSummary, reservation);
   const canShowMoveUnit = canMoveUnit(session, reservationStatus, cabinSummary, reservation);
   const canResolveSettlement = canResolveCancellationSettlement(
     session,
@@ -1301,6 +1302,16 @@ export default function OpsReservationDetail() {
             />
           ) : null}
         </div>
+
+        <ReassignmentSummaryCard
+          reservationId={id}
+          reassignment={data.reassignment || null}
+          canRecordPayment={canReassignReservation(session)}
+          onRecorded={async () => {
+            setSuccessMessage('Upgrade difference recorded as paid.');
+            await load();
+          }}
+        />
 
         {showSettlementCard ? (
           <OpsSurface className="ops-rd-surface ops-rd-surface--warn">

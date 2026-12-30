@@ -382,7 +382,11 @@ test('reassignment preview: exact dates, named units, capacity and conflicts; no
   const ids = preview.candidates.map(candidate => candidate.id);
   assert.ok(ids.includes(String(available._id)));
   assert.ok(preview.candidates.some(candidate => candidate.targetUnitId === String(multi.units[0]._id)));
-  for (const excluded of [source, blocked, tooSmall, cheaper, inactive, fenced]) {
+  const cheaperCandidate = preview.candidates.find(candidate => candidate.id === String(cheaper._id));
+  assert.equal(cheaperCandidate.differenceCents, -10000);
+  assert.equal(cheaperCandidate.priceChange, 'downgrade');
+  assert.equal(cheaperCandidate.notRefundedCents, 10000);
+  for (const excluded of [source, blocked, tooSmall, inactive, fenced]) {
     assert.ok(!ids.includes(String(excluded._id)));
   }
   assert.equal(preview.candidates.find(candidate => candidate.id === String(available._id)).label, available.name);
@@ -763,14 +767,21 @@ test('S3#23 non-admin forbidden', async () => {
 // Money / economics
 // =============================================================================
 
-test('S3#24 downgrade rejected', async () => {
+test('S3#24 downgrade without exact acknowledgement rejected before any write', async () => {
   const a = await seedCabin(150);
   const b = await seedCabin(100);
   const booking = await makeSingleBooking({ cabin: a, totalPrice: 300 });
   await assert.rejects(
     () => rebookOk(booking, { cabinId: b._id }, idem('24')),
-    (err) => codeOf(err) === 'DOWNGRADE_UNSUPPORTED'
+    (err) => codeOf(err) === 'DOWNGRADE_ACK_REQUIRED'
   );
+  await assert.rejects(
+    () => rebookReservation({ bookingId: booking._id, targetCabinId: b._id, idempotencyKey: idem('24b'),
+      downgradeDifferenceCents: 5000, ctx: adminCtx() }),
+    (err) => codeOf(err) === 'DOWNGRADE_ACK_REQUIRED'
+  );
+  assert.equal(await StayChange.countDocuments(), 0);
+  assert.equal((await Booking.findById(booking._id)).status, 'confirmed');
 });
 
 test('S3#25 upgrade without waiver rejected', async () => {
