@@ -298,6 +298,20 @@ function verifyOwnershipRelease(root) {
   }
 }
 
+/**
+ * Keep mode runs Reassign on the candidate and on a restored rollback, so both
+ * must carry the cross-type settlement rules (PR #119), not only the ownership
+ * fence: an older release would mishandle paid upgrades and outstanding differences.
+ */
+function verifyRebookSettlementRelease(root) {
+  const service = fs.readFileSync(path.join(root, 'server/services/stayChange/rebookStayChangeService.js'), 'utf8');
+  if (!service.includes('function resolveRebookSettlement(') ||
+      !service.includes('REASSIGNMENT_DIFFERENCE_OUTSTANDING') ||
+      !service.includes('OPTIONAL_FINGERPRINT_KEYS')) {
+    fail('REBOOK settlement rules are not present in release');
+  }
+}
+
 function effectiveMongoUri(root, env) {
   const configuredUri = env.MONGODB_URI || env.MONGO_URI;
   if (configuredUri) return configuredUri;
@@ -425,14 +439,17 @@ function validateRebookGatePlan(plan) {
  */
 function assertRebookGatePlan(plan, prepared) {
   validateRebookGatePlan(plan);
-  const currentEnabled = prepared.current.app.pm2_env.REBOOK_ENABLED === 'true';
+  // Effective value: the server also reads REBOOK_ENABLED from .env.
+  const currentEnabled = String((prepared.current.env || prepared.current.app.pm2_env).REBOOK_ENABLED) === 'true';
   if (plan.keepRebookEnabled === true) {
     if (!currentEnabled) fail('keepRebookEnabled requires the current API to run with REBOOK_ENABLED=true');
     if (prepared.candidate.env.REBOOK_ENABLED !== 'false' || prepared.rollback.env.REBOOK_ENABLED !== 'false') {
       fail('Candidate and rollback probes must be gate-disabled');
     }
-    verifyOwnershipRelease(prepared.candidate.root);
-    verifyOwnershipRelease(prepared.rollback.root);
+    for (const role of ['candidate', 'rollback']) {
+      verifyOwnershipRelease(prepared[role].root);
+      verifyRebookSettlementRelease(prepared[role].root);
+    }
     return;
   }
   if (currentEnabled && plan.disableRebook !== true) {
@@ -881,6 +898,7 @@ module.exports = {
   assertArrivalConfiguration,
   productionStartEnvironment,
   verifyOwnershipRelease,
+  verifyRebookSettlementRelease,
   countRebookOwnershipState,
   effectiveMongoUri,
   readRebookOwnershipCounts,
