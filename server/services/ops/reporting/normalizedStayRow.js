@@ -12,15 +12,42 @@ function bookingRevenueCents(booking) {
   return Math.max(0, Math.round(totalPrice * 100));
 }
 
-function bookingCashCollectedCents(booking) {
-  if (!Number.isFinite(booking?.stripePaidAmountCents) || booking.stripePaidAmountCents == null) {
-    return 0;
-  }
-  return Math.max(0, Math.round(booking.stripePaidAmountCents));
+function nonNegativeCents(value) {
+  if (value == null || !Number.isFinite(Number(value))) return 0;
+  return Math.max(0, Math.round(Number(value)));
 }
 
+/**
+ * Stripe payment snapshot, plus for a REBOOK replacement the cash collected on
+ * the bookings it replaced and any recorded upgrade difference. The original's
+ * Payments never move; it is excluded from revenue reporting instead.
+ */
+function bookingCashCollectedCents(booking) {
+  return nonNegativeCents(booking?.stripePaidAmountCents) +
+    nonNegativeCents(booking?.rebookReporting?.carriedCashCents) +
+    nonNegativeCents(booking?.rebookReporting?.differencePaidCents);
+}
+
+/** Channel of the original sale; a REBOOK replacement keeps its origin's channel. */
+function channelSource(booking) {
+  return String(booking?.rebookReporting?.originSource || booking?.provenance?.source || '').trim();
+}
+
+/** Mongo expressions mirroring bookingCashCollectedCents / channelSource for aggregations. */
+const CASH_COLLECTED_CENTS_EXPR = {
+  $add: [
+    { $max: [0, { $round: [{ $ifNull: ['$stripePaidAmountCents', 0] }, 0] }] },
+    { $max: [0, { $round: [{ $ifNull: ['$rebookReporting.carriedCashCents', 0] }, 0] }] },
+    { $max: [0, { $round: [{ $ifNull: ['$rebookReporting.differencePaidCents', 0] }, 0] }] }
+  ]
+};
+const CHANNEL_SOURCE_EXPR = { $ifNull: ['$rebookReporting.originSource', '$provenance.source'] };
+
+/** Fields reporting queries must select for these helpers. */
+const REPORTING_BOOKING_FIELDS = 'stripePaidAmountCents rebookReporting provenance';
+
 function resolveChannel(booking) {
-  const source = String(booking?.provenance?.source || '').trim();
+  const source = channelSource(booking);
   if (source === 'guest_portal') return 'website';
   if (source === 'admin_manual' || source === 'operator_manual') return 'staff';
   return 'other';
@@ -54,6 +81,10 @@ function normalizeStayRow(booking, maps) {
 module.exports = {
   bookingRevenueCents,
   bookingCashCollectedCents,
+  channelSource,
+  CASH_COLLECTED_CENTS_EXPR,
+  CHANNEL_SOURCE_EXPR,
+  REPORTING_BOOKING_FIELDS,
   resolveChannel,
   normalizeStayRow
 };

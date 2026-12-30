@@ -637,6 +637,89 @@ async function tombstoneSourceReservationBlocks(sourceBookingId) {
   );
 }
 
+/**
+ * What the guest has already been told about arrival/access. Carried to the
+ * replacement so the arrival scheduler's own revision logic decides: nothing
+ * sent yet -> initial for the new accommodation; already sent -> a correction
+ * because the accommodation (state key) changed. Scheduling/handoff fields are
+ * not copied; the replacement starts its own generation.
+ */
+function inheritedArrivalCommunicationState(source) {
+  const raw = source?.arrivalCommsV2;
+  if (!raw || typeof raw !== 'object') return undefined;
+  return {
+    communicationRevision: Number(raw.communicationRevision) || 0,
+    lastCommunicatedRevision: raw.lastCommunicatedRevision ?? null,
+    lastCommunicatedStateKey: raw.lastCommunicatedStateKey || null,
+    accessCommunicationRevision: Number(raw.accessCommunicationRevision) || 0,
+    lastAccessCommunicatedRevision: raw.lastAccessCommunicatedRevision ?? null,
+    lastAccessCommunicatedStateKey: raw.lastAccessCommunicatedStateKey || null
+  };
+}
+
+/**
+ * Post-completion messaging projection. Never throws; communication failures
+ * must not fail a completed move. Mirrors the hooks every other booking
+ * lifecycle path uses: the cancelled source stops its scheduled messages, the
+ * replacement is scheduled through the durable arrival handoff and the GMA
+ * orchestrator (which accepts the source's payment proof, see rebookPaymentProof).
+ */
+async function projectGuestCommunications(sc) {
+  const log = (phase, error) => console.error(JSON.stringify({
+    source: 'stay_change_rebook', phase, stayChangeId: String(sc._id), error: error?.message || String(error)
+  }));
+  try {
+    const orchestrator = require('../messaging/messageOrchestrator');
+    Promise.resolve()
+      .then(() => orchestrator.notifyBookingStatusChange({
+        bookingId: sc.bookingId, previousStatus: 'confirmed', nextStatus: 'cancelled', transitionKind: 'rebook_source'
+      }))
+      .then(() => orchestrator.notifyBookingCreated({ bookingId: sc.targetBookingId }))
+      .catch(e => log('messaging_hook_error', e));
+  } catch (e) {
+    log('messaging_hook_require_error', e);
+  }
+  try {
+    // Cancelled original: the arrival scheduler cancels its T-3 and T-24h jobs.
+    const { syncArrivalAutomationForBooking } = require('../messaging/arrival/arrivalAutomationScheduler');
+    await syncArrivalAutomationForBooking({ bookingId: sc.bookingId, reason: 'stay_change_rebook_source' });
+  } catch (e) {
+    log('arrival_source_cancel_error', e);
+  }
+  try {
+    // A pending replacement is scheduled later by the normal Confirm hook.
+    const target = await Booking.findById(sc.targetBookingId).select('status').lean();
+    if (target?.status === 'confirmed') {
+      const { scheduleArrivalForConfirmedBookingSafely } = require('../messaging/arrival/arrivalScheduleHandoffService');
+      await scheduleArrivalForConfirmedBookingSafely({ bookingId: sc.targetBookingId, source: 'stay_change_rebook' });
+    }
+  } catch (e) {
+    log('arrival_handoff_error', e);
+  }
+}
+
+/** Cash actually collected across the move chain, for reporting only (never payment evidence). */
+function buildRebookReporting(source) {
+  const prior = source.rebookReporting || {};
+  const nonNeg = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : 0);
+  return {
+    carriedCashCents: nonNeg(source.stripePaidAmountCents) + nonNeg(prior.carriedCashCents) + nonNeg(prior.differencePaidCents),
+    differencePaidCents: 0,
+    predecessorBookingIds: [...(prior.predecessorBookingIds || []), source._id],
+    originSource: prior.originSource || source.provenance?.source || null
+  };
+}
+
+/**
+ * Replacement booking value: the contractual target total plus any already
+ * paid surplus kept on a cheaper move (not refunded automatically). This is
+ * what the guest has committed and what reporting counts; a later move of the
+ * replacement measures its difference against this value.
+ */
+function replacementValueCents(sc) {
+  return sc.money.contractualTargetTotalCents + (Number(sc.money.retainedCents) || 0);
+}
+
 function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
   const srcSnap = sc.sourceSnapshot || {};
   const tgtSnap = sc.targetSnapshot || {};
@@ -648,6 +731,8 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
 
   const doc = {
     _id: sc.targetBookingId,
+    // The stay was booked when the original was booked; the move is in provenance.
+    createdAt: source.createdAt || undefined,
     guestInfo: {
       firstName: source.guestInfo.firstName,
       lastName: source.guestInfo.lastName,
@@ -671,6 +756,7 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
     totalPrice,
     totalValueCents: contractualTargetTotalCents,
     status,
+    rebookReporting: buildRebookReporting(source),
     settledByStayChangeId: sc._id,
     provenance: {
       source: 'stay_change_rebook',
@@ -685,10 +771,15 @@ function buildReplacementDoc(sc, source, contractualTargetTotalCents, status) {
     checkoutSessionId: null,
     stripePaidAmountCents: null,
     giftVoucherAppliedCents: 0,
-    confirmationEmailSentAt: null,
+    // Same guest, same stay: the guest keeps receiving the same scheduled
+    // communications. No new confirmation email is sent for the move itself.
+    confirmationEmailSentAt: source.confirmationEmailSentAt || null,
     metaPurchaseSentAt: null,
-    suppressGuestEmail: true,
+    suppressGuestEmail: source.suppressGuestEmail === true,
     sendGuestConfirmationEmail: false,
+    arrivalCommsV2: inheritedArrivalCommunicationState(source),
+    winterAcknowledgement: source.winterAcknowledgement?.acknowledgedAt ? source.winterAcknowledgement : undefined,
+    manualReservationPurpose: source.manualReservationPurpose || null,
     cancellationSettlement: undefined,
     locationBookingId: undefined,
     attribution: undefined
@@ -719,7 +810,7 @@ async function createReplacementBooking(sc, source) {
     ? sc.money.sourceContractualTotalCents
     : contractual;
   const status = transferred >= Math.min(contractual, sourceContractual) ? 'confirmed' : 'pending';
-  const doc = buildReplacementDoc(sc, source, contractual, status);
+  const doc = buildReplacementDoc(sc, source, replacementValueCents(sc), status);
   try {
     const created = await Booking.create(doc);
     return { ok: true, booking: created, adopted: false };
@@ -845,6 +936,8 @@ async function casSourceToRebooked(sc, sourceBooking) {
           settlementRecordedAt: new Date(),
           financialSnapshot
         },
+        // Not a lost sale: its value and cash are reported once, on the replacement.
+        excludeFromRevenueReporting: true,
         'provenance.lastTransition': 'rebook_source_projected',
         'provenance.lastTransitionAt': new Date()
       }
@@ -1290,7 +1383,9 @@ async function runForwardFromCommitted(sc, source, ctx) {
   }
 
   await advanceToCompleted(sc, ctx);
-  return toResult(await StayChange.findById(sc._id), { changed: true, resumed: true });
+  const done = await StayChange.findById(sc._id);
+  if (done?.status === 'completed') await projectGuestCommunications(done);
+  return toResult(done, { changed: true, resumed: true });
 }
 
 async function resolveTargetEntity({ targetCabinId, targetCabinTypeId, targetUnitId }) {

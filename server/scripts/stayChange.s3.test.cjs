@@ -446,7 +446,8 @@ test('reassignment preview: successful command retains guest, dates and financia
   assert.deepEqual(replacement.guestInfo, booking.toObject().guestInfo);
   assert.equal(+replacement.checkIn, +booking.checkIn);
   assert.equal(+replacement.checkOut, +booking.checkOut);
-  assert.equal(replacement.suppressGuestEmail, true);
+  // Guest keeps the same scheduled communications; no new booking confirmation.
+  assert.equal(replacement.suppressGuestEmail, false);
   assert.equal(replacement.sendGuestConfirmationEmail, false);
   assert.deepEqual(await Payment.find({}).lean(), beforePayments);
 });
@@ -1410,7 +1411,8 @@ test('S3#48 guestInfo copied; commercial derived; stripe reset', async () => {
   assert.equal(String(tgt.cabinId), String(b._id));
   assert.equal(tgt.stripePaymentIntentId, null);
   assert.equal(tgt.checkoutSessionId == null, true);
-  assert.equal(tgt.confirmationEmailSentAt, null);
+  // The guest already received a confirmation; it is not sent again for the move.
+  assert.equal(+tgt.confirmationEmailSentAt, +booking.confirmationEmailSentAt);
   assert.equal(tgt.giftVoucherAppliedCents, 0);
   assert.equal(tgt.provenance.source, 'stay_change_rebook');
   assert.equal(String(tgt.settledByStayChangeId), String(res.stayChangeId));
@@ -1612,14 +1614,18 @@ test('S3#57 MRI category stay_change_rebook_reconciliation', () => {
   assert.equal(MRI_CATEGORY, 'stay_change_rebook_reconciliation');
 });
 
-test('S3#58 suppressGuestEmail on replacement', async () => {
+test('S3#58 replacement mirrors the guest email setting and sends no new confirmation', async () => {
   const a = await seedCabin();
   const b = await seedCabin();
   const booking = await makeSingleBooking({ cabin: a });
   const res = await rebookOk(booking, { cabinId: b._id }, idem('58'));
   const tgt = await Booking.findById(res.targetBookingId);
-  assert.equal(tgt.suppressGuestEmail, true);
+  assert.equal(tgt.suppressGuestEmail, false);
   assert.equal(tgt.sendGuestConfirmationEmail, false);
+  const c = await seedCabin();
+  const quiet = await makeSingleBooking({ cabin: c, checkIn: sofiaDay(50), checkOut: sofiaDay(52), extras: { suppressGuestEmail: true } });
+  const quietRes = await rebookOk(quiet, { cabinId: b._id }, idem('58q'));
+  assert.equal((await Booking.findById(quietRes.targetBookingId)).suppressGuestEmail, true);
 });
 
 test('S3#59 payment classifier uses StayChange transfer', async () => {
@@ -1934,8 +1940,10 @@ test('S3#66 client monetary fields not accepted (route allowlist)', () => {
 test('S3#67 service does not call executeBookingFinalizeWork', () => {
   const src = fs.readFileSync(SVC_PATH, 'utf8');
   assert.doesNotMatch(src, /executeBookingFinalizeWork/);
-  assert.doesNotMatch(src, /notifyBookingCreated/);
   assert.doesNotMatch(src, /enqueue/);
+  // Scheduled guest communications are resynced (owner requirement 2026-12-30);
+  // no booking confirmation / lifecycle email is sent for the move itself.
+  assert.doesNotMatch(src, /sendBookingLifecycleEmail|bookingLifecycleEmailService/);
 });
 
 test('S3#68 reservationsReadModel loads StayChange for classifier', () => {

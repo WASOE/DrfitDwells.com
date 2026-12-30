@@ -75,6 +75,26 @@ creates exactly one new Payment on the **replacement** (§8): provider
 amount = `additionalChargeCents`, audit `reservation_rebook_difference_paid`.
 Original Payments never move.
 
+Guest communications (supersedes §23.26 "no messaging" for REBOOK): the guest
+keeps the same scheduled communications. The replacement mirrors the source's
+`suppressGuestEmail` and inherits `confirmationEmailSentAt`, winter
+acknowledgement and the arrival/access *communicated* state (not schedule
+generations). On completion the source's arrival jobs are cancelled, the
+replacement goes through the durable arrival handoff (confirmed only) and the
+GMA orchestrator. The arrival scheduler's own revision logic then sends an
+initial or, if instructions were already sent, a correction for the new
+accommodation. GMA's payment-proof guard accepts a replacement whose verified
+REBOOK chain leads to an original that passes it. No booking confirmation or
+"you were moved" email is sent.
+
+Revenue reporting: the source gets `excludeFromRevenueReporting: true` (a move
+is not a cancellation). The replacement is counted once: `totalValueCents` =
+contractual total + `retainedCents` (the money kept on a cheaper move), and
+`createdAt` = the original sale date. `rebookReporting` carries the cash
+collected on predecessors (Stripe snapshot + recorded differences),
+`differencePaidCents`, `predecessorBookingIds` (Payment reconciliation) and
+`originSource` (channel). These fields are reporting-only, never payment evidence.
+
 Chained moves: a replacement used as a new REBOOK source carries the verified
 `transferredValueCents` of its completed creating REBOOK plus its verified
 difference Payment; unverifiable links fail closed. Its single-cabin claims are

@@ -28,6 +28,19 @@ const AvailabilityBlock = require('../models/AvailabilityBlock');
 const AuditEvent = require('../models/AuditEvent');
 const ManualReviewItem = require('../models/ManualReviewItem');
 const OpsUser = require('../models/OpsUser');
+const ScheduledMessageJob = require('../models/ScheduledMessageJob');
+const MessageAutomationRule = require('../models/MessageAutomationRule');
+const {
+  ENV_ARRIVAL_EMAIL_V2,
+  ENV_ARRIVAL_AUTOMATION_V2
+} = require('../services/messaging/arrival/arrivalFeatureFlags');
+const { scheduleArrivalForConfirmedBooking } = require('../services/messaging/arrival/arrivalScheduleHandoffService');
+const { buildArrivalStateKey } = require('../services/messaging/arrival/arrivalCommunicationRevision');
+const orchestrator = require('../services/messaging/messageOrchestrator');
+const { passesPaymentProofIncludingRebook } = require('../services/messaging/rebookPaymentProof');
+const { aggregateRevenueSummary } = require('../services/ops/reporting/revenueMetricsService');
+const { aggregateInsightsBookings } = require('../services/ops/reporting/insightsBookingsService');
+const { aggregateInsightsReconciliation } = require('../services/ops/reporting/insightsReconciliationService');
 
 const {
   rebookReservation,
@@ -87,7 +100,8 @@ async function seedAFrame(pricePerNight = 100, name = 'A-Frame') {
   seq += 1;
   const cabinType = await CabinType.create({
     name, slug: `a-frame-${seq}`, description: 'a-frame', capacity: 3, minGuests: 1,
-    minNights: 1, pricePerNight, imageUrl: 'https://example.com/a.jpg', location: 'Bulgaria', isActive: true
+    minNights: 1, pricePerNight, imageUrl: 'https://example.com/a.jpg', location: 'Bulgaria', isActive: true,
+    propertyKind: 'valley'
   });
   await Cabin.create({
     name: `A-Frame parent ${seq}`, slug: `a-frame-parent-${seq}`, description: 'parent', inventoryType: 'multi',
@@ -107,17 +121,20 @@ async function seedLuxuryCabin(pricePerNight = 150) {
   seq += 1;
   return Cabin.create({
     name: 'Luxury Cabin', slug: `luxury-cabin-${seq}`, description: 'luxury', capacity: 4, pricePerNight,
-    minNights: 1, imageUrl: 'https://example.com/l.jpg', location: 'Bulgaria', isActive: true
+    minNights: 1, imageUrl: 'https://example.com/l.jpg', location: 'Bulgaria', isActive: true, propertyKind: 'valley'
   });
 }
 
 async function attachStripePaid(booking) {
   const cents = booking.totalValueCents;
+  const pi = `pi_xt_${crypto.randomBytes(6).toString('hex')}`;
   booking.stripePaidAmountCents = cents;
+  booking.paymentMethod = 'stripe';
+  booking.stripePaymentIntentId = pi;
   await booking.save();
   await Payment.create({
     reservationId: booking._id, provider: 'stripe',
-    providerReference: `pi_xt_${crypto.randomBytes(6).toString('hex')}`,
+    providerReference: pi,
     status: 'paid', amount: cents / 100, currency: 'eur', source: 'webhook'
   });
 }
@@ -173,7 +190,8 @@ test.beforeEach(async () => {
     StayChange.deleteMany({}), Booking.deleteMany({}), CabinNightClaim.deleteMany({}),
     UnitNightClaim.deleteMany({}), CabinType.deleteMany({}), Unit.deleteMany({}), Cabin.deleteMany({}),
     Payment.deleteMany({}), AvailabilityBlock.deleteMany({}), AuditEvent.collection.deleteMany({}),
-    ManualReviewItem.deleteMany({}), OpsUser.deleteMany({})
+    ManualReviewItem.deleteMany({}), OpsUser.deleteMany({}),
+    ScheduledMessageJob.deleteMany({}), MessageAutomationRule.deleteMany({})
   ]);
   await cutover.ensureR1IndexesForTests();
 });
@@ -299,7 +317,8 @@ test('Luxury Cabin -> A-Frame (cheaper): needs exact acknowledgement, nothing re
 
   const replacement = await Booking.findById(result.targetBookingId).lean();
   assert.equal(String(replacement.unitId), String(aFrame.units[1]._id));
-  assert.equal(replacement.totalValueCents, 20000);
+  // Paid 300, kept 300 (no refund): the reservation value stays what was collected.
+  assert.equal(replacement.totalValueCents, 30000);
   assert.equal(replacement.status, 'confirmed');
   assert.equal(await classify(replacement._id), 'paid');
   assert.deepEqual(await Payment.find({}).lean(), paymentsBefore, 'no refund or new payment rows');
@@ -336,6 +355,8 @@ test('chained: A-Frame -> Luxury (paid upgrade) -> back to A-Frame keeps paid va
   assert.equal(back.money.retainedCents, 10000);
   const final = await Booking.findById(back.targetBookingId).lean();
   assert.equal(final.status, 'confirmed');
+  assert.equal(final.totalValueCents, 30000);
+  assert.equal(final.rebookReporting.carriedCashCents, 30000, 'Stripe 200 + Revolut 100 carried');
   assert.equal(await classify(final._id), 'paid');
   assert.equal(await Payment.countDocuments({ status: 'refunded' }), 0);
   assert.equal(await Payment.countDocuments({ reservationId: booking._id }), 1);
@@ -451,4 +472,185 @@ test('HTTP: candidates -> rebook (Revolut upgrade) -> detail -> mark paid throug
   const after = await request(app).get(`/api/ops/reservations/${replacementId}`).set(auth);
   assert.equal(after.body.data.paymentStatus, 'paid');
   assert.equal(after.body.data.reassignment.difference.paid, true);
+});
+
+// ---------------------------------------------------------------------------
+// Guest communications
+// ---------------------------------------------------------------------------
+
+function withArrivalAutomation(fn) {
+  return async () => {
+    process.env[ENV_ARRIVAL_EMAIL_V2] = '1';
+    process.env[ENV_ARRIVAL_AUTOMATION_V2] = '1';
+    try { await fn(); } finally {
+      delete process.env[ENV_ARRIVAL_EMAIL_V2];
+      delete process.env[ENV_ARRIVAL_AUTOMATION_V2];
+    }
+  };
+}
+
+const ARRIVAL_RULE = 'arrival_instructions_pre_arrival_valley';
+
+test('communications: replacement is scheduled for arrival like any confirmed booking; original jobs cancelled', withArrivalAutomation(async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  await scheduleArrivalForConfirmedBooking({ bookingId: booking._id, source: 'test' });
+  assert.equal(await ScheduledMessageJob.countDocuments({ bookingId: booking._id, ruleKey: ARRIVAL_RULE, status: 'scheduled' }), 1);
+
+  const result = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('comms'),
+    upgradeSettlement: 'complimentary', waiveUpgradeCents: 10000, ctx: adminCtx()
+  });
+  const replacement = await Booking.findById(result.targetBookingId).lean();
+  assert.equal(replacement.suppressGuestEmail, false);
+  assert.equal(replacement.sendGuestConfirmationEmail, false, 'no new booking confirmation for a move');
+
+  const replacementJobs = await ScheduledMessageJob.find({ bookingId: replacement._id, ruleKey: ARRIVAL_RULE }).lean();
+  assert.equal(replacementJobs.length, 1);
+  assert.equal(replacementJobs[0].status, 'scheduled');
+  assert.equal(replacementJobs[0].payloadSnapshot.purpose, 'initial');
+  assert.equal(await ScheduledMessageJob.countDocuments({ bookingId: booking._id, status: 'scheduled' }), 0,
+    'original booking keeps no active arrival jobs');
+}));
+
+test('communications: arrival already sent for the original -> replacement gets a correction, not a duplicate initial', withArrivalAutomation(async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  const stateKey = buildArrivalStateKey(booking, 'valley');
+  await Booking.updateOne({ _id: booking._id }, { $set: { arrivalCommsV2: {
+    scheduleGeneration: 3, communicationRevision: 0, lastCommunicatedRevision: 0, lastCommunicatedStateKey: stateKey
+  } } });
+  const result = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('comms-sent'),
+    upgradeSettlement: 'complimentary', waiveUpgradeCents: 10000, ctx: adminCtx()
+  });
+  const replacement = await Booking.findById(result.targetBookingId).lean();
+  assert.equal(replacement.arrivalCommsV2.lastCommunicatedStateKey, stateKey);
+  const jobs = await ScheduledMessageJob.find({ bookingId: replacement._id, ruleKey: ARRIVAL_RULE }).lean();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].payloadSnapshot.purpose, 'correction', 'guest is told about the new accommodation');
+}));
+
+test('communications: guest email opt-out is preserved, not forced on or off', withArrivalAutomation(async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  await Booking.updateOne({ _id: booking._id }, { $set: { suppressGuestEmail: true } });
+  const result = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('suppressed'),
+    upgradeSettlement: 'complimentary', waiveUpgradeCents: 10000, ctx: adminCtx()
+  });
+  assert.equal((await Booking.findById(result.targetBookingId).lean()).suppressGuestEmail, true);
+  assert.equal(await ScheduledMessageJob.countDocuments({ bookingId: result.targetBookingId, status: 'scheduled' }), 0);
+}));
+
+test('communications: guest automation rules accept the original payment proof for a replacement (incl. chains)', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  const up = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('gma-1'),
+    upgradeSettlement: 'complimentary', waiveUpgradeCents: 10000, ctx: adminCtx()
+  });
+  const back = await rebookReservation({
+    bookingId: up.targetBookingId, targetCabinTypeId: aFrame.cabinType._id, targetUnitId: aFrame.units[2]._id,
+    idempotencyKey: idem('gma-2'), ctx: adminCtx()
+  });
+  const guard = orchestrator.__internals.passesPaymentProofGuard;
+  const replacement = await Booking.findById(back.targetBookingId).lean();
+  assert.equal(guard(replacement), false, 'replacement has no own Stripe proof by design');
+  assert.equal(await passesPaymentProofIncludingRebook(replacement, guard), true);
+
+  const stoneHouse = await seedAFrame(100, 'Stone House');
+  const unpaid = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[1]._id, totalPrice: 200, paid: false });
+  const moved = await rebookReservation({
+    bookingId: unpaid._id, targetCabinTypeId: stoneHouse.cabinType._id, targetUnitId: stoneHouse.units[0]._id,
+    idempotencyKey: idem('gma-3'), ctx: adminCtx()
+  });
+  assert.equal(await passesPaymentProofIncludingRebook(await Booking.findById(moved.targetBookingId).lean(), guard), false,
+    'no proof is invented when the original had none');
+
+  process.env.MESSAGE_ORCHESTRATOR_ENABLED = '1';
+  try {
+    await MessageAutomationRule.create({
+      ruleKey: 'xt_guest_pre_arrival', triggerType: 'time_relative_to_check_in', triggerConfig: { offsetHours: -24 },
+      propertyScope: 'valley', channelStrategy: 'email_only', templateKeyByChannel: { email: 'x' },
+      enabled: true, mode: 'shadow', audience: 'guest', requiredBookingStatus: ['confirmed']
+    });
+    await orchestrator.notifyBookingCreated({ bookingId: replacement._id });
+    assert.equal(await ScheduledMessageJob.countDocuments({ bookingId: replacement._id, ruleKey: 'xt_guest_pre_arrival' }), 1);
+  } finally {
+    delete process.env.MESSAGE_ORCHESTRATOR_ENABLED;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Revenue reporting
+// ---------------------------------------------------------------------------
+
+function reportWindow() {
+  const fmt = (d) => require('../utils/dateTime').formatSofiaDateOnly(d);
+  return { from: fmt(sofiaDay(0)), to: fmt(sofiaDay(60)) };
+}
+
+test('reporting: revenue and cash collected are preserved across moves, incl. cheaper moves; no false cancellations', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const { from, to } = reportWindow();
+  const base = { propertyKind: 'valley', from, to, revenueBasis: 'checkIn' };
+
+  // Stay 1: A-Frame 200 (Stripe) -> Luxury paid upgrade, 100 received by Revolut.
+  const s1 = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  const up = await rebookReservation({
+    bookingId: s1._id, targetCabinId: luxury._id, idempotencyKey: idem('rep-up'),
+    upgradeSettlement: 'revolut', additionalChargeCents: 10000, ctx: adminCtx()
+  });
+  // Stay 2 (other dates): Luxury 300 (Stripe) -> A-Frame 200, nothing refunded.
+  const s2 = await makeBooking({ cabinId: luxury._id, totalPrice: 300, checkIn: sofiaDay(40), checkOut: sofiaDay(42) });
+  const down = await rebookReservation({
+    bookingId: s2._id, targetCabinTypeId: aFrame.cabinType._id, targetUnitId: aFrame.units[1]._id,
+    idempotencyKey: idem('rep-down'), downgradeDifferenceCents: 10000, ctx: adminCtx()
+  });
+
+  let summary = await aggregateRevenueSummary(base);
+  assert.equal(summary.metrics.bookingCount, 2);
+  assert.equal(summary.metrics.cancelledCount, 0, 'a move is not a cancellation');
+  assert.equal(summary.metrics.grossBookedRevenueCents, 30000 + 30000);
+  assert.equal(summary.metrics.cashCollectedCents, 20000 + 30000, 'Stripe cash carried; difference not yet received');
+
+  await recordRebookDifferencePayment({ bookingId: up.targetBookingId, method: 'revolut', ctx: adminCtx() });
+  summary = await aggregateRevenueSummary(base);
+  assert.equal(summary.metrics.cashCollectedCents, 30000 + 30000, 'received difference counted once');
+  const replacement = await Booking.findById(up.targetBookingId).lean();
+  assert.equal(+replacement.createdAt, +s1.createdAt, 'booking date stays the original sale date');
+
+  const insights = await aggregateInsightsBookings({ ...base, status: 'active' });
+  const rows = new Map(insights.rows.map(r => [r.bookingId, r]));
+  assert.deepEqual([...rows.keys()].sort(), [up.targetBookingId, down.targetBookingId].sort());
+  assert.equal(rows.get(down.targetBookingId).bookedRevenueCents, 30000);
+  assert.equal(rows.get(down.targetBookingId).paymentSnapshotAtBookingCents, 30000);
+  assert.equal(rows.get(up.targetBookingId).paymentSnapshotAtBookingCents, 30000);
+
+  const recon = await aggregateInsightsReconciliation(base);
+  assert.equal(recon.variance.snapshotVsLinkedLedgerCents, 0, 'carried cash matches the original Payments + difference');
+});
+
+test('reporting: channel of the original sale is kept for the replacement (JS and Mongo paths)', async () => {
+  const aFrame = await seedAFrame(100);
+  const luxury = await seedLuxuryCabin(150);
+  const booking = await makeBooking({ cabinTypeId: aFrame.cabinType._id, unitId: aFrame.units[0]._id, totalPrice: 200 });
+  await Booking.updateOne({ _id: booking._id }, { $set: { 'provenance.source': 'guest_portal' } });
+  const moved = await rebookReservation({
+    bookingId: booking._id, targetCabinId: luxury._id, idempotencyKey: idem('chan'),
+    upgradeSettlement: 'complimentary', waiveUpgradeCents: 10000, ctx: adminCtx()
+  });
+  const { from, to } = reportWindow();
+  const summary = await aggregateRevenueSummary({ propertyKind: 'valley', from, to, revenueBasis: 'checkIn', channel: 'website' });
+  assert.equal(summary.metrics.bookingCount, 1);
+  assert.equal(summary.channelBreakdown.website.revenueCents, 20000);
+  const insights = await aggregateInsightsBookings({ propertyKind: 'valley', from, to, revenueBasis: 'checkIn', channel: 'website', status: 'active' });
+  assert.deepEqual(insights.rows.map(r => r.bookingId), [moved.targetBookingId]);
+  assert.equal(insights.rows[0].channel, 'website');
 });

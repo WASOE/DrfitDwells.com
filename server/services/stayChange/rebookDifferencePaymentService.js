@@ -107,6 +107,12 @@ async function recordRebookDifferencePayment({ bookingId, method, reference = nu
     alreadyRecorded = true;
   }
 
+  // Reporting projection of cash collected (the Payment remains the record of truth).
+  await Booking.updateOne(
+    { _id: booking._id },
+    { $set: { 'rebookReporting.differencePaidCents': amountCents } }
+  );
+
   // Always attempted (deduped) so a retry repairs an audit write that failed after the Payment.
   try {
     await appendAuditEvent({

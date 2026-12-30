@@ -60,7 +60,10 @@ async function loadReassignmentSummary(booking, payments) {
     additionalChargeCents: money.additionalChargeCents || 0,
     additionalChargeMethod: money.additionalChargeMethod || null,
     notRefundedCents: money.retainedCents || 0,
-    newTotalCents: money.contractualTargetTotalCents ?? null,
+    // Replacement booking value: contractual total plus any surplus kept (not refunded).
+    newTotalCents: Number.isInteger(money.contractualTargetTotalCents)
+      ? money.contractualTargetTotalCents + (money.retainedCents || 0)
+      : null,
     difference: isReplacement ? differenceSummary(sc, payments) : null
   };
   if (!isReplacement) return { reassignment, paymentStatus: null };

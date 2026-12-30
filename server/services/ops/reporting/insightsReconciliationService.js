@@ -28,7 +28,7 @@ async function loadStaySet(ctx) {
     ...ctx.bookingEntityMatch
   })
     .select(
-      '_id status checkIn checkOut totalPrice totalValueCents stripePaidAmountCents provenance cabinId cabinTypeId unitId createdAt'
+      '_id status checkIn checkOut totalPrice totalValueCents stripePaidAmountCents rebookReporting provenance cabinId cabinTypeId unitId createdAt'
     )
     .lean();
 
@@ -59,6 +59,8 @@ async function loadStaySet(ctx) {
     }
 
     activeBookingIds.push(booking._id);
+    // A reassigned stay's carried cash lives in its predecessors' Payments.
+    for (const id of booking.rebookReporting?.predecessorBookingIds || []) activeBookingIds.push(id);
     grossBookedRevenueCents += row.bookedRevenueCents;
     paymentSnapshotAtBookingCents += row.cashCollectedCents;
   }

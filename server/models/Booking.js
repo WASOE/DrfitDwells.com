@@ -694,6 +694,28 @@ const bookingSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  /**
+   * Reporting projection for REBOOK replacements (cross-type reassignment).
+   * The original's cash stays in its Payments (never moved); reporting counts
+   * the replacement once and carries the money actually collected so far.
+   * Not payment evidence: payment status and refunds never read these fields.
+   */
+  rebookReporting: {
+    type: new mongoose.Schema(
+      {
+        /** Cash collected on all predecessor bookings (Stripe snapshot + recorded differences). */
+        carriedCashCents: { type: Number, default: 0, min: 0 },
+        /** Upgrade difference recorded as received on this booking. */
+        differencePaidCents: { type: Number, default: 0, min: 0 },
+        /** Every earlier booking in the move chain (for Payment reconciliation). */
+        predecessorBookingIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
+        /** provenance.source of the original booking (channel attribution). */
+        originSource: { type: String, trim: true, default: null }
+      },
+      { _id: false }
+    ),
+    default: undefined
+  },
   /** OPS-only guest room distribution for whole-location child rows. */
   roomAllocation: {
     type: mongoose.Schema.Types.Mixed,

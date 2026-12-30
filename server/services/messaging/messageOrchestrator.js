@@ -75,6 +75,7 @@ const {
   PropertyKindUnresolvedError
 } = require('./propertyKindResolver');
 const { computeScheduledSofiaInstant } = require('./messageOrchestratorTime');
+const { passesPaymentProofIncludingRebook } = require('./rebookPaymentProof');
 
 const ENV_FLAG = 'MESSAGE_ORCHESTRATOR_ENABLED';
 
@@ -181,10 +182,10 @@ function buildPayloadSnapshot(booking, propertyKind) {
   };
 }
 
-function ruleApplicableTo(rule, booking, propertyKind) {
+function ruleApplicableTo(rule, booking, propertyKind, { paymentProofOk = passesPaymentProofGuard(booking) } = {}) {
   if (!rule?.enabled) return { ok: false, reason: 'rule_disabled' };
   if (!passesStatusGuard(booking, rule)) return { ok: false, reason: 'status_mismatch' };
-  if (!passesPaymentProofGuard(booking)) return { ok: false, reason: 'payment_guard_blocked' };
+  if (!paymentProofOk) return { ok: false, reason: 'payment_guard_blocked' };
   if (!passesScopeGuard(rule, propertyKind)) return { ok: false, reason: 'scope_mismatch' };
   return { ok: true };
 }
@@ -249,6 +250,8 @@ async function createJobIdempotent({ booking, rule, scheduledForUtc, scheduledFo
 
 async function scheduleAllApplicableRules({ booking, propertyKind, now = new Date() }) {
   const rules = await loadEnabledRules();
+  // A REBOOK replacement carries the payment proof of the booking it replaced.
+  const paymentProofOk = await passesPaymentProofIncludingRebook(booking, passesPaymentProofGuard);
   const summary = { evaluated: rules.length, created: 0, duplicates: 0, skipped: {} };
   let arrivalAutomationOwns = false;
   let isArrivalRule = () => false;
@@ -270,7 +273,7 @@ async function scheduleAllApplicableRules({ booking, propertyKind, now = new Dat
       summary.skipped.arrival_automation_v2 = (summary.skipped.arrival_automation_v2 || 0) + 1;
       continue;
     }
-    const applies = ruleApplicableTo(rule, booking, propertyKind);
+    const applies = ruleApplicableTo(rule, booking, propertyKind, { paymentProofOk });
     if (!applies.ok) {
       summary.skipped[applies.reason] = (summary.skipped[applies.reason] || 0) + 1;
       logLine('log', `${applies.reason}_skipped`, {
